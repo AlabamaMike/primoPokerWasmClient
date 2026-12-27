@@ -5,6 +5,7 @@ use gloo_storage::{LocalStorage, Storage};
 
 use crate::types::AppRoute;
 use crate::auth::AuthState;
+use crate::services::auth_service;
 
 // Header Component
 #[derive(Properties, PartialEq)]
@@ -16,16 +17,26 @@ pub struct HeaderProps {
 pub fn header(props: &HeaderProps) -> Html {
     let navigator = use_navigator().unwrap();
     
+    // Re-render on navigation so the header follows the stored session
+    // (login and logout both end in a route change).
+    let _route = use_route::<AppRoute>();
+    let user = if auth_service::is_signed_in() {
+        auth_service::stored_user()
+    } else {
+        props.auth_state.get_user().cloned().filter(|_| auth_service::is_signed_in())
+    };
+
     let on_logout = {
         let navigator = navigator.clone();
         Callback::from(move |_| {
-            // Clear stored user data on logout
-            LocalStorage::delete("primo_poker_user");
             LocalStorage::delete("primo_poker_remember");
             LocalStorage::delete("primo_poker_username");
-            
-            // Navigate to home page
-            navigator.push(&AppRoute::Home);
+            let navigator = navigator.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                // Ends the server session and clears the stored tokens and user.
+                auth_service::logout().await;
+                navigator.push(&AppRoute::Home);
+            });
         })
     };
     
@@ -54,7 +65,7 @@ pub fn header(props: &HeaderProps) -> Html {
                         {"Components Demo"}
                     </Link<AppRoute>>
                     
-                    if props.auth_state.is_authenticated() {
+                    if let Some(user) = user {
                         <Link<AppRoute> to={AppRoute::Lobby} classes="nav-link">
                             {"Lobby"}
                         </Link<AppRoute>>
@@ -62,13 +73,11 @@ pub fn header(props: &HeaderProps) -> Html {
                             {"Profile"}
                         </Link<AppRoute>>
                         
-                        if let Some(user) = props.auth_state.get_user() {
-                            <div class="user-info">
-                                <span class="username">{&user.display_name}</span>
-                                <span class="chips">{format!("${}", user.chips)}</span>
-                                <button onclick={on_logout} class="logout-btn">{"Logout"}</button>
-                            </div>
-                        }
+                        <div class="user-info">
+                            <span class="username">{&user.display_name}</span>
+                            <span class="chips">{format!("${}", user.chips)}</span>
+                            <button onclick={on_logout} class="logout-btn">{"Logout"}</button>
+                        </div>
                     } else {
                         <Link<AppRoute> to={AppRoute::Login} classes="nav-link">
                             {"Login"}

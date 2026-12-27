@@ -235,3 +235,21 @@ For support, please open an issue on GitHub or contact the development team.
 ---
 
 Built with ❤️ using Rust and WebAssembly
+
+## Backend
+
+The client talks to the Primo Poker serverless backend (Cloudflare Workers,
+`AlabamaMike/primoPokerServerlessCF`):
+
+- REST: `/api/auth/*`, `/api/players/me`, `/api/wallet`, `/api/tables/*`
+- WebSocket: `wss://<host>/ws?token=<access JWT>&tableId=<table id>`, one
+  socket per table, opened after taking a seat with `POST /api/tables/:id/join`
+
+The API base URL is resolved in this order (see `src/config.rs`):
+
+1. `primo_poker_api_url` in the browser's localStorage
+2. `PRIMO_API_URL` at build time, e.g. `PRIMO_API_URL=http://127.0.0.1:8787 trunk serve`
+3. `https://primo-poker-server.alabamamike.workers.dev`
+
+The deployed backend has no table listing yet, so the lobby shows tables this
+browser has created or joined and offers "Join by ID" for everything else.

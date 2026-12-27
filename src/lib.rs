@@ -6,6 +6,7 @@ use yew::prelude::*;
 
 // Module declarations
 pub mod app;
+pub mod config;
 pub mod components;
 pub mod services;
 pub mod game;

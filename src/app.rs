@@ -5,7 +5,6 @@ use gloo_storage::{LocalStorage, Storage};
 
 use crate::components::{Header, Footer, LoadingSpinner};
 use crate::services::auth_service::AuthService;
-use crate::services::websocket_service::WebSocketService;
 use crate::auth::AuthState;
 use crate::game::GameState;
 use crate::types::{AppRoute, User};
@@ -16,7 +15,6 @@ pub struct App {
     loading: bool,
     error_message: Option<String>,
     _auth_service: AuthService,
-    _websocket_service: WebSocketService,
 }
 
 pub enum AppMsg {
@@ -35,13 +33,13 @@ impl Component for App {
 
     fn create(ctx: &Context<Self>) -> Self {
         let auth_service = AuthService::new_for_app(ctx.link().clone());
-        let websocket_service = WebSocketService::new(ctx.link().clone());
         
         // Try to restore authentication state from local storage
-        let auth_state = if let Ok(stored_user) = LocalStorage::get::<User>("primo_poker_user") {
-            AuthState::Authenticated(stored_user)
-        } else {
-            AuthState::Unauthenticated
+        let auth_state = match crate::services::auth_service::stored_user() {
+            Some(stored_user) if crate::services::auth_service::is_signed_in() => {
+                AuthState::Authenticated(stored_user)
+            }
+            _ => AuthState::Unauthenticated,
         };
 
         Self {
@@ -50,7 +48,6 @@ impl Component for App {
             loading: false,
             error_message: None,
             _auth_service: auth_service,
-            _websocket_service: websocket_service,
         }
     }
 

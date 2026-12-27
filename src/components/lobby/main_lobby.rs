@@ -1,12 +1,11 @@
 use yew::prelude::*;
 use yew_router::prelude::*;
-use gloo_storage::{LocalStorage, Storage};
 use web_sys::HtmlInputElement;
-use wasm_bindgen::JsCast;
 use chrono::Utc;
 use uuid::Uuid;
 
-use crate::types::{User, GameRoom, RoomFilter, GameType, AppRoute, PlayerStats, PlayerStatus};
+use crate::services::{auth_service, table_service};
+use crate::types::{User, GameRoom, RoomConfig, RoomFilter, GameType, AppRoute, PlayerStats, PlayerStatus, PokerError};
 use super::{RoomFilters, RoomCard, PlayerSidebar, PlayerProfileModal};
 
 #[derive(Clone, Default)]
@@ -38,12 +37,23 @@ pub struct LobbyPage {
     selected_player: Option<User>,
     selected_player_stats: Option<PlayerStats>,
     is_selected_player_friend: bool,
+    // Backend state
+    rooms_loading: bool,
+    creating_room: bool,
+    join_table_id: String,
 }
 
 pub enum LobbyMsg {
     LoadUserData,
     UserDataLoaded(User),
     RoomsUpdated(Vec<GameRoom>),
+    RoomsLoadFailed(String),
+    RoomCreated(GameRoom),
+    RoomCreateFailed(String),
+    UserRefreshed(User),
+    SessionExpired,
+    UpdateJoinTableId(String),
+    JoinById,
     WebSocketConnected,
     WebSocketDisconnected,
     UpdateFilter(RoomFilter),
@@ -80,63 +90,18 @@ impl Component for LobbyPage {
     fn create(ctx: &Context<Self>) -> Self {
         let link = ctx.link().clone();
         
-        // Try to load authenticated user data from local storage
-        if let Ok(user) = LocalStorage::get::<User>("primo_poker_user") {
-            link.send_message(LobbyMsg::UserDataLoaded(user));
+        // The lobby needs a signed-in user; anything else goes to the login page.
+        match auth_service::stored_user() {
+            Some(user) if auth_service::is_signed_in() => {
+                link.send_message(LobbyMsg::UserDataLoaded(user));
+            }
+            _ => link.send_message(LobbyMsg::SessionExpired),
         }
-        // Note: Removed immediate redirect to allow lobby to load even without user data
-        // The app component handles authentication navigation
-
-        // Create mock room data for testing
-        let mock_rooms = vec![
-            GameRoom {
-                id: "room1".to_string(),
-                name: "High Stakes Hold'em".to_string(), 
-                game_type: GameType::TexasHoldem,
-                small_blind: 25,
-                big_blind: 50,
-                min_buy_in: 1000,
-                max_buy_in: 10000,
-                current_players: 2,
-                max_players: 9,
-                is_private: false,
-                is_active: true,
-                created_at: Utc::now(),
-            },
-            GameRoom {
-                id: "room2".to_string(),
-                name: "Beginner Texas Hold'em".to_string(),
-                game_type: GameType::TexasHoldem,
-                small_blind: 1,
-                big_blind: 2,
-                min_buy_in: 50,
-                max_buy_in: 200,
-                current_players: 1,
-                max_players: 6,
-                is_private: false,
-                is_active: true,
-                created_at: Utc::now(),
-            },
-            GameRoom {
-                id: "room3".to_string(),
-                name: "Omaha Hi-Lo".to_string(),
-                game_type: GameType::Omaha,
-                small_blind: 10,
-                big_blind: 20,
-                min_buy_in: 400,
-                max_buy_in: 2000,
-                current_players: 3,
-                max_players: 8,
-                is_private: false,
-                is_active: true,
-                created_at: Utc::now(),
-            },
-        ];
 
         Self {
             user: None,
-            available_rooms: mock_rooms.clone(),
-            filtered_rooms: mock_rooms, // Initialize with mock data
+            available_rooms: Vec::new(),
+            filtered_rooms: Vec::new(),
             loading: true,
             websocket_connected: false,
             filter_criteria: RoomFilter {
@@ -166,13 +131,16 @@ impl Component for LobbyPage {
             selected_player: None,
             selected_player_stats: None,
             is_selected_player_friend: false,
+            rooms_loading: false,
+            creating_room: false,
+            join_table_id: String::new(),
         }
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         match msg {
             LobbyMsg::LoadUserData => {
-                if let Ok(user) = LocalStorage::get::<User>("primo_poker_user") {
+                if let Some(user) = auth_service::stored_user() {
                     ctx.link().send_message(LobbyMsg::UserDataLoaded(user));
                 }
                 false
@@ -181,17 +149,88 @@ impl Component for LobbyPage {
                 self.user = Some(user);
                 self.loading = false;
                 
-                // Load mock room data for development
-                self.load_mock_rooms();
-                
-                // Connect to lobby WebSocket for real-time updates
-                // self.websocket_service.connect_lobby(); // TODO: Implement
+                self.fetch_rooms(ctx);
+
+                // Confirm the session with the backend and pick up the
+                // current bankroll; an expired session returns to login.
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    match auth_service::refresh_stored_user().await {
+                        Ok(user) => link.send_message(LobbyMsg::UserRefreshed(user)),
+                        Err(PokerError::AuthenticationError(_)) => {
+                            link.send_message(LobbyMsg::SessionExpired)
+                        }
+                        Err(_) => {}
+                    }
+                });
+
+                // The backend has no lobby socket; the indicator reflects
+                // whether the API answers its health check.
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    if table_service::server_reachable().await {
+                        link.send_message(LobbyMsg::WebSocketConnected);
+                    } else {
+                        link.send_message(LobbyMsg::WebSocketDisconnected);
+                    }
+                });
                 true
             }
             LobbyMsg::RoomsUpdated(rooms) => {
+                self.rooms_loading = false;
                 self.available_rooms = rooms;
                 self.apply_filters();
                 true
+            }
+            LobbyMsg::RoomsLoadFailed(error) => {
+                self.rooms_loading = false;
+                self.error_message = Some(format!("Could not load tables: {}", error));
+                true
+            }
+            LobbyMsg::RoomCreated(room) => {
+                self.creating_room = false;
+                self.show_create_room_modal = false;
+                self.reset_create_room_form();
+                let navigator = ctx.link().navigator().unwrap();
+                navigator.push(&AppRoute::Game { room_id: room.id });
+                true
+            }
+            LobbyMsg::RoomCreateFailed(error) => {
+                self.creating_room = false;
+                self.error_message = Some(format!("Could not create room: {}", error));
+                true
+            }
+            LobbyMsg::UserRefreshed(user) => {
+                self.user = Some(user);
+                true
+            }
+            LobbyMsg::SessionExpired => {
+                crate::services::api::clear_session();
+                if let Some(navigator) = ctx.link().navigator() {
+                    navigator.push(&AppRoute::Login);
+                }
+                false
+            }
+            LobbyMsg::UpdateJoinTableId(value) => {
+                self.join_table_id = value;
+                true
+            }
+            LobbyMsg::JoinById => {
+                // Accept a bare table id or a pasted /game/<id> link.
+                let table_id = self
+                    .join_table_id
+                    .trim()
+                    .trim_end_matches('/')
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or_default()
+                    .to_string();
+                if table_id.is_empty() {
+                    self.error_message = Some("Enter a table ID to join".to_string());
+                    return true;
+                }
+                ctx.link().send_message(LobbyMsg::JoinRoom(table_id));
+                false
             }
             LobbyMsg::WebSocketConnected => {
                 self.websocket_connected = true;
@@ -247,7 +286,8 @@ impl Component for LobbyPage {
                 true
             }
             LobbyMsg::JoinRoom(room_id) => {
-                // Navigate to game room
+                // The game page handles buy-in and seating.
+                table_service::remember_table(&room_id);
                 let navigator = ctx.link().navigator().unwrap();
                 navigator.push(&AppRoute::Game { room_id });
                 false
@@ -327,52 +367,41 @@ impl Component for LobbyPage {
                     return true;
                 }
 
-                // Create new room (mock implementation)
-                let new_room = GameRoom {
-                    id: format!("room_{}", chrono::Utc::now().timestamp()),
-                    name: self.create_room_form.name.clone(),
-                    game_type: self.create_room_form.game_type.clone(),
-                    current_players: 0,
-                    max_players: self.create_room_form.max_players,
-                    small_blind: self.create_room_form.small_blind,
-                    big_blind: self.create_room_form.big_blind,
-                    min_buy_in: self.create_room_form.min_buy_in,
-                    max_buy_in: self.create_room_form.max_buy_in,
-                    is_private: self.create_room_form.is_private,
-                    is_active: true,
-                    created_at: chrono::Utc::now(),
+                if self.creating_room {
+                    return false;
+                }
+                self.creating_room = true;
+                self.error_message = None;
+
+                let form = &self.create_room_form;
+                let config = RoomConfig {
+                    name: form.name.clone(),
+                    game_type: form.game_type.clone(),
+                    max_players: form.max_players,
+                    small_blind: form.small_blind,
+                    big_blind: form.big_blind,
+                    min_buy_in: form.min_buy_in,
+                    max_buy_in: form.max_buy_in,
+                    is_private: form.is_private,
+                    password: Some(form.password.clone()),
                 };
-
-                // Add to available rooms
-                self.available_rooms.push(new_room.clone());
-                self.apply_filters();
-                
-                // Close modal and reset form
-                self.show_create_room_modal = false;
-                self.create_room_form = CreateRoomForm::default();
-                self.create_room_form.game_type = GameType::TexasHoldem;
-                self.create_room_form.max_players = 6;
-                self.create_room_form.small_blind = 10;
-                self.create_room_form.big_blind = 20;
-                self.create_room_form.min_buy_in = 1000;
-                self.create_room_form.max_buy_in = 10000;
-
-                // Navigate to the newly created room
-                let navigator = ctx.link().navigator().unwrap();
-                navigator.push(&AppRoute::Game { room_id: new_room.id });
-                
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    match table_service::create_room(&config).await {
+                        Ok(room) => link.send_message(LobbyMsg::RoomCreated(room)),
+                        Err(error) => link.send_message(LobbyMsg::RoomCreateFailed(error_text(error))),
+                    }
+                });
                 true
             }
             LobbyMsg::RefreshRooms => {
-                // Refresh room list (mock implementation)
-                self.load_mock_rooms();
+                self.fetch_rooms(ctx);
                 true
             }
             LobbyMsg::QuickJoin => {
                 // Find first available room
                 if let Some(room) = self.filtered_rooms.iter().find(|r| r.current_players < r.max_players) {
-                    let navigator = ctx.link().navigator().unwrap();
-                    navigator.push(&AppRoute::Game { room_id: room.id.clone() });
+                    ctx.link().send_message(LobbyMsg::JoinRoom(room.id.clone()));
                 } else {
                     self.error_message = Some("No available rooms for quick join".to_string());
                 }
@@ -486,6 +515,14 @@ impl Component for LobbyPage {
         let on_clear_error = link.callback(|_| LobbyMsg::ClearError);
         let on_refresh_rooms = link.callback(|_| LobbyMsg::RefreshRooms);
         let on_quick_join = link.callback(|_| LobbyMsg::QuickJoin);
+        let on_join_by_id = link.callback(|e: SubmitEvent| {
+            e.prevent_default();
+            LobbyMsg::JoinById
+        });
+        let on_join_id_input = link.callback(|e: InputEvent| {
+            let input: HtmlInputElement = e.target_unchecked_into();
+            LobbyMsg::UpdateJoinTableId(input.value())
+        });
         let on_create_room = link.callback(|_| LobbyMsg::CreateRoom);
         
         // Filter callbacks
@@ -572,6 +609,19 @@ impl Component for LobbyPage {
                             <button class="quick-join-btn secondary" onclick={on_quick_join}>
                                 {"⚡ Quick Join"}
                             </button>
+                            <form class="join-by-id" onsubmit={on_join_by_id}
+                                style="display: flex; gap: 0.5rem; flex: 1; min-width: 260px;">
+                                <input
+                                    type="text"
+                                    class="join-by-id-input"
+                                    placeholder="Table ID or invite link"
+                                    aria-label="Table ID or invite link"
+                                    value={self.join_table_id.clone()}
+                                    oninput={on_join_id_input}
+                                    style="flex: 1; padding: 0.6rem 0.8rem; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f1f5f9;"
+                                />
+                                <button type="submit" class="quick-join-btn secondary">{"Join by ID"}</button>
+                            </form>
                         </div>
 
                         // Room List
@@ -581,11 +631,22 @@ impl Component for LobbyPage {
                                 <button class="refresh-btn" onclick={on_refresh_rooms}>{"🔄 Refresh"}</button>
                             </div>
                             
-                            if self.filtered_rooms.is_empty() {
+                            if self.rooms_loading && self.filtered_rooms.is_empty() {
                                 <div class="no-rooms">
                                     <div class="empty-state">
-                                        <h4>{"No games match your filters"}</h4>
-                                        <p>{"Try adjusting your filter criteria or create a new room"}</p>
+                                        <h4>{"Loading tables..."}</h4>
+                                    </div>
+                                </div>
+                            } else if self.filtered_rooms.is_empty() {
+                                <div class="no-rooms">
+                                    <div class="empty-state">
+                                        if self.available_rooms.is_empty() {
+                                            <h4>{"No tables yet"}</h4>
+                                            <p>{"Create a room, or join a friend's table with its ID or invite link"}</p>
+                                        } else {
+                                            <h4>{"No games match your filters"}</h4>
+                                            <p>{"Try adjusting your filter criteria or create a new room"}</p>
+                                        }
                                         <button 
                                             class="create-room-btn primary"
                                             onclick={on_show_create_modal}
@@ -826,56 +887,40 @@ impl LobbyPage {
     }
 }
 
-// Mock data for development - replace with real WebSocket data
 impl LobbyPage {
-    #[allow(dead_code)]
-    fn load_mock_rooms(&mut self) {
-        use chrono::Utc;
-        
-        self.available_rooms = vec![
-            GameRoom {
-                id: "room1".to_string(),
-                name: "High Stakes Hold'em".to_string(),
-                game_type: GameType::TexasHoldem,
-                current_players: 4,
-                max_players: 9,
-                small_blind: 50,
-                big_blind: 100,
-                min_buy_in: 5000,
-                max_buy_in: 50000,
-                is_private: false,
-                is_active: true,
-                created_at: Utc::now(),
-            },
-            GameRoom {
-                id: "room2".to_string(),
-                name: "Beginner Friendly".to_string(),
-                game_type: GameType::TexasHoldem,
-                current_players: 2,
-                max_players: 6,
-                small_blind: 5,
-                big_blind: 10,
-                min_buy_in: 500,
-                max_buy_in: 2000,
-                is_private: false,
-                is_active: true,
-                created_at: Utc::now(),
-            },
-            GameRoom {
-                id: "room3".to_string(),
-                name: "Private VIP Room".to_string(),
-                game_type: GameType::TexasHoldem,
-                current_players: 6,
-                max_players: 6,
-                small_blind: 100,
-                big_blind: 200,
-                min_buy_in: 10000,
-                max_buy_in: 100000,
-                is_private: true,
-                is_active: true,
-                created_at: Utc::now(),
-            },
-        ];
-        self.apply_filters();
+    /// Load the room list from the backend.
+    fn fetch_rooms(&mut self, ctx: &Context<Self>) {
+        self.rooms_loading = true;
+        let link = ctx.link().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            match table_service::list_rooms().await {
+                Ok(rooms) => link.send_message(LobbyMsg::RoomsUpdated(rooms)),
+                Err(error) => link.send_message(LobbyMsg::RoomsLoadFailed(error_text(error))),
+            }
+        });
+    }
+
+    fn reset_create_room_form(&mut self) {
+        self.create_room_form = CreateRoomForm {
+            name: String::new(),
+            game_type: GameType::TexasHoldem,
+            max_players: 6,
+            small_blind: 10,
+            big_blind: 20,
+            min_buy_in: 1000,
+            max_buy_in: 10000,
+            is_private: false,
+            password: String::new(),
+        };
+    }
+}
+
+/// The message inside a backend error, without the error-kind prefix.
+fn error_text(error: PokerError) -> String {
+    match error {
+        PokerError::GameError(message)
+        | PokerError::AuthenticationError(message)
+        | PokerError::NetworkError(message) => message,
+        other => other.to_string(),
     }
 }

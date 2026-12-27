@@ -151,60 +151,6 @@ pub struct GameAction {
     pub timestamp: DateTime<Utc>,
 }
 
-// WebSocket message types
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ClientMessage {
-    // Authentication
-    Authenticate { token: String },
-    
-    // Lobby actions
-    JoinRoom { room_id: String },
-    LeaveRoom,
-    CreateRoom { room_config: RoomConfig },
-    GetRoomList,
-    
-    // Game actions
-    PlayerAction { action: PlayerAction },
-    RequestTimeExtension,
-    
-    // Chat
-    SendMessage { message: String, room_id: Option<String> },
-    
-    // Connection
-    Ping,
-    Heartbeat,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type")]
-pub enum ServerMessage {
-    // Authentication
-    AuthenticationSuccess { user: User },
-    AuthenticationFailed { error: String },
-    
-    // Room updates
-    RoomJoined { room: RoomInfo, players: Vec<PlayerInfo> },
-    RoomLeft,
-    RoomListUpdate { rooms: Vec<RoomInfo> },
-    PlayerJoined { player: PlayerInfo },
-    PlayerLeft { player_id: Uuid },
-    
-    // Game updates
-    GameStateUpdate { phase: GamePhase, community_cards: Vec<Card>, pot: i64 },
-    PlayerActionRequired { time_limit: i32 },
-    PlayerActionUpdate { action: GameAction },
-    HandResult { winners: Vec<HandWinner>, pot_distribution: Vec<PotWinner> },
-    
-    // Chat
-    ChatMessage { player_id: Uuid, username: String, message: String, timestamp: DateTime<Utc> },
-    
-    // Connection
-    Pong,
-    Error { message: String },
-    Disconnect { reason: String },
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RoomConfig {
     pub name: String,

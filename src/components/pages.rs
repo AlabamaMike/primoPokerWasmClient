@@ -1,12 +1,11 @@
 use yew::prelude::*;
 use yew_router::prelude::*;
-use gloo_storage::{LocalStorage, Storage};
-use crate::types::{AppRoute, User};
+use crate::types::AppRoute;
 
 #[function_component(HomePage)]
 pub fn home_page() -> Html {
     // Check if user is authenticated
-    let is_authenticated = LocalStorage::get::<User>("primo_poker_user").is_ok();
+    let is_authenticated = crate::services::auth_service::is_signed_in();
     
     html! {
         <div class="home-page">

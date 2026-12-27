@@ -117,8 +117,10 @@ impl Component for LoginPage {
             }
             LoginMsg::LoginSuccess => {
                 self.loading = false;
-                // Navigation to lobby will be handled by the app component
-                // after it receives the UserLoggedIn message
+                // The auth service has stored the session; head to the lobby.
+                if let Some(navigator) = ctx.link().navigator() {
+                    navigator.push(&AppRoute::Lobby);
+                }
                 true
             }
             LoginMsg::LoginError(error) => {

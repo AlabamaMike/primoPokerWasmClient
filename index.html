@@ -19,6 +19,9 @@
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&display=swap" rel="stylesheet">
     
     <!-- CSS -->
+    <!-- Trunk copies these folders into dist so the stylesheet and images are served -->
+    <link data-trunk rel="copy-dir" href="styles">
+    <link data-trunk rel="copy-dir" href="assets">
     <link rel="stylesheet" href="/styles/main.css">
     
     <!-- Professional Poker Theme Styles -->
@@ -540,9 +543,8 @@
     <link rel="apple-touch-icon" href="/assets/apple-touch-icon.png">
     
     <!-- Performance hints -->
-    <link rel="dns-prefetch" href="//api.primopoker.com">
-    <link rel="dns-prefetch" href="//ws.primopoker.com">
-    <link rel="preconnect" href="https://api.primopoker.com">
+    <link rel="dns-prefetch" href="//primo-poker-server.alabamamike.workers.dev">
+    <link rel="preconnect" href="https://primo-poker-server.alabamamike.workers.dev">
 </head>
 <body>
     <!-- Application root -->
