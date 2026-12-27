@@ -188,6 +188,11 @@ fn unexpected(error: &PokerError) -> String {
 /// `"form"` for problems that belong to no single field.
 fn login_failure(error: &PokerError) -> (&'static str, String) {
     match error {
+        PokerError::AuthenticationError(message) | PokerError::GameError(message)
+            if message.contains("Invalid username or password") =>
+        {
+            ("form", "Incorrect username or password".to_string())
+        }
         PokerError::AuthenticationError(message) if message.contains("User not found") => (
             "username",
             "No account matches that username or email".to_string(),
@@ -204,7 +209,9 @@ fn register_failure(error: &PokerError) -> (&'static str, String) {
         PokerError::GameError(message) | PokerError::AuthenticationError(message) => message.as_str(),
         _ => "",
     };
-    if message.contains("Username already exists") {
+    if message.contains("Username or email already exists") {
+        ("form", "That username or email already belongs to an account".to_string())
+    } else if message.contains("Username already exists") {
         ("reg-username", "That username is already taken".to_string())
     } else if message.contains("Email already exists") {
         ("reg-email", "An account with that email already exists".to_string())

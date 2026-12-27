@@ -171,14 +171,53 @@ fn is_missing_endpoint(error: &PokerError) -> bool {
         || message.starts_with("Request failed with status 404"))
 }
 
-/// Turn a statistics object into display rows: every number and short string,
-/// skipping ids and timestamps, with `handsPlayed` shown as "Hands played".
+/// Turn a statistics answer into display rows.
+///
+/// The current server sends `statistics` as a list of rows per period and
+/// game type; the all-time row for all games is shown with fixed labels, and
+/// a player with no hands yet gets no rows. Any other shape falls back to
+/// listing every number and short string, skipping ids and timestamps.
 fn statistics_rows(value: &Value) -> Vec<(String, String)> {
-    let object = value
-        .get("statistics")
-        .or_else(|| value.get("stats"))
-        .filter(|inner| inner.is_object())
-        .unwrap_or(value);
+    let inner = value.get("statistics").or_else(|| value.get("stats"));
+    if let Some(rows) = inner.and_then(Value::as_array) {
+        let text = |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_string);
+        let row = rows
+            .iter()
+            .find(|row| text(row, "period").as_deref() == Some("all_time") && text(row, "gameType").as_deref() == Some("all"))
+            .or_else(|| rows.first());
+        let Some(row) = row else { return Vec::new() };
+        let number = |key: &str| row.get(key).and_then(Value::as_f64);
+        let hands = number("handsPlayed").unwrap_or(0.0);
+        if hands <= 0.0 {
+            return Vec::new();
+        }
+        let whole = |n: f64| crate::utils::format::chips(n.round() as i64);
+        let mut out = vec![("Hands played".to_string(), whole(hands))];
+        if let Some(won) = number("handsWon") {
+            out.push(("Hands won".to_string(), format!("{} ({:.0}%)", whole(won), won / hands * 100.0)));
+        }
+        if let Some(winnings) = number("winnings") {
+            out.push(("Net winnings".to_string(), whole(winnings)));
+        }
+        if let Some(rate) = number("bigBlindsPer100") {
+            out.push(("Big blinds per 100 hands".to_string(), format!("{:.1}", rate)));
+        }
+        if number("trackedHands").unwrap_or(0.0) > 0.0 {
+            if let Some(vpip) = number("vpip") {
+                out.push(("Voluntarily put chips in".to_string(), format!("{:.0}%", vpip)));
+            }
+            if let Some(pfr) = number("pfr") {
+                out.push(("Pre-flop raise".to_string(), format!("{:.0}%", pfr)));
+            }
+        }
+        if let (Some(seen), Some(won)) = (number("showdowns"), number("showdownWins")) {
+            if seen > 0.0 {
+                out.push(("Showdowns won".to_string(), format!("{} of {}", whole(won), whole(seen))));
+            }
+        }
+        return out;
+    }
+    let object = inner.filter(|inner| inner.is_object()).unwrap_or(value);
     let Some(object) = object.as_object() else {
         return Vec::new();
     };
@@ -186,7 +225,7 @@ fn statistics_rows(value: &Value) -> Vec<(String, String)> {
         .iter()
         .filter(|(key, _)| {
             let key = key.to_lowercase();
-            !(key.ends_with("id") || key.ends_with("at") || key == "timestamp" || key == "cached")
+            !(key.ends_with("id") || key.ends_with("at") || key == "timestamp" || key == "cached" || key == "period" || key == "gametype")
         })
         .filter_map(|(key, value)| {
             let shown = match value {
@@ -574,6 +613,17 @@ mod tests {
         assert_eq!(list[0].amount, -300.0);
         assert_eq!(list[1].timestamp, "2026-12-27T14:49:32.231Z");
         assert_eq!(list[1].balance, Some(10500.0));
+    }
+
+    #[test]
+    fn statistics_rows_from_server_list() {
+        let none = serde_json::json!({"statistics":[{"handsPlayed":0,"period":"all_time","gameType":"all"}]});
+        assert!(statistics_rows(&none).is_empty());
+        let some = serde_json::json!({"statistics":[{"handsPlayed":11,"handsWon":4,"winnings":-63,"bigBlindsPer100":-50,"trackedHands":0,"showdowns":0,"showdownWins":0,"period":"all_time","gameType":"all"}]});
+        let rows = statistics_rows(&some);
+        assert_eq!(rows[0].0, "Hands played");
+        assert_eq!(rows[1].1, "4 (36%)");
+        assert_eq!(rows.len(), 4);
     }
 
     #[test]
