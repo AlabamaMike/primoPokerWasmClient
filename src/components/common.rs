@@ -1,80 +1,90 @@
 // Common UI components used throughout the application
 use yew::prelude::*;
 use yew_router::prelude::*;
-use gloo_storage::{LocalStorage, Storage};
 
-use crate::types::AppRoute;
-use crate::auth::AuthState;
+use crate::services::auth_service;
+use crate::types::{AppRoute, User};
+use crate::utils::format;
 
 // Header Component
 #[derive(Properties, PartialEq)]
 pub struct HeaderProps {
-    pub auth_state: AuthState,
+    /// The signed-in user, kept current by the app shell.
+    pub user: Option<User>,
 }
 
 #[function_component(Header)]
 pub fn header(props: &HeaderProps) -> Html {
-    let navigator = use_navigator().unwrap();
-    
+    let navigator = use_navigator();
+    let route = use_route::<AppRoute>();
+    let signing_out = use_state(|| false);
+
     let on_logout = {
-        let navigator = navigator.clone();
+        let signing_out = signing_out.clone();
         Callback::from(move |_| {
-            // Clear stored user data on logout
-            LocalStorage::delete("primo_poker_user");
-            LocalStorage::delete("primo_poker_remember");
-            LocalStorage::delete("primo_poker_username");
-            
-            // Navigate to home page
-            navigator.push(&AppRoute::Home);
+            if *signing_out {
+                return;
+            }
+            signing_out.set(true);
+            let navigator = navigator.clone();
+            let signing_out = signing_out.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                // Ends the server session and clears the stored tokens and user.
+                auth_service::logout().await;
+                signing_out.set(false);
+                if let Some(navigator) = navigator {
+                    navigator.push(&AppRoute::Home);
+                }
+            });
         })
     };
-    
+
+    let nav_link = |to: AppRoute, label: &str| {
+        let current = route.as_ref() == Some(&to);
+        html! {
+            <Link<AppRoute> to={to} classes={classes!("nav-link", current.then_some("active"))}>
+                {label.to_string()}
+            </Link<AppRoute>>
+        }
+    };
+
     html! {
         <header class="app-header">
-            <nav class="navbar">
-                <div class="nav-brand">
-                    <Link<AppRoute> to={AppRoute::Home} classes="brand-link">
-                        <div class="brand-logo">
-                            // SVG Logo attempt
-                            <img 
-                                src="./assets/logos/primo-poker-logo.svg" 
-                                alt="" 
-                                class="logo logo-svg"
-                                style="display: none;"
-                            />
-                            // Text fallback - always visible for now
-                            <span class="logo-text">{"🎰 Primo Poker"}</span>
-                        </div>
-                    </Link<AppRoute>>
-                </div>
-                
+            <nav class="navbar" aria-label="Main">
+                <Link<AppRoute> to={AppRoute::Home} classes="brand-link">
+                    <img src="/assets/logos/primo-poker-icon.svg" alt="" class="brand-icon" width="36" height="36" />
+                    <span class="brand-name">{"Primo Poker"}</span>
+                </Link<AppRoute>>
+
                 <div class="nav-links">
-                    // Demo link available to all users
-                    <Link<AppRoute> to={AppRoute::Demo} classes="nav-link">
-                        {"Components Demo"}
-                    </Link<AppRoute>>
-                    
-                    if props.auth_state.is_authenticated() {
-                        <Link<AppRoute> to={AppRoute::Lobby} classes="nav-link">
-                            {"Lobby"}
-                        </Link<AppRoute>>
-                        <Link<AppRoute> to={AppRoute::Profile} classes="nav-link">
-                            {"Profile"}
-                        </Link<AppRoute>>
-                        
-                        if let Some(user) = props.auth_state.get_user() {
-                            <div class="user-info">
-                                <span class="username">{&user.display_name}</span>
-                                <span class="chips">{format!("${}", user.chips)}</span>
-                                <button onclick={on_logout} class="logout-btn">{"Logout"}</button>
-                            </div>
-                        }
+                    if let Some(user) = &props.user {
+                        {nav_link(AppRoute::Lobby, "Lobby")}
+                        {nav_link(AppRoute::Profile, "Profile")}
+                        <div class="header-user">
+                            <Link<AppRoute> to={AppRoute::Profile} classes="header-user-name">
+                                <span class="sr-only">{"Signed in as "}</span>
+                                {&user.display_name}
+                            </Link<AppRoute>>
+                            // Only a balance read from the wallet is shown as the bankroll.
+                            if user.wallet_known {
+                                <span class="header-bankroll" title="Bankroll">
+                                    <span class="sr-only">{"Bankroll "}</span>
+                                    {format::money(user.chips)}
+                                </span>
+                            }
+                            <button
+                                type="button"
+                                onclick={on_logout}
+                                class="logout-btn"
+                                disabled={*signing_out}
+                            >
+                                { if *signing_out { "Signing out…" } else { "Sign out" } }
+                            </button>
+                        </div>
                     } else {
-                        <Link<AppRoute> to={AppRoute::Login} classes="nav-link">
-                            {"Login"}
-                        </Link<AppRoute>>
-                        <Link<AppRoute> to={AppRoute::Register} classes="nav-link btn-primary">
-                            {"Register"}
+                        {nav_link(AppRoute::Login, "Sign in")}
+                        <Link<AppRoute> to={AppRoute::Register} classes="nav-link nav-cta">
+                            {"Create account"}
                         </Link<AppRoute>>
                     }
                 </div>
@@ -89,41 +99,12 @@ pub fn footer() -> Html {
     html! {
         <footer class="app-footer">
             <div class="footer-content">
-                <div class="footer-section">
-                    <h4>{"PrimoPoker"}</h4>
-                    <p>{"High-performance real-time poker gaming"}</p>
-                </div>
-                
-                <div class="footer-section">
-                    <h4>{"Game"}</h4>
-                    <ul>
-                        <li><a href="#rules">{"Rules"}</a></li>
-                        <li><a href="#strategy">{"Strategy"}</a></li>
-                        <li><a href="#tournaments">{"Tournaments"}</a></li>
-                    </ul>
-                </div>
-                
-                <div class="footer-section">
-                    <h4>{"Support"}</h4>
-                    <ul>
-                        <li><a href="#help">{"Help Center"}</a></li>
-                        <li><a href="#contact">{"Contact Us"}</a></li>
-                        <li><a href="#faq">{"FAQ"}</a></li>
-                    </ul>
-                </div>
-                
-                <div class="footer-section">
-                    <h4>{"Legal"}</h4>
-                    <ul>
-                        <li><a href="#terms">{"Terms of Service"}</a></li>
-                        <li><a href="#privacy">{"Privacy Policy"}</a></li>
-                        <li><a href="#responsible">{"Responsible Gaming"}</a></li>
-                    </ul>
-                </div>
-            </div>
-            
-            <div class="footer-bottom">
-                <p>{"© 2025 PrimoPoker. All rights reserved."}</p>
+                <p class="footer-brand">{"Primo Poker"}</p>
+                <nav class="footer-links" aria-label="Footer">
+                    <Link<AppRoute> to={AppRoute::Rules}>{"Poker rules"}</Link<AppRoute>>
+                    <Link<AppRoute> to={AppRoute::Help}>{"Help"}</Link<AppRoute>>
+                </nav>
+                <p class="footer-note">{"Play-chip poker. No real money is involved."}</p>
             </div>
         </footer>
     }
@@ -676,71 +657,3 @@ pub fn screen_reader_only(props: &ScreenReaderOnlyProps) -> Html {
         </span>
     }
 }
-
-// Validation utilities
-pub struct ValidationError {
-    pub field: String,
-    pub message: String,
-}
-
-pub struct FormValidator;
-
-impl FormValidator {
-    pub fn validate_email(email: &str) -> Result<(), ValidationError> {
-        // Simple email validation - in a real app you'd use a proper regex
-        if email.contains('@') && email.contains('.') && email.len() > 5 {
-            Ok(())
-        } else {
-            Err(ValidationError {
-                field: "email".to_string(),
-                message: "Please enter a valid email address".to_string(),
-            })
-        }
-    }
-
-    pub fn validate_required(value: &str, field_name: &str) -> Result<(), ValidationError> {
-        if value.trim().is_empty() {
-            Err(ValidationError {
-                field: field_name.to_string(),
-                message: format!("{} is required", field_name),
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn validate_min_length(value: &str, min_length: usize, field_name: &str) -> Result<(), ValidationError> {
-        if value.len() < min_length {
-            Err(ValidationError {
-                field: field_name.to_string(),
-                message: format!("{} must be at least {} characters", field_name, min_length),
-            })
-        } else {
-            Ok(())
-        }
-    }
-
-    pub fn validate_password_strength(password: &str) -> Result<(), ValidationError> {
-        let has_upper = password.chars().any(|c| c.is_uppercase());
-        let has_lower = password.chars().any(|c| c.is_lowercase());
-        let has_digit = password.chars().any(|c| c.is_numeric());
-        let has_special = password.chars().any(|c| "!@#$%^&*()_+-=[]{}|;:,.<>?".contains(c));
-
-        if password.len() < 8 {
-            return Err(ValidationError {
-                field: "password".to_string(),
-                message: "Password must be at least 8 characters long".to_string(),
-            });
-        }
-
-        if !has_upper || !has_lower || !has_digit || !has_special {
-            return Err(ValidationError {
-                field: "password".to_string(),
-                message: "Password must contain uppercase, lowercase, number, and special character".to_string(),
-            });
-        }
-
-        Ok(())
-    }
-}
-

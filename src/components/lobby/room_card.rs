@@ -1,169 +1,266 @@
 use yew::prelude::*;
-use yew_router::prelude::*;
 
-use crate::types::{GameRoom, GameType, AppRoute};
+use super::lobby_data::{
+    betting_name, format_chips, format_stakes, game_type_name, time_ago, LobbyTable, StaleTable,
+};
 
 #[derive(Properties, PartialEq)]
 pub struct RoomCardProps {
-    pub room: GameRoom,
+    pub table: LobbyTable,
+    /// Id of the signed-in player, to recognise their own seat.
+    pub my_id: String,
+    /// The player's bankroll, to flag tables they cannot buy into.
+    pub bankroll: i64,
+    /// A leave request for this table is in flight.
+    #[prop_or_default]
+    pub leaving: bool,
     pub on_join: Callback<String>,
+    pub on_leave: Callback<String>,
+    pub on_remove: Callback<String>,
+    pub on_copy_link: Callback<String>,
+    pub on_player_select: Callback<String>,
 }
 
 #[function_component(RoomCard)]
 pub fn room_card(props: &RoomCardProps) -> Html {
-    let room = &props.room;
-    let navigator = use_navigator().unwrap();
-    
-    let on_join_click = {
-        let room_id = room.id.clone();
-        let on_join = props.on_join.clone();
-        let navigator = navigator.clone();
-        
-        Callback::from(move |_: MouseEvent| {
-            on_join.emit(room_id.clone());
-            navigator.push(&AppRoute::Game { room_id: room_id.clone() });
-        })
-    };
+    let table = &props.table;
+    let room = &table.room;
+    let my_seat = table.seat_of(&props.my_id);
+    let seated = my_seat.is_some();
+    let full = table.is_full();
+    let too_expensive = !seated && room.min_buy_in > props.bankroll;
 
-    // Calculate occupancy percentage
-    let occupancy_percent = if room.max_players > 0 {
-        (room.current_players as f32 / room.max_players as f32 * 100.0) as u32
-    } else {
-        0
-    };
-
-    // Determine room status
-    let (status_class, status_text) = if room.current_players == 0 {
-        ("empty", "Empty")
-    } else if room.current_players == room.max_players {
+    let (status_class, status_text) = if full {
         ("full", "Full")
+    } else if table.hand_in_progress {
+        ("playing", "In play")
+    } else if room.current_players == 0 {
+        ("empty", "Empty")
     } else {
-        ("active", "Active")
+        ("waiting", "Waiting")
     };
 
-    // Game type icon and name
-    let (game_icon, game_name) = match room.game_type {
-        GameType::TexasHoldem => ("🃏", "Texas Hold'em"),
-        GameType::Omaha => ("🎯", "Omaha"),
-        GameType::OmahaHiLo => ("🎯", "Omaha Hi-Lo"),
-        GameType::SevenCardStud => ("🎲", "Seven Card Stud"),
+    let emit_id = |callback: &Callback<String>| {
+        let callback = callback.clone();
+        let id = room.id.clone();
+        Callback::from(move |_: MouseEvent| callback.emit(id.clone()))
     };
 
-    // Stakes format
-    let stakes_display = format!("${}/{}", room.small_blind, room.big_blind);
-    let buy_in_range = format!("${} - ${}", room.min_buy_in, room.max_buy_in);
-
-    // Disable join button if room is full
-    let can_join = room.current_players < room.max_players && room.is_active;
+    let seats_label = format!(
+        "{} of {} seats taken",
+        room.current_players, room.max_players
+    );
+    let short_id: String = room.id.chars().take(8).collect();
 
     html! {
-        <div class={classes!("room-card", status_class)}>
-            // Room Header
-            <div class="room-header">
-                <div class="room-title">
-                    <h4 class="room-name">{&room.name}</h4>
-                    {if room.is_private {
-                        html! { <span class="private-icon" title="Private Room">{"🔒"}</span> }
-                    } else {
-                        html! {}
-                    }}
+        <article
+            class={classes!("room-card", status_class, seated.then_some("seated"))}
+            aria-label={format!("Table {}", room.name)}
+        >
+            <header class="room-card-head">
+                <div class="room-card-title">
+                    <h4 class="room-name" title={room.name.clone()}>{&room.name}</h4>
+                    if room.is_private {
+                        <span class="room-private" title="Private table: not in the public list">{"🔒 Private"}</span>
+                    }
                 </div>
-                <div class={classes!("room-status", status_class)}>
-                    <span class="status-indicator"></span>
-                    <span class="status-text">{status_text}</span>
+                <span class={classes!("room-status", status_class)}>{status_text}</span>
+            </header>
+
+            <p class="room-game">
+                {game_type_name(&room.game_type)}
+                <span class="room-game-sep" aria-hidden="true">{"·"}</span>
+                { match &table.betting {
+                    Some(betting) => format!("{} cash game", betting_name(betting)),
+                    None => "Cash game".to_string(),
+                } }
+            </p>
+
+            <dl class="room-facts">
+                <div class="room-fact">
+                    <dt>{"Blinds"}</dt>
+                    <dd class="room-blinds">{format_stakes(room.small_blind, room.big_blind)}</dd>
                 </div>
+                <div class="room-fact">
+                    <dt>{"Buy-in"}</dt>
+                    <dd>{format!("{} – {}", format_chips(room.min_buy_in), format_chips(room.max_buy_in))}</dd>
+                </div>
+                <div class="room-fact seats">
+                    <dt>{"Seats"}</dt>
+                    <dd>
+                        <span class="room-seat-count">{format!("{}/{}", room.current_players, room.max_players)}</span>
+                        <span class="room-seat-dots" role="img" aria-label={seats_label}>
+                            { for (0..room.max_players).map(|index| html! {
+                                <span class={classes!("seat-dot", (index < room.current_players).then_some("taken"))}></span>
+                            }) }
+                        </span>
+                    </dd>
+                </div>
+            </dl>
+
+            <div class="room-players">
+                if room.current_players == 0 {
+                    <span class="room-players-empty">{"Nobody is seated yet"}</span>
+                } else if !table.players_known {
+                    <span class="room-players-empty">
+                        {format!("{} player{} seated", room.current_players, if room.current_players == 1 { "" } else { "s" })}
+                    </span>
+                } else {
+                    { for table.players.iter().map(|player| {
+                        let is_me = player.id == props.my_id;
+                        let onclick = {
+                            let callback = props.on_player_select.clone();
+                            let id = player.id.clone();
+                            Callback::from(move |_: MouseEvent| callback.emit(id.clone()))
+                        };
+                        html! {
+                            <button
+                                type="button"
+                                class={classes!("room-player-chip", is_me.then_some("me"))}
+                                title={format!("{} · {} chips · seat {}", player.username, format_chips(player.chips), player.seat + 1)}
+                                {onclick}
+                            >
+                                {&player.username}
+                                if is_me { <span class="room-player-you">{" (you)"}</span> }
+                            </button>
+                        }
+                    }) }
+                }
             </div>
 
-            // Game Info
-            <div class="room-info">
-                <div class="game-type">
-                    <span class="game-icon">{game_icon}</span>
-                    <span class="game-name">{game_name}</span>
-                </div>
-                
-                <div class="stakes-info">
-                    <div class="stakes">
-                        <label>{"Stakes:"}</label>
-                        <span class="stakes-value">{stakes_display}</span>
-                    </div>
-                    <div class="buy-in">
-                        <label>{"Buy-in:"}</label>
-                        <span class="buy-in-value">{buy_in_range}</span>
-                    </div>
-                </div>
-            </div>
+            if let Some(seat) = my_seat {
+                <p class="room-note seated-note">
+                    {format!("You are in seat {} with {} chips.", seat.seat + 1, format_chips(seat.chips))}
+                </p>
+            } else if full {
+                <p class="room-note">
+                    if table.waiting > 0 { {format!("{} waiting. ", table.waiting)} }
+                    {"Every seat is taken. A seat opens when a player leaves."}
+                </p>
+            } else if too_expensive {
+                <p class="room-note warning">
+                    {format!(
+                        "Minimum buy-in is {} chips; your bankroll is {}.",
+                        format_chips(room.min_buy_in),
+                        format_chips(props.bankroll)
+                    )}
+                </p>
+            }
 
-            // Player Info
-            <div class="player-info">
-                <div class="player-count">
-                    <div class="count-display">
-                        <span class="current-players">{room.current_players}</span>
-                        <span class="separator">{"/"}</span>
-                        <span class="max-players">{room.max_players}</span>
-                        <span class="players-label">{" players"}</span>
-                    </div>
-                    <div class="occupancy-bar">
-                        <div 
-                            class="occupancy-fill"
-                            style={format!("width: {}%", occupancy_percent)}
-                        ></div>
-                    </div>
-                </div>
-            </div>
-
-            // Actions
             <div class="room-actions">
-                if can_join {
-                    <button 
-                        class="join-btn primary"
-                        onclick={on_join_click}
+                if seated {
+                    <button type="button" class="lobby-btn primary join-btn" onclick={emit_id(&props.on_join)}>
+                        {"Return to table"}
+                    </button>
+                    <button
+                        type="button"
+                        class="lobby-btn ghost leave-btn"
+                        disabled={props.leaving}
+                        onclick={emit_id(&props.on_leave)}
                     >
-                        {"🚀 Join Game"}
+                        { if props.leaving { "Leaving…" } else { "Leave seat" } }
                     </button>
-                } else if room.current_players == room.max_players {
-                    <button class="join-btn disabled" disabled={true}>
-                        {"Room Full"}
-                    </button>
-                } else if !room.is_active {
-                    <button class="join-btn disabled" disabled={true}>
-                        {"Inactive"}
+                } else if full {
+                    <button type="button" class="lobby-btn primary join-btn" disabled=true>
+                        {"Table full"}
                     </button>
                 } else {
-                    <button class="join-btn secondary">
-                        {"👁 Spectate"}
+                    <button
+                        type="button"
+                        class="lobby-btn primary join-btn"
+                        disabled={too_expensive}
+                        onclick={emit_id(&props.on_join)}
+                    >
+                        { if too_expensive { "Not enough chips" } else { "Join table" } }
                     </button>
                 }
-                
-                // Additional actions dropdown
-                <div class="room-menu">
-                    <button class="menu-toggle">{"⋯"}</button>
-                    <div class="menu-dropdown">
-                        <button class="menu-item">{"⭐ Add to Favorites"}</button>
-                        <button class="menu-item">{"📊 Room Stats"}</button>
-                        {if !room.is_private {
-                            html! {
-                                <button class="menu-item">{"🔗 Share Room"}</button>
-                            }
-                        } else {
-                            html! {}
-                        }}
-                    </div>
-                </div>
+                <button
+                    type="button"
+                    class="lobby-btn ghost copy-link-btn"
+                    title="Copy an invite link other players can open or paste into Join by ID"
+                    onclick={emit_id(&props.on_copy_link)}
+                >
+                    {"Copy invite"}
+                </button>
             </div>
 
-            // Room Metadata (for advanced users)
-            <div class="room-metadata">
-                <div class="metadata-item">
-                    <span class="metadata-label">{"ID:"}</span>
-                    <span class="metadata-value room-id">{&room.id}</span>
-                </div>
-                <div class="metadata-item">
-                    <span class="metadata-label">{"Created:"}</span>
-                    <span class="metadata-value">
-                        {room.created_at.format("%H:%M").to_string()}
-                    </span>
-                </div>
+            <footer class="room-meta">
+                <span class="room-id" title={format!("Table ID {}", room.id)}>{format!("ID {}…", short_id)}</span>
+                if let Some(last_activity) = table.last_activity_ms {
+                    <span class="room-activity">{format!("Active {}", time_ago(last_activity))}</span>
+                } else if let Some(created) = table.created_ms {
+                    <span class="room-activity">{format!("Opened {}", time_ago(created))}</span>
+                }
+                if table.avg_pot > 0 {
+                    <span class="room-activity">{format!("Avg pot {}", format_chips(table.avg_pot))}</span>
+                }
+                if table.hands_per_hour > 0 {
+                    <span class="room-activity">{format!("{} hands/h", table.hands_per_hour)}</span>
+                }
+                if table.remembered && !table.listed && !seated {
+                    <button
+                        type="button"
+                        class="room-remove"
+                        title="Remove this table from your list (the table itself is not affected)"
+                        aria-label={format!("Remove {} from your list", room.name)}
+                        onclick={emit_id(&props.on_remove)}
+                    >
+                        {"Remove from list"}
+                    </button>
+                }
+            </footer>
+        </article>
+    }
+}
+
+#[derive(Properties, PartialEq)]
+pub struct StaleTablesProps {
+    pub tables: Vec<StaleTable>,
+    pub on_remove: Callback<String>,
+    pub on_remove_all: Callback<()>,
+}
+
+/// Remembered tables that could not be shown, with a way to drop them.
+#[function_component(StaleTables)]
+pub fn stale_tables(props: &StaleTablesProps) -> Html {
+    if props.tables.is_empty() {
+        return html! {};
+    }
+    let gone_count = props.tables.iter().filter(|table| table.gone).count();
+    let on_remove_all = {
+        let callback = props.on_remove_all.clone();
+        Callback::from(move |_: MouseEvent| callback.emit(()))
+    };
+
+    html! {
+        <section class="stale-tables" aria-label="Tables that could not be loaded">
+            <div class="stale-head">
+                <h4>{format!("{} table{} in your list could not be shown", props.tables.len(), if props.tables.len() == 1 { "" } else { "s" })}</h4>
+                if gone_count > 0 {
+                    <button type="button" class="lobby-btn ghost small" onclick={on_remove_all}>
+                        { if gone_count == 1 { "Remove it".to_string() } else { format!("Remove all {} missing", gone_count) } }
+                    </button>
+                }
             </div>
-        </div>
+            <ul class="stale-list">
+                { for props.tables.iter().map(|table| {
+                    let onclick = {
+                        let callback = props.on_remove.clone();
+                        let id = table.id.clone();
+                        Callback::from(move |_: MouseEvent| callback.emit(id.clone()))
+                    };
+                    html! {
+                        <li class="stale-item">
+                            <code class="stale-id">{&table.id}</code>
+                            <span class="stale-reason">{&table.reason}</span>
+                            <button type="button" class="room-remove" {onclick}
+                                aria-label={format!("Remove table {} from your list", table.id)}>
+                                {"Remove"}
+                            </button>
+                        </li>
+                    }
+                }) }
+            </ul>
+        </section>
     }
 }

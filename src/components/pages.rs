@@ -1,71 +1,283 @@
+// Static pages: home, poker rules, help and the 404 page.
 use yew::prelude::*;
 use yew_router::prelude::*;
-use gloo_storage::{LocalStorage, Storage};
-use crate::types::{AppRoute, User};
+
+use crate::types::AppRoute;
+use crate::utils::validation::{PASSWORD_MIN, USERNAME_MAX, USERNAME_MIN};
+
+#[derive(Properties, PartialEq)]
+pub struct HomePageProps {
+    pub signed_in: bool,
+}
 
 #[function_component(HomePage)]
-pub fn home_page() -> Html {
-    // Check if user is authenticated
-    let is_authenticated = LocalStorage::get::<User>("primo_poker_user").is_ok();
-    
+pub fn home_page(props: &HomePageProps) -> Html {
     html! {
         <div class="home-page">
-            <div class="hero-section">
-                <div class="hero-content">
-                    <h1 class="hero-title">{"Welcome to Primo Poker"}</h1>
-                    <p class="hero-subtitle">{"Your premium WebAssembly poker experience"}</p>
-                    
-                    <div class="hero-actions">
-                        if is_authenticated {
-                            <Link<AppRoute> to={AppRoute::Lobby} classes="btn btn-primary btn-large">
-                                {"Enter Lobby"}
-                            </Link<AppRoute>>
-                            <Link<AppRoute> to={AppRoute::Profile} classes="btn btn-secondary">
-                                {"View Profile"}
-                            </Link<AppRoute>>
-                        } else {
-                            <Link<AppRoute> to={AppRoute::Login} classes="btn btn-primary btn-large">
-                                {"Sign In"}
-                            </Link<AppRoute>>
-                            <Link<AppRoute> to={AppRoute::Register} classes="btn btn-secondary">
-                                {"Create Account"}
-                            </Link<AppRoute>>
-                        }
-                    </div>
+            <section class="hero-section">
+                <h1 class="hero-title">{"Primo Poker"}</h1>
+                <p class="hero-subtitle">
+                    {"Real-time Texas Hold'em with friends, right in your browser."}
+                </p>
+                <div class="hero-actions">
+                    if props.signed_in {
+                        <Link<AppRoute> to={AppRoute::Lobby} classes="btn btn-primary btn-large">
+                            {"Enter the lobby"}
+                        </Link<AppRoute>>
+                        <Link<AppRoute> to={AppRoute::Profile} classes="btn btn-secondary btn-large">
+                            {"Your profile"}
+                        </Link<AppRoute>>
+                    } else {
+                        <Link<AppRoute> to={AppRoute::Register} classes="btn btn-primary btn-large">
+                            {"Create account"}
+                        </Link<AppRoute>>
+                        <Link<AppRoute> to={AppRoute::Login} classes="btn btn-secondary btn-large">
+                            {"Sign in"}
+                        </Link<AppRoute>>
+                    }
                 </div>
-            </div>
-            
-            <div class="features-section">
-                <h2>{"Why Choose Primo Poker?"}</h2>
-                <div class="features-grid">
-                    <div class="feature-card">
-                        <h3>{"⚡ Lightning Fast"}</h3>
-                        <p>{"Built with WebAssembly for optimal performance"}</p>
-                    </div>
-                    <div class="feature-card">
-                        <h3>{"🎯 Fair Play"}</h3>
-                        <p>{"Provably fair algorithms and secure gameplay"}</p>
-                    </div>
-                    <div class="feature-card">
-                        <h3>{"🌍 Play Anywhere"}</h3>
-                        <p>{"Cross-platform support - play on any device"}</p>
-                    </div>
-                    <div class="feature-card">
-                        <h3>{"👥 Social Gaming"}</h3>
-                        <p>{"Connect with players from around the world"}</p>
-                    </div>
-                </div>
-            </div>
+                <p class="hero-note">
+                    {"Play chips only. New to the game? "}
+                    <Link<AppRoute> to={AppRoute::Rules}>{"Read the rules"}</Link<AppRoute>>
+                    {"."}
+                </p>
+            </section>
+
+            <section class="features-section" aria-labelledby="how-it-works">
+                <h2 id="how-it-works">{"How it works"}</h2>
+                <ol class="features-grid">
+                    <li class="feature-card">
+                        <h3>{"1. Create an account"}</h3>
+                        <p>{"Pick a username and you get a bankroll of play chips. No real money is involved."}</p>
+                    </li>
+                    <li class="feature-card">
+                        <h3>{"2. Open a table"}</h3>
+                        <p>{"Choose the blinds, buy-in range and number of seats, or make the table private with a password."}</p>
+                    </li>
+                    <li class="feature-card">
+                        <h3>{"3. Invite your friends"}</h3>
+                        <p>{"Send them the table's invite link or ID. They open the link, or paste the ID into \"Join by ID\" in their lobby."}</p>
+                    </li>
+                    <li class="feature-card">
+                        <h3>{"4. Play"}</h3>
+                        <p>{"Cards, bets and chat arrive live over a WebSocket connection, on desktop or phone."}</p>
+                    </li>
+                </ol>
+            </section>
         </div>
     }
 }
 
 #[function_component(NotFoundPage)]
 pub fn not_found_page() -> Html {
+    let path = web_sys::window()
+        .and_then(|window| window.location().pathname().ok())
+        .unwrap_or_default();
     html! {
         <div class="not-found-page">
-            <h1>{"404 - Page Not Found"}</h1>
-            <p>{"The page you're looking for doesn't exist."}</p>
+            <p class="not-found-code" aria-hidden="true">{"404"}</p>
+            <h1>{"Page not found"}</h1>
+            <p class="not-found-text">
+                {"There is nothing at "}<code>{path}</code>
+                {". The link may be mistyped or out of date."}
+            </p>
+            <div class="hero-actions">
+                <Link<AppRoute> to={AppRoute::Lobby} classes="btn btn-primary">{"Go to the lobby"}</Link<AppRoute>>
+                <Link<AppRoute> to={AppRoute::Home} classes="btn btn-secondary">{"Home"}</Link<AppRoute>>
+            </div>
         </div>
+    }
+}
+
+#[function_component(RulesPage)]
+pub fn rules_page() -> Html {
+    let rankings: [(&str, &str, &str); 10] = [
+        ("Royal flush", "A K Q J 10, all of one suit", "A♠ K♠ Q♠ J♠ 10♠"),
+        ("Straight flush", "Five cards in sequence, all of one suit", "9♥ 8♥ 7♥ 6♥ 5♥"),
+        ("Four of a kind", "Four cards of the same rank", "Q♣ Q♦ Q♥ Q♠ 4♦"),
+        ("Full house", "Three of a kind plus a pair", "J♠ J♥ J♦ 8♣ 8♠"),
+        ("Flush", "Five cards of one suit, not in sequence", "A♦ J♦ 8♦ 6♦ 2♦"),
+        ("Straight", "Five cards in sequence, mixed suits", "10♠ 9♦ 8♥ 7♣ 6♠"),
+        ("Three of a kind", "Three cards of the same rank", "7♠ 7♦ 7♣ K♥ 3♠"),
+        ("Two pair", "Two different pairs", "A♣ A♦ 9♠ 9♥ 5♦"),
+        ("One pair", "Two cards of the same rank", "K♠ K♥ 10♦ 6♣ 2♠"),
+        ("High card", "None of the above; the highest card plays", "A♥ J♣ 8♠ 5♦ 3♣"),
+    ];
+
+    html! {
+        <article class="doc-page">
+            <h1>{"Texas Hold'em rules"}</h1>
+            <p class="doc-lead">
+                {"Each player gets two private cards and shares five community cards. \
+                  The best five-card hand made from those seven wins the pot, and so does \
+                  anyone who gets every other player to fold."}
+            </p>
+
+            <section>
+                <h2>{"A hand, step by step"}</h2>
+                <ol class="doc-steps">
+                    <li>
+                        <strong>{"Blinds. "}</strong>
+                        {"The dealer button moves one seat clockwise each hand. The player to its \
+                          left posts the small blind and the next player posts the big blind, so \
+                          there is always something to play for. With two players, the button posts \
+                          the small blind."}
+                    </li>
+                    <li>
+                        <strong>{"Pre-flop. "}</strong>
+                        {"Everyone receives two hole cards, face down. Betting starts with the player \
+                          to the left of the big blind."}
+                    </li>
+                    <li>
+                        <strong>{"Flop. "}</strong>
+                        {"Three community cards are dealt face up, followed by a betting round that \
+                          starts with the first active player to the left of the button."}
+                    </li>
+                    <li>
+                        <strong>{"Turn. "}</strong>
+                        {"A fourth community card, and another betting round."}
+                    </li>
+                    <li>
+                        <strong>{"River. "}</strong>
+                        {"The fifth and last community card, and the final betting round."}
+                    </li>
+                    <li>
+                        <strong>{"Showdown. "}</strong>
+                        {"If two or more players remain, they show their cards and the best \
+                          five-card hand takes the pot. Equal hands split it."}
+                    </li>
+                </ol>
+            </section>
+
+            <section>
+                <h2>{"Your options when it is your turn"}</h2>
+                <dl class="doc-terms">
+                    <dt>{"Fold"}</dt>
+                    <dd>{"Give up your cards and any chips you have put in this hand."}</dd>
+                    <dt>{"Check"}</dt>
+                    <dd>{"Pass the action on without betting. Only possible when nobody has bet in this round."}</dd>
+                    <dt>{"Call"}</dt>
+                    <dd>{"Match the current bet to stay in the hand."}</dd>
+                    <dt>{"Bet"}</dt>
+                    <dd>{"Put in the first chips of a betting round. The minimum is one big blind."}</dd>
+                    <dt>{"Raise"}</dt>
+                    <dd>{"Increase the current bet. A raise must be at least as large as the previous bet or raise in that round."}</dd>
+                    <dt>{"All-in"}</dt>
+                    <dd>{"Bet every chip you have at the table. You can only win, from each opponent, as much as you put in yourself."}</dd>
+                </dl>
+                <p>
+                    {"Tables here are no-limit: at any turn you may bet any amount from the minimum up to your whole stack. \
+                      A betting round ends when every player still in the hand has put in the same amount or is all-in."}
+                </p>
+            </section>
+
+            <section>
+                <h2>{"Hand rankings, strongest first"}</h2>
+                <div class="doc-table-wrap">
+                    <table class="doc-table">
+                        <thead>
+                            <tr>
+                                <th scope="col">{"Hand"}</th>
+                                <th scope="col">{"What it is"}</th>
+                                <th scope="col">{"Example"}</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            { for rankings.iter().map(|(name, what, example)| html! {
+                                <tr>
+                                    <th scope="row">{*name}</th>
+                                    <td>{*what}</td>
+                                    <td class="doc-cards">{*example}</td>
+                                </tr>
+                            }) }
+                        </tbody>
+                    </table>
+                </div>
+                <p>
+                    {"Suits are never ranked against each other. When two players hold the same kind of hand, \
+                      the higher cards win: a pair of kings beats a pair of tens, and if the pairs match, \
+                      the highest side card (the kicker) decides. The ace is high, but can also be the low card in the straight 5-4-3-2-A."}
+                </p>
+            </section>
+
+            <p class="doc-footer-link">
+                <Link<AppRoute> to={AppRoute::Help}>{"How to use Primo Poker"}</Link<AppRoute>>
+            </p>
+        </article>
+    }
+}
+
+#[function_component(HelpPage)]
+pub fn help_page() -> Html {
+    html! {
+        <article class="doc-page">
+            <h1>{"Help"}</h1>
+            <p class="doc-lead">{"How to get to a table and what to expect when you are there."}</p>
+
+            <section>
+                <h2>{"Accounts"}</h2>
+                <ul>
+                    <li>{format!(
+                        "Usernames are {} to {} characters: letters, numbers, underscores and hyphens. Passwords need at least {} characters.",
+                        USERNAME_MIN, USERNAME_MAX, PASSWORD_MIN
+                    )}</li>
+                    <li>{"You can sign in with your username or your email address. Usernames are case-sensitive."}</li>
+                    <li>{"Tick \"Remember me\" to stay signed in on this device after closing the browser. Without it, the session ends when you close the tab."}</li>
+                    <li>{"You stay signed in while you keep playing: the session is renewed in the background. If it can no longer be renewed you are asked to sign in again and then returned to where you were."}</li>
+                    <li>{"Keep your password somewhere safe."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2>{"Playing with friends"}</h2>
+                <ol>
+                    <li>{"In the lobby, create a table and choose blinds, buy-in range and seats."}</li>
+                    <li>{"Pick your buy-in and take a seat."}</li>
+                    <li>{"Send your friends the table's invite link, or its ID (the last part of the table's address). They open the link, or paste the ID into \"Join by ID\" in their lobby. Anyone who is not signed in is asked to sign in first and then taken to the table."}</li>
+                    <li>{"A hand is dealt automatically as soon as two players are seated, and the next one follows shortly after each hand ends."}</li>
+                    <li>{"At the end of a hand the winner is announced and the pot is added to their stack."}</li>
+                </ol>
+                <p>{"The lobby lists every open public table, so your friends can also find your table there. Private tables are reached by invite link or ID."}</p>
+                <p>{"Players you meet can be added as friends from the lobby. Friend requests you receive appear there too."}</p>
+            </section>
+
+            <section>
+                <h2>{"Chips"}</h2>
+                <ul>
+                    <li>{"All chips are play chips. They cannot be bought, sold or cashed out for money."}</li>
+                    <li>{"Your bankroll is shown next to your name at the top of every page, and with its transactions on your profile."}</li>
+                    <li>{"On your profile you can add chips to your bankroll or remove them. The server limits how many chips can be moved in a day."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2>{"Your profile"}</h2>
+                <ul>
+                    <li>{"Your display name, a short bio and whether other players may view your profile are set on the profile page and stored with your account."}</li>
+                    <li>{"A private profile cannot be opened by other players. At the table everyone sees your username."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2>{"Current limitations"}</h2>
+                <ul>
+                    <li>{"A buy-in is taken out of your bankroll when you sit down and your stack is returned to it when you leave. Older servers keep the two separate."}</li>
+                    <li>{"Player statistics appear on your profile once the server has recorded them. Leaderboards and tournaments are not available yet."}</li>
+                    <li>{"There is no password reset yet."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2>{"Trouble connecting?"}</h2>
+                <ul>
+                    <li>{"A red bar at the top of the page means the poker server cannot be reached. The page keeps retrying and the bar disappears once the server answers."}</li>
+                    <li>{"If a table stops updating, reload the page. You keep your seat and are reconnected."}</li>
+                </ul>
+            </section>
+
+            <p class="doc-footer-link">
+                <Link<AppRoute> to={AppRoute::Rules}>{"Texas Hold'em rules"}</Link<AppRoute>>
+            </p>
+        </article>
     }
 }

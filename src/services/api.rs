@@ -1,0 +1,448 @@
+// Thin HTTP client for the serverless backend.
+//
+// Every endpoint answers with the envelope
+//   { "success": bool, "data": T, "error": { "code", "message" }, "timestamp" }
+// Authenticated calls send the JWT access token as a Bearer header and, on a
+// 401, refresh the token pair once and retry. When the session cannot be
+// renewed it is cleared, which the app shell turns into a return to login.
+//
+// Session storage: with "Remember me" the tokens and user record live in
+// localStorage; without it they live in sessionStorage and end with the tab.
+use std::cell::{Cell, RefCell};
+
+use futures::future::{FutureExt, LocalBoxFuture, Shared};
+use gloo_net::http::{Request, RequestBuilder, Response};
+use gloo_storage::{LocalStorage, SessionStorage, Storage};
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::config;
+use crate::types::PokerError;
+
+pub const TOKEN_KEY: &str = "primo_poker_token";
+pub const REFRESH_TOKEN_KEY: &str = "primo_poker_refresh_token";
+pub const USER_KEY: &str = "primo_poker_user";
+/// One-shot message shown on the login page (for example after an expired session).
+pub const NOTICE_KEY: &str = "primo_poker_notice";
+
+/// Fired on `window` whenever the stored session (tokens or user) changes.
+pub const SESSION_EVENT: &str = "primo-session";
+/// Fired on `window` whenever the backend becomes reachable or unreachable.
+pub const NETWORK_EVENT: &str = "primo-network";
+
+pub const SESSION_EXPIRED_NOTICE: &str = "Your session has expired. Please sign in again.";
+
+/// Shown when the server is up but the browser was not allowed to complete
+/// a request to one endpoint (missing or failing CORS headers).
+pub const BROWSER_REFUSED_MESSAGE: &str =
+    "The poker server does not accept this request from a web page (its cross-origin settings block it).";
+/// How long a refused endpoint is left alone before it is tried again.
+const REFUSED_RETRY_MS: f64 = 30_000.0;
+
+thread_local! {
+    /// Endpoints the browser could not call although the server answers, with
+    /// the time of the last attempt.
+    static REFUSED_ENDPOINTS: RefCell<std::collections::HashMap<String, f64>> =
+        RefCell::new(std::collections::HashMap::new());
+    static SERVER_UNREACHABLE: Cell<bool> = const { Cell::new(false) };
+    static SIGNED_OUT_BY_USER: Cell<bool> = const { Cell::new(false) };
+    static REFRESH_IN_FLIGHT: RefCell<Option<Shared<LocalBoxFuture<'static, RefreshOutcome>>>> =
+        const { RefCell::new(None) };
+}
+
+/// How an attempt to renew the token pair ended.
+#[derive(Clone, PartialEq)]
+enum RefreshOutcome {
+    Renewed,
+    /// The server refused: the session is over.
+    Rejected,
+    /// The server could not be asked.
+    Unreachable(String),
+}
+
+fn notify(event_name: &str) {
+    if let (Some(window), Ok(event)) = (web_sys::window(), web_sys::Event::new(event_name)) {
+        let _ = window.dispatch_event(&event);
+    }
+}
+
+/// True after the most recent request could not reach the backend at all.
+pub fn server_unreachable() -> bool {
+    SERVER_UNREACHABLE.with(Cell::get)
+}
+
+fn set_unreachable(unreachable: bool) {
+    let changed = SERVER_UNREACHABLE.with(|flag| flag.replace(unreachable) != unreachable);
+    if changed {
+        notify(NETWORK_EVENT);
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Tokens {
+    pub access_token: String,
+    pub refresh_token: String,
+}
+
+/// Read a session value from whichever store holds the session.
+pub fn session_get<T: DeserializeOwned>(key: &str) -> Option<T> {
+    SessionStorage::get::<T>(key)
+        .ok()
+        .or_else(|| LocalStorage::get::<T>(key).ok())
+}
+
+/// Write a session value to the store that already holds the session
+/// (localStorage unless the session was started without "Remember me").
+pub fn session_set<T: Serialize>(key: &str, value: &T) {
+    let tab_only = SessionStorage::get::<String>(TOKEN_KEY).is_ok();
+    if tab_only {
+        let _ = SessionStorage::set(key, value);
+    } else {
+        let _ = LocalStorage::set(key, value);
+    }
+}
+
+pub fn access_token() -> Option<String> {
+    session_get::<String>(TOKEN_KEY)
+}
+
+/// Start a session. `remember` keeps it across browser restarts.
+pub fn begin_session(tokens: &Tokens, remember: bool) {
+    SIGNED_OUT_BY_USER.with(|flag| flag.set(false));
+    for key in [TOKEN_KEY, REFRESH_TOKEN_KEY, USER_KEY] {
+        SessionStorage::delete(key);
+        LocalStorage::delete(key);
+    }
+    if remember {
+        let _ = LocalStorage::set(TOKEN_KEY, &tokens.access_token);
+        let _ = LocalStorage::set(REFRESH_TOKEN_KEY, &tokens.refresh_token);
+    } else {
+        let _ = SessionStorage::set(TOKEN_KEY, &tokens.access_token);
+        let _ = SessionStorage::set(REFRESH_TOKEN_KEY, &tokens.refresh_token);
+    }
+}
+
+/// Replace the token pair of the current session, keeping its store.
+pub fn store_tokens(tokens: &Tokens) {
+    session_set(TOKEN_KEY, &tokens.access_token);
+    session_set(REFRESH_TOKEN_KEY, &tokens.refresh_token);
+}
+
+pub fn clear_session() {
+    let had_session = access_token().is_some() || session_get::<Value>(USER_KEY).is_some();
+    for key in [TOKEN_KEY, REFRESH_TOKEN_KEY, USER_KEY] {
+        SessionStorage::delete(key);
+        LocalStorage::delete(key);
+    }
+    if had_session {
+        notify(SESSION_EVENT);
+    }
+}
+
+/// End the session because the user asked to (as opposed to it expiring).
+pub fn sign_out() {
+    SIGNED_OUT_BY_USER.with(|flag| flag.set(true));
+    SessionStorage::delete(NOTICE_KEY);
+    clear_session();
+}
+
+/// True when the last session ended with an explicit sign-out.
+pub fn signed_out_by_user() -> bool {
+    SIGNED_OUT_BY_USER.with(Cell::get)
+}
+
+/// Tell listeners (the app shell) that the stored session changed.
+pub fn session_changed() {
+    notify(SESSION_EVENT);
+}
+
+/// The session is no longer valid: drop it and leave a note for the login page.
+fn expire_session() {
+    if access_token().is_some() {
+        let _ = SessionStorage::set(NOTICE_KEY, SESSION_EXPIRED_NOTICE);
+    }
+    clear_session();
+}
+
+/// Take the one-shot login notice, if any.
+pub fn take_notice() -> Option<String> {
+    let notice = SessionStorage::get::<String>(NOTICE_KEY).ok();
+    SessionStorage::delete(NOTICE_KEY);
+    notice
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Auth {
+    None,
+    Bearer,
+}
+
+pub async fn get<T: DeserializeOwned>(path: &str, auth: Auth) -> Result<T, PokerError> {
+    request::<(), T>("GET", path, None, auth).await
+}
+
+pub async fn post<B: Serialize, T: DeserializeOwned>(
+    path: &str,
+    body: &B,
+    auth: Auth,
+) -> Result<T, PokerError> {
+    request("POST", path, Some(body), auth).await
+}
+
+pub async fn put<B: Serialize, T: DeserializeOwned>(
+    path: &str,
+    body: &B,
+    auth: Auth,
+) -> Result<T, PokerError> {
+    request("PUT", path, Some(body), auth).await
+}
+
+async fn request<B: Serialize, T: DeserializeOwned>(
+    method: &str,
+    path: &str,
+    body: Option<&B>,
+    auth: Auth,
+) -> Result<T, PokerError> {
+    if auth == Auth::Bearer && access_token().is_none() {
+        expire_session();
+        return Err(PokerError::AuthenticationError("Please sign in again".to_string()));
+    }
+
+    let token_used = access_token();
+    let mut response = send(method, path, body, auth).await?;
+
+    if response.status() == 401 && auth == Auth::Bearer {
+        // Another request may have renewed the tokens while this one was in
+        // flight; only ask for new ones if the rejected token is still current.
+        let renewal = if access_token() == token_used {
+            refresh_tokens().await
+        } else {
+            Ok(())
+        };
+        match renewal {
+            Ok(()) => response = send(method, path, body, auth).await?,
+            // The server could not be asked; the session may still be fine.
+            Err(PokerError::NetworkError(message)) => {
+                return Err(PokerError::NetworkError(message))
+            }
+            Err(_) => {}
+        }
+        if response.status() == 401 {
+            expire_session();
+        }
+    }
+
+    let status = response.status();
+    let text = response
+        .text()
+        .await
+        .map_err(|e| PokerError::NetworkError(e.to_string()))?;
+    let value: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+
+    let succeeded = (200..300).contains(&status)
+        && value.get("success").and_then(Value::as_bool).unwrap_or(true);
+    if !succeeded {
+        let message = error_message(&value)
+            .unwrap_or_else(|| format!("Request failed with status {}", status));
+        return Err(if status == 401 {
+            PokerError::AuthenticationError(message)
+        } else {
+            PokerError::GameError(message)
+        });
+    }
+
+    let data = value.get("data").cloned().unwrap_or(value);
+    serde_json::from_value(data).map_err(PokerError::SerializationError)
+}
+
+async fn send<B: Serialize>(
+    method: &str,
+    path: &str,
+    body: Option<&B>,
+    auth: Auth,
+) -> Result<Response, PokerError> {
+    let url = format!("{}{}", config::api_base(), path);
+    let mut builder: RequestBuilder = match method {
+        "POST" => Request::post(&url),
+        "PUT" => Request::put(&url),
+        _ => Request::get(&url),
+    };
+    if auth == Auth::Bearer {
+        let token = access_token()
+            .ok_or_else(|| PokerError::AuthenticationError("Please sign in again".to_string()))?;
+        builder = builder.header("Authorization", &format!("Bearer {}", token));
+    }
+    let request = match body {
+        Some(body) => builder
+            .json(body)
+            .map_err(|e| PokerError::NetworkError(e.to_string()))?,
+        None if method != "GET" => builder
+            .json(&serde_json::json!({}))
+            .map_err(|e| PokerError::NetworkError(e.to_string()))?,
+        None => builder
+            .build()
+            .map_err(|e| PokerError::NetworkError(e.to_string()))?,
+    };
+
+    // A browser reports a request refused by the server's cross-origin rules
+    // exactly like a dead connection. Tell the two apart with the health
+    // endpoint, so one refused endpoint is not announced as "server down".
+    let endpoint = path.split('?').next().unwrap_or(path).to_string();
+    let now = js_sys::Date::now();
+    let refused_at = REFUSED_ENDPOINTS.with(|map| map.borrow().get(&endpoint).copied());
+    if refused_at.is_some_and(|at| now - at < REFUSED_RETRY_MS) {
+        return Err(PokerError::GameError(BROWSER_REFUSED_MESSAGE.to_string()));
+    }
+    match request.send().await {
+        Ok(response) => {
+            REFUSED_ENDPOINTS.with(|map| map.borrow_mut().remove(&endpoint));
+            set_unreachable(false);
+            Ok(response)
+        }
+        Err(error) => {
+            let server_answers = Request::get(&format!("{}/api/health", config::api_base()))
+                .send()
+                .await
+                .is_ok();
+            if server_answers {
+                REFUSED_ENDPOINTS.with(|map| map.borrow_mut().insert(endpoint, now));
+                set_unreachable(false);
+                Err(PokerError::GameError(BROWSER_REFUSED_MESSAGE.to_string()))
+            } else {
+                set_unreachable(true);
+                Err(PokerError::NetworkError(format!(
+                    "Could not reach the poker server ({})",
+                    error
+                )))
+            }
+        }
+    }
+}
+
+/// Send a request and keep the "server unreachable" flag up to date.
+async fn deliver(request: Request) -> Result<Response, PokerError> {
+    match request.send().await {
+        Ok(response) => {
+            set_unreachable(false);
+            Ok(response)
+        }
+        Err(error) => {
+            set_unreachable(true);
+            Err(PokerError::NetworkError(format!(
+                "Could not reach the poker server ({})",
+                error
+            )))
+        }
+    }
+}
+
+/// Exchange the stored refresh token for a new token pair. Requests that
+/// fail at the same moment share one exchange, so a single-use refresh token
+/// is never spent twice.
+pub async fn refresh_tokens() -> Result<(), PokerError> {
+    let shared = REFRESH_IN_FLIGHT.with(|slot| {
+        slot.borrow_mut()
+            .get_or_insert_with(|| {
+                async {
+                    let outcome = exchange_refresh_token().await;
+                    REFRESH_IN_FLIGHT.with(|slot| slot.borrow_mut().take());
+                    outcome
+                }
+                .boxed_local()
+                .shared()
+            })
+            .clone()
+    });
+    match shared.await {
+        RefreshOutcome::Renewed => Ok(()),
+        RefreshOutcome::Rejected => {
+            Err(PokerError::AuthenticationError("Session expired".to_string()))
+        }
+        RefreshOutcome::Unreachable(message) => Err(PokerError::NetworkError(message)),
+    }
+}
+
+async fn exchange_refresh_token() -> RefreshOutcome {
+    let Some(refresh_token) = session_get::<String>(REFRESH_TOKEN_KEY) else {
+        return RefreshOutcome::Rejected;
+    };
+    let url = format!("{}/api/auth/refresh", config::api_base());
+    let request = match Request::post(&url).json(&serde_json::json!({ "refreshToken": refresh_token })) {
+        Ok(request) => request,
+        Err(error) => return RefreshOutcome::Unreachable(error.to_string()),
+    };
+    let response = match deliver(request).await {
+        Ok(response) => response,
+        Err(error) => return RefreshOutcome::Unreachable(error.to_string()),
+    };
+    if !response.ok() {
+        return RefreshOutcome::Rejected;
+    }
+    let tokens = response
+        .json::<Value>()
+        .await
+        .ok()
+        .and_then(|value| value.get("data").cloned())
+        .and_then(|data| serde_json::from_value::<Tokens>(data).ok());
+    match tokens {
+        Some(tokens) => {
+            store_tokens(&tokens);
+            RefreshOutcome::Renewed
+        }
+        None => RefreshOutcome::Rejected,
+    }
+}
+
+/// Pull a human-readable message out of an error envelope. Table errors are
+/// relayed from the Durable Object as a JSON string inside `error.message`,
+/// so unwrap one level of nesting when present.
+fn error_message(value: &Value) -> Option<String> {
+    let error = value.get("error")?;
+    let message = match error {
+        Value::String(s) => s.clone(),
+        other => other.get("message")?.as_str()?.to_string(),
+    };
+    if let Ok(inner) = serde_json::from_str::<Value>(&message) {
+        if let Some(nested) = error_message(&inner) {
+            return Some(nested);
+        }
+        if let Some(details) = inner.get("details").and_then(Value::as_str) {
+            return Some(details.to_string());
+        }
+    }
+    Some(message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_message;
+    use serde_json::json;
+
+    #[test]
+    fn reads_plain_envelope_message() {
+        let value = json!({"success": false, "error": {"code": "409", "message": "Username already exists"}});
+        assert_eq!(error_message(&value).as_deref(), Some("Username already exists"));
+    }
+
+    #[test]
+    fn reads_string_error() {
+        assert_eq!(error_message(&json!({"error": "Nope"})).as_deref(), Some("Nope"));
+    }
+
+    #[test]
+    fn unwraps_nested_table_error() {
+        let inner = json!({"success": false, "error": "Player already at table"}).to_string();
+        let value = json!({"success": false, "error": {"code": "400", "message": inner}});
+        assert_eq!(error_message(&value).as_deref(), Some("Player already at table"));
+        let inner = json!({"details": "Seat taken"}).to_string();
+        let value = json!({"error": {"message": inner}});
+        assert_eq!(error_message(&value).as_deref(), Some("Seat taken"));
+    }
+
+    #[test]
+    fn missing_error_gives_none() {
+        assert_eq!(error_message(&json!({"success": true})), None);
+    }
+}

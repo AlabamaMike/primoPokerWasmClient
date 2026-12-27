@@ -1,4 +1,5 @@
-/* Phase 3: Enhanced UI Components Library */
+/* Component gallery (the /demo route) and shared widgets: modal, toast,
+   badge, card, spinner, skeleton. Form fields are styled in auth.css. */
 
 /* Enhanced Button System */
 .btn {
@@ -584,42 +585,9 @@
   margin-bottom: 1.5rem;
 }
 
-.form-label {
-  display: block;
-  font-size: 0.9rem;
-  font-weight: 500;
-  color: #374151;
-  margin-bottom: 0.5rem;
-}
-
 .required {
   color: #ef4444;
   margin-left: 0.25rem;
-}
-
-.form-input {
-  width: 100%;
-  padding: 0.75rem 1rem;
-  border: 2px solid #d1d5db;
-  border-radius: 8px;
-  font-size: 1rem;
-  transition: all 0.2s ease;
-  background: white;
-}
-
-.form-input:focus {
-  outline: none;
-  border-color: #4caf50;
-  box-shadow: 0 0 0 3px rgba(76, 175, 80, 0.1);
-}
-
-.form-input.error {
-  border-color: #ef4444;
-}
-
-.form-input.error:focus {
-  border-color: #ef4444;
-  box-shadow: 0 0 0 3px rgba(239, 68, 68, 0.1);
 }
 
 .form-error {
@@ -693,23 +661,14 @@
 }
 
 /* Focus indicators for accessibility */
-*:focus {
-  outline: 2px solid #4caf50;
+:focus-visible {
+  outline: 2px solid var(--accent-gold-light);
   outline-offset: 2px;
-}
-
-.btn:focus {
-  outline: none;
-  box-shadow: 0 0 0 3px rgba(76, 175, 80, 0.3);
 }
 
 /* High contrast mode support */
 @media (prefers-contrast: high) {
   .btn {
-    border-width: 2px;
-  }
-  
-  .form-input {
     border-width: 2px;
   }
   
@@ -733,41 +692,6 @@
   .btn-spinner,
   .spinner-ring {
     animation: none;
-  }
-}
-
-/* Dark mode support */
-@media (prefers-color-scheme: dark) {
-  .card {
-    background: #1e293b;
-    border-color: #475569;
-    color: #f1f5f9;
-  }
-  
-  .form-input {
-    background: #1e293b;
-    border-color: #475569;
-    color: #f1f5f9;
-  }
-  
-  .form-input:focus {
-    border-color: #4caf50;
-  }
-  
-  .modal-content {
-    background: #1e293b;
-    color: #f1f5f9;
-  }
-  
-  .toast {
-    background: #1e293b;
-    border-color: #475569;
-    color: #f1f5f9;
-  }
-  
-  .skeleton {
-    background: linear-gradient(90deg, #334155 25%, #475569 50%, #334155 75%);
-    background-size: 200% 100%;
   }
 }
 
@@ -866,4 +790,21 @@
   .loading-demo {
     flex-direction: column;
   }
+}
+
+/* The gallery sits on light cards; adapt the dark-theme buttons and title */
+.component-demo > h1 {
+  color: #ffffff;
+}
+
+.component-demo .btn-secondary {
+  color: #1f2937;
+  border-color: #9ca3af;
+  background: #e5e7eb;
+}
+
+.component-demo .btn-danger {
+  color: #ffffff;
+  background: #dc2626;
+  border-color: #dc2626;
 }
