@@ -18,6 +18,9 @@ use crate::types::{AppRoute, GameRoom, PokerError, RoomFilter, User};
 const REFRESH_INTERVAL_MS: u32 = 10_000;
 /// Friends and requests are reloaded on every this-many-th list refresh.
 const SOCIAL_EVERY_N_TICKS: u32 = 3;
+/// Shortest gap between the lobby's own profile-and-wallet refreshes. The
+/// server allows about five wallet reads a minute per player.
+const USER_REFRESH_GAP_MS: f64 = 30_000.0;
 
 /// The bankroll to hold buy-ins against. When the wallet could not be read
 /// the amount is unknown, and nothing is ruled out on its account: the server
@@ -70,6 +73,12 @@ pub struct LobbyPage {
     /// Friends, requests and (old backend) browser-only favourites.
     social: SocialView,
     ticks: u32,
+    /// When the lobby last re-read profile and wallet (ms since the epoch).
+    last_user_refresh: f64,
+    /// Names of players opened from search or the leaderboard.
+    named: Vec<(String, String)>,
+    /// Bumped to bring the sidebar's friend requests into view.
+    show_requests: u32,
     selected_player: Option<String>,
     /// Private table being joined from the lobby, with a known password when
     /// the player has just created it.
@@ -111,6 +120,9 @@ pub enum LobbyMsg {
     Social(SocialAction),
     SocialDone(SocialAction, Result<(), String>),
     ClosePrivateJoin,
+    SelectNamedPlayer((String, String)),
+    ShowRequests,
+    BlockedLoaded(Option<Vec<lobby_data::BlockedPlayer>>),
     /// Seated from the lobby (private table); carries the table id.
     Joined(String),
     DismissNotice,
@@ -160,6 +172,9 @@ impl Component for LobbyPage {
                 ..SocialView::default()
             },
             ticks: 0,
+            last_user_refresh: 0.0,
+            named: Vec::new(),
+            show_requests: 0,
             selected_player: None,
             private_join: None,
             dialog_opener: None,
@@ -175,7 +190,8 @@ impl Component for LobbyPage {
                 self.user = Some(user);
                 self.fetch_lobby(ctx);
                 self.fetch_social(ctx);
-                self.refresh_user(ctx);
+                self.fetch_blocked(ctx);
+                self.refresh_user(ctx, true);
                 true
             }
             LobbyMsg::UserRefreshed(user) => {
@@ -195,7 +211,7 @@ impl Component for LobbyPage {
                     return false;
                 }
                 if manual {
-                    self.refresh_user(ctx);
+                    self.refresh_user(ctx, false);
                     self.fetch_social(ctx);
                 }
                 self.fetch_lobby(ctx);
@@ -406,7 +422,7 @@ impl Component for LobbyPage {
                 match result {
                     Ok(()) => {
                         self.notify(NoticeKind::Success, &format!("You left your seat at {}.", name));
-                        self.refresh_user(ctx);
+                        self.refresh_user(ctx, false);
                     }
                     Err(error) => {
                         self.notify(NoticeKind::Error, &format!("Could not leave {}: {}", name, error));
@@ -454,6 +470,20 @@ impl Component for LobbyPage {
                 self.selected_player = Some(player_id);
                 true
             }
+            LobbyMsg::SelectNamedPlayer((player_id, username)) => {
+                self.named.retain(|(id, _)| *id != player_id);
+                self.named.push((player_id.clone(), username));
+                ctx.link().send_message(LobbyMsg::SelectPlayer(player_id));
+                false
+            }
+            LobbyMsg::ShowRequests => {
+                self.show_requests += 1;
+                true
+            }
+            LobbyMsg::BlockedLoaded(blocked) => {
+                self.social.blocked = blocked;
+                true
+            }
             LobbyMsg::HidePlayerProfile => {
                 self.selected_player = None;
                 self.restore_focus = true;
@@ -463,7 +493,17 @@ impl Component for LobbyPage {
                 match result {
                     Ok(Some(snapshot)) => {
                         let my_id = self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default();
-                        self.social.sent = lobby_data::prune_sent_requests(&my_id, &snapshot);
+                        match &snapshot.sent {
+                            Some(sent) => {
+                                self.social.sent = sent.clone();
+                                self.social.sent_from_server = true;
+                            }
+                            // No listing of sent requests: this browser's own record.
+                            None => {
+                                self.social.sent = lobby_data::prune_sent_requests(&my_id, &snapshot);
+                                self.social.sent_from_server = false;
+                            }
+                        }
                         self.social.server = Some(true);
                         self.social.friends = snapshot.friends;
                         self.social.incoming = snapshot.incoming;
@@ -503,6 +543,8 @@ impl Component for LobbyPage {
                         SocialAction::RemoveFriend { user_id, .. } => {
                             lobby_data::remove_friend(user_id).await
                         }
+                        SocialAction::Block { user_id, .. } => lobby_data::block_player(user_id).await,
+                        SocialAction::Unblock { user_id, .. } => lobby_data::unblock_player(user_id).await,
                         SocialAction::SetFavourite { .. } => Ok(()),
                     };
                     link.send_message(LobbyMsg::SocialDone(action, result));
@@ -519,12 +561,16 @@ impl Component for LobbyPage {
                             SocialAction::Accept { username, .. } => format!("accept {}'s request", username),
                             SocialAction::Decline { username, .. } => format!("decline {}'s request", username),
                             SocialAction::RemoveFriend { username, .. } => format!("remove {}", username),
+                            SocialAction::Block { username, .. } => format!("block {}", username),
+                            SocialAction::Unblock { username, .. } => format!("unblock {}", username),
                             SocialAction::SetFavourite { username, .. } => format!("update {}", username),
                         };
                         self.notify(NoticeKind::Error, &format!("Could not {}: {}", what, error));
                     }
                     (SocialAction::SendRequest { user_id, username }, Ok(())) => {
-                        self.social.sent = lobby_data::remember_sent_request(&my_id, user_id, username);
+                        if !self.social.sent_from_server {
+                            self.social.sent = lobby_data::remember_sent_request(&my_id, user_id, username);
+                        }
                         self.notify(NoticeKind::Success, &format!("Friend request sent to {}.", username));
                     }
                     (SocialAction::Accept { username, .. }, Ok(())) => {
@@ -533,8 +579,18 @@ impl Component for LobbyPage {
                     (SocialAction::Decline { username, .. }, Ok(())) => {
                         self.notify(NoticeKind::Info, &format!("Declined {}'s friend request.", username));
                     }
+                    (SocialAction::Block { username, .. }, Ok(())) => {
+                        self.fetch_blocked(ctx);
+                        self.notify(NoticeKind::Info, &format!("{} is blocked. They cannot send you friend requests or find you in player search.", username));
+                    }
+                    (SocialAction::Unblock { username, .. }, Ok(())) => {
+                        self.fetch_blocked(ctx);
+                        self.notify(NoticeKind::Info, &format!("{} is no longer blocked.", username));
+                    }
                     (SocialAction::RemoveFriend { user_id, username, .. }, Ok(())) => {
-                        self.social.sent = lobby_data::forget_sent_request(&my_id, user_id);
+                        if !self.social.sent_from_server {
+                            self.social.sent = lobby_data::forget_sent_request(&my_id, user_id);
+                        }
                         self.notify(NoticeKind::Info, &format!("{} is no longer in your friends.", username));
                     }
                     (SocialAction::SetFavourite { .. }, Ok(())) => {}
@@ -644,6 +700,13 @@ impl Component for LobbyPage {
                                     </span>
                                 }
                             </p>
+                            if !self.social.incoming.is_empty() {
+                                <button type="button" class="lobby-requests-btn"
+                                    onclick={link.callback(|_: MouseEvent| LobbyMsg::ShowRequests)}>
+                                    <span class="sidebar-badge" aria-hidden="true">{self.social.incoming.len()}</span>
+                                    { if self.social.incoming.len() == 1 { "friend request waiting" } else { "friend requests waiting" } }
+                                </button>
+                            }
                         </div>
                     </div>
                     <div class="lobby-header-actions">
@@ -842,7 +905,9 @@ impl Component for LobbyPage {
                         my_id={my_id.clone()}
                         loaded={self.loaded}
                         public_listing={self.public_listing}
+                        show_requests={self.show_requests}
                         on_player_select={link.callback(LobbyMsg::SelectPlayer)}
+                        on_named_select={link.callback(LobbyMsg::SelectNamedPlayer)}
                         on_action={link.callback(LobbyMsg::Social)}
                     />
                 </div>
@@ -860,6 +925,7 @@ impl Component for LobbyPage {
                     <PlayerProfileModal
                         player={profile}
                         profiles_available={self.social.server == Some(true)}
+                        can_block={self.social.blocked.is_some()}
                         on_close={link.callback(|_| LobbyMsg::HidePlayerProfile)}
                         on_action={link.callback(LobbyMsg::Social)}
                         on_go_to_table={link.callback(LobbyMsg::JoinRoom)}
@@ -911,7 +977,15 @@ impl LobbyPage {
 
     /// Confirm the session with the backend and pick up the current bankroll;
     /// an expired session returns to login.
-    fn refresh_user(&self, ctx: &Context<Self>) {
+    ///
+    /// Each refresh reads the wallet, which the server rate-limits, so unless
+    /// `force`d (once, when the lobby opens) refreshes are spaced out.
+    fn refresh_user(&mut self, ctx: &Context<Self>, force: bool) {
+        let now = js_sys::Date::now();
+        if !force && now - self.last_user_refresh < USER_REFRESH_GAP_MS {
+            return;
+        }
+        self.last_user_refresh = now;
         let link = ctx.link().clone();
         wasm_bindgen_futures::spawn_local(async move {
             match auth_service::refresh_stored_user().await {
@@ -919,6 +993,14 @@ impl LobbyPage {
                 Err(PokerError::AuthenticationError(_)) => link.send_message(LobbyMsg::SessionExpired),
                 Err(_) => {}
             }
+        });
+    }
+
+    /// Reload the block list (when the lobby opens and after a block changes).
+    fn fetch_blocked(&self, ctx: &Context<Self>) {
+        let link = ctx.link().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            link.send_message(LobbyMsg::BlockedLoaded(lobby_data::load_blocked().await));
         });
     }
 
@@ -963,6 +1045,12 @@ impl LobbyPage {
                     .iter()
                     .find(|favourite| &favourite.id == id)
                     .map(|favourite| favourite.username.clone())
+            })
+            .or_else(|| {
+                self.named
+                    .iter()
+                    .find(|(named_id, _)| named_id == id)
+                    .map(|(_, username)| username.clone())
             })
             .or_else(|| {
                 // The signed-in player, opened from somewhere they are not seated.

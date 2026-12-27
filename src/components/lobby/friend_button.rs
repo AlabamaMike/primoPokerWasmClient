@@ -35,6 +35,18 @@ pub fn friend_controls(props: &FriendControlsProps) -> Html {
 
     match &props.relation {
         Relation::Me | Relation::Unknown => html! {},
+        Relation::Blocked => {
+            if props.allow_remove {
+                html! {
+                    <button type="button" class={classes!("lobby-btn", "secondary", size, "friend-unblock")} disabled={busy}
+                        onclick={emit(SocialAction::Unblock { user_id, username })}>
+                        { if busy { "Unblocking…" } else { "Unblock" } }
+                    </button>
+                }
+            } else {
+                html! { <span class="friend-state is-blocked">{"Blocked"}</span> }
+            }
+        }
         Relation::Stranger => html! {
             <button type="button" class={classes!("lobby-btn", "secondary", size, "friend-add")} disabled={busy}
                 aria-label={format!("Send {} a friend request", username)}
@@ -43,9 +55,7 @@ pub fn friend_controls(props: &FriendControlsProps) -> Html {
             </button>
         },
         Relation::Sent => html! {
-            <span class="friend-state" title="The server does not report what became of a sent request until it is accepted">
-                {"Request sent"}
-            </span>
+            <span class="friend-state">{"Request sent"}</span>
         },
         Relation::Incoming { friendship_id } => html! {
             <span class="friend-actions">

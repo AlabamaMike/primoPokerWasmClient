@@ -286,3 +286,129 @@
     background: var(--lb-green);
     border: 2px solid #0f172a;
 }
+
+/* Find a player */
+.lobby-page .sidebar-find {
+    display: flex;
+    gap: 8px;
+    margin-bottom: 10px;
+}
+
+.lobby-page .sidebar-find-input {
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.lobby-page .sidebar-find-btn {
+    flex: 0 0 auto;
+}
+
+.lobby-page .friend-state.is-blocked {
+    border-color: rgba(248, 113, 113, 0.4);
+    color: var(--lb-red);
+}
+
+.lobby-page .player-sidebar:focus {
+    outline: none;
+}
+
+/* Leaderboard */
+.lobby-page .leaderboard {
+    border-top: 1px solid var(--lb-border);
+    padding: 14px 16px 16px;
+}
+
+.lobby-page .leaderboard-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+.lobby-page .leaderboard-head h3 {
+    margin: 0;
+    font-size: 1rem;
+    color: var(--lb-text);
+}
+
+.lobby-page .leaderboard-sub,
+.lobby-page .leaderboard-empty {
+    margin: 4px 0 8px;
+    font-size: 0.78rem;
+    color: var(--lb-muted);
+}
+
+.lobby-page .leaderboard-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+}
+
+.lobby-page .leaderboard-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 7px 8px;
+    border: 0;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--lb-text);
+    font: inherit;
+    text-align: left;
+    cursor: pointer;
+}
+
+.lobby-page .leaderboard-row:hover {
+    background: rgba(148, 163, 184, 0.1);
+}
+
+.lobby-page .leaderboard-row:focus-visible {
+    outline: 2px solid var(--lb-focus);
+    outline-offset: 1px;
+}
+
+.lobby-page .leaderboard-row.mine {
+    background: rgba(251, 191, 36, 0.08);
+}
+
+.lobby-page .leaderboard-rank {
+    flex: 0 0 22px;
+    color: var(--lb-gold);
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+    text-align: right;
+}
+
+.lobby-page .leaderboard-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 0.9rem;
+}
+
+.lobby-page .leaderboard-hands {
+    display: block;
+    font-size: 0.72rem;
+    color: var(--lb-muted);
+}
+
+.lobby-page .leaderboard-winnings {
+    flex: 0 0 auto;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    color: var(--lb-muted);
+}
+
+.lobby-page .leaderboard-winnings.up {
+    color: var(--lb-green);
+}
+
+.lobby-page .leaderboard-winnings.down {
+    color: var(--lb-red);
+}

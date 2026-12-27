@@ -1,7 +1,7 @@
 use yew::prelude::*;
 
 use super::lobby_data::{
-    format_chips, format_stakes, game_type_name, time_ago, LobbyTable, StaleTable,
+    betting_name, format_chips, format_stakes, game_type_name, time_ago, LobbyTable, StaleTable,
 };
 
 #[derive(Properties, PartialEq)]
@@ -70,7 +70,10 @@ pub fn room_card(props: &RoomCardProps) -> Html {
             <p class="room-game">
                 {game_type_name(&room.game_type)}
                 <span class="room-game-sep" aria-hidden="true">{"·"}</span>
-                {"No-limit cash game"}
+                { match &table.betting {
+                    Some(betting) => format!("{} cash game", betting_name(betting)),
+                    None => "Cash game".to_string(),
+                } }
             </p>
 
             <dl class="room-facts">
@@ -194,7 +197,7 @@ pub fn room_card(props: &RoomCardProps) -> Html {
                 if table.hands_per_hour > 0 {
                     <span class="room-activity">{format!("{} hands/h", table.hands_per_hour)}</span>
                 }
-                if table.remembered && !seated {
+                if table.remembered && !table.listed && !seated {
                     <button
                         type="button"
                         class="room-remove"

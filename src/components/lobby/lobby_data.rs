@@ -9,9 +9,12 @@
 //   listed). That keeps a refresh at one request plus a handful.
 //   On the old backend, which has no listing, the remembered ids are the list.
 // * Friends. `load_social` and the `*_friend*` functions use `/api/friends/*`.
-//   The server only reports incoming requests, so requests sent from this
-//   browser are remembered locally (`sent_requests`). On the old backend, which
-//   has no friends API, the browser-only favourites list stands in.
+//   Sent requests come from `/api/friends/requests/sent`; a server without
+//   that endpoint gets a browser-kept list instead (`sent_requests`). On the
+//   old backend, which has no friends API, browser-only favourites stand in.
+//   Blocks (`/api/friends/block`, `/api/friends/blocked`), private notes
+//   (`/api/notes`), player search (`/api/players/search`) and the leaderboard
+//   (`/api/leaderboards`) are used where the server has them.
 // * Profiles. `fetch_profile` reads `/api/profiles/:id` (public profiles only)
 //   and `fetch_statistics` reads `/api/players/:id/statistics`.
 use std::cell::Cell;
@@ -25,16 +28,16 @@ use wasm_bindgen::{JsCast, JsValue};
 
 use crate::config;
 use crate::services::api::{self, Auth};
-use crate::services::protocol::{game_type_from_wire, PlayerDto, TableConfig};
+use crate::services::protocol::{game_type_from_wire, game_type_to_wire, PlayerDto, TableConfig};
 use crate::services::table_service;
-use crate::types::{GameRoom, GameType, PokerError, RoomFilter};
+use crate::types::{GameRoom, GameType, PokerError, RoomConfig, RoomFilter};
 
 const FAVOURITES_KEY: &str = "primo_poker_favourite_players";
 const SENT_REQUESTS_KEY: &str = "primo_poker_sent_friend_requests";
 const FILTER_KEY: &str = "primo_poker_room_filters_v2";
 const SORT_KEY: &str = "primo_poker_room_sort";
 /// Tables asked for per listing request, and how many pages are followed.
-const LISTING_PAGE_SIZE: usize = 50;
+const LISTING_PAGE_SIZE: usize = 100;
 const LISTING_MAX_PAGES: usize = 4;
 /// Occupied tables the browser does not remember whose players are looked up
 /// per refresh.
@@ -62,6 +65,8 @@ pub struct LobbyTable {
     /// reports seat counts, not names.
     pub players: Vec<SeatedPlayer>,
     pub players_known: bool,
+    /// `no_limit` / `pot_limit`, when known (the listing does not say).
+    pub betting: Option<String>,
     /// A hand is being played right now.
     pub hand_in_progress: bool,
     /// Milliseconds since the epoch of the table's last activity, if reported.
@@ -165,6 +170,12 @@ pub async fn fetch_table(table_id: &str) -> Result<Option<LobbyTable>, PokerErro
         .map(|phase| !matches!(phase, "waiting" | "finished"))
         .unwrap_or(false);
 
+    BETTING.with(|cache| {
+        cache
+            .borrow_mut()
+            .insert(table_id.to_string(), config.betting_structure.clone())
+    });
+
     Ok(Some(LobbyTable {
         room: GameRoom {
             id: table_id.to_string(),
@@ -182,6 +193,7 @@ pub async fn fetch_table(table_id: &str) -> Result<Option<LobbyTable>, PokerErro
         },
         players,
         players_known: true,
+        betting: Some(config.betting_structure.clone()),
         hand_in_progress,
         last_activity_ms: state.last_activity,
         created_ms: None,
@@ -232,6 +244,10 @@ fn table_from_listing(entry: &Value) -> Option<LobbyTable> {
         },
         players: Vec::new(),
         players_known: false,
+        betting: text("bettingStructure").map(str::to_string).or_else(|| {
+            let id = text("id").or_else(|| text("tableId"))?;
+            BETTING.with(|cache| cache.borrow().get(id).cloned())
+        }),
         hand_in_progress: is_active,
         last_activity_ms: None,
         created_ms,
@@ -244,6 +260,10 @@ fn table_from_listing(entry: &Value) -> Option<LobbyTable> {
 }
 
 thread_local! {
+    /// Betting structure by table id, learned from table lookups and creation.
+    /// It never changes for a table, and the public listing does not carry it.
+    static BETTING: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
     /// Whether `/api/lobby/tables` is worth asking again. The old backend does
     /// not have it, and is asked only once per page load.
     static LISTING_AVAILABLE: Cell<bool> = const { Cell::new(true) };
@@ -322,14 +342,15 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
     }
 
     // Detail lookups: remembered tables that are occupied (to know who sits
-    // there, the player included) or that the listing does not show.
+    // there, the player included), that the listing does not show, or whose
+    // betting structure is not known yet (asked once per page load).
     let detail_ids: Vec<String> = known
         .iter()
         .filter(|id| {
             listed
                 .iter()
                 .find(|table| &table.room.id == *id)
-                .map(|table| table.room.current_players > 0)
+                .map(|table| table.room.current_players > 0 || table.betting.is_none())
                 .unwrap_or(true)
         })
         .cloned()
@@ -443,6 +464,59 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
         stale,
         public_listing,
     })
+}
+
+/// Create a table (`POST /api/tables`) with the chosen betting structure
+/// (`no_limit` or `pot_limit`) and remember it in this browser.
+pub async fn create_table(config: &RoomConfig, betting: &str) -> Result<GameRoom, PokerError> {
+    let mut body = json!({
+        "name": config.name.trim(),
+        "gameType": game_type_to_wire(&config.game_type),
+        "bettingStructure": betting,
+        "gameFormat": "cash",
+        "maxPlayers": config.max_players,
+        "minBuyIn": config.min_buy_in,
+        "maxBuyIn": config.max_buy_in,
+        "smallBlind": config.small_blind,
+        "bigBlind": config.big_blind,
+        "ante": 0,
+        "timeBank": 30,
+        "isPrivate": config.is_private,
+    });
+    if let Some(password) = config.password.as_ref().filter(|password| !password.is_empty()) {
+        body["password"] = json!(password);
+    }
+    let created: Value = api::post("/api/tables", &body, Auth::Bearer).await?;
+    let table_id = created
+        .get("tableId")
+        .and_then(Value::as_str)
+        .ok_or_else(|| PokerError::GameError("The server did not return a table id".to_string()))?
+        .to_string();
+    table_service::remember_table(&table_id);
+    BETTING.with(|cache| cache.borrow_mut().insert(table_id.clone(), betting.to_string()));
+    Ok(GameRoom {
+        id: table_id,
+        name: config.name.trim().to_string(),
+        game_type: config.game_type.clone(),
+        current_players: 0,
+        max_players: config.max_players,
+        small_blind: config.small_blind,
+        big_blind: config.big_blind,
+        min_buy_in: config.min_buy_in,
+        max_buy_in: config.max_buy_in,
+        is_private: config.is_private,
+        is_active: false,
+        created_at: chrono::Utc::now(),
+    })
+}
+
+/// `no_limit` -> `No-limit`.
+pub fn betting_name(betting: &str) -> &'static str {
+    match betting {
+        "pot_limit" => "Pot-limit",
+        "limit" | "fixed_limit" => "Fixed-limit",
+        _ => "No-limit",
+    }
 }
 
 /// Sit down at a table from the lobby, sending the table password. Used for
@@ -776,8 +850,7 @@ pub struct Friend {
     pub is_online: bool,
 }
 
-/// A friend request sent from this browser. The server has no "sent requests"
-/// listing, so this is what the lobby knows about them.
+/// A friend request the signed-in player has sent.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SentRequest {
     pub user_id: String,
@@ -789,6 +862,8 @@ pub struct SocialSnapshot {
     pub friends: Vec<Friend>,
     /// Requests other players have sent to the signed-in player.
     pub incoming: Vec<Friend>,
+    /// Requests the signed-in player has sent, when the server lists them.
+    pub sent: Option<Vec<SentRequest>>,
 }
 
 fn friend_from(entry: &Value) -> Option<Friend> {
@@ -827,9 +902,23 @@ pub async fn load_social() -> Result<Option<SocialSnapshot>, PokerError> {
     let requests: Value = api::get("/api/friends/requests", Auth::Bearer).await?;
     let mut friends = friends_in(&friends, "friends");
     friends.sort_by_key(|friend| (!friend.is_online, friend.display_name.to_lowercase()));
+    // Older deployments have no listing of sent requests.
+    let sent = match api::get::<Value>("/api/friends/requests/sent", Auth::Bearer).await {
+        Ok(sent) => Some(
+            friends_in(&sent, "requests")
+                .into_iter()
+                .map(|request| SentRequest {
+                    user_id: request.user_id,
+                    username: request.username,
+                })
+                .collect(),
+        ),
+        Err(_) => None,
+    };
     Ok(Some(SocialSnapshot {
         friends,
         incoming: friends_in(&requests, "requests"),
+        sent,
     }))
 }
 
@@ -870,12 +959,11 @@ pub async fn reject_friend_request(friendship_id: i64) -> Result<(), String> {
     .map_err(error_text)
 }
 
-/// `DELETE /api/friends/:userId` (the friend's player id; the friendship id is
-/// accepted but removes nothing). The shared API client has no DELETE helper,
-/// so this request is made directly.
-pub async fn remove_friend(user_id: &str) -> Result<(), String> {
+/// A DELETE request. The shared API client has no DELETE helper, so these
+/// requests are made directly.
+async fn delete_request(path: &str) -> Result<(), String> {
     let token = api::access_token().ok_or_else(|| "Please sign in again".to_string())?;
-    let url = format!("{}/api/friends/{}", config::api_base(), user_id);
+    let url = format!("{}{}", config::api_base(), path);
     let response = Request::delete(&url)
         .header("Authorization", &format!("Bearer {}", token))
         .send()
@@ -891,6 +979,160 @@ pub async fn remove_friend(user_id: &str) -> Result<(), String> {
             .and_then(Value::as_str)
             .map(str::to_string)
             .unwrap_or_else(|| format!("Request failed with status {}", response.status())))
+    }
+}
+
+/// `DELETE /api/friends/:userId` (the friend's player id).
+pub async fn remove_friend(user_id: &str) -> Result<(), String> {
+    delete_request(&format!("/api/friends/{}", user_id)).await
+}
+
+/// A player the signed-in player has blocked.
+#[derive(Debug, Clone, PartialEq)]
+pub struct BlockedPlayer {
+    pub user_id: String,
+    pub username: String,
+}
+
+/// `GET /api/friends/blocked`. `None` when the server has no block list.
+pub async fn load_blocked() -> Option<Vec<BlockedPlayer>> {
+    let data: Value = api::get("/api/friends/blocked", Auth::Bearer).await.ok()?;
+    Some(
+        data.get("blocks")?
+            .as_array()?
+            .iter()
+            .filter_map(|entry| {
+                Some(BlockedPlayer {
+                    user_id: entry.get("blockedId")?.as_str()?.to_string(),
+                    username: entry
+                        .get("username")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Blocked player")
+                        .to_string(),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// `POST /api/friends/block`. The server also drops any friendship or pending
+/// request between the two players and hides them from each other's search.
+pub async fn block_player(user_id: &str) -> Result<(), String> {
+    api::post::<Value, Value>("/api/friends/block", &json!({ "playerId": user_id }), Auth::Bearer)
+        .await
+        .map(|_| ())
+        .map_err(error_text)
+}
+
+/// `DELETE /api/friends/block/:playerId`.
+pub async fn unblock_player(user_id: &str) -> Result<(), String> {
+    delete_request(&format!("/api/friends/block/{}", user_id)).await
+}
+
+// ---------------------------------------------------------------------------
+// Player search, notes, leaderboard
+// ---------------------------------------------------------------------------
+
+/// Shortest text `/api/players/search` accepts.
+pub const SEARCH_MIN_CHARS: usize = 2;
+/// Longest note the lobby lets a player write (the server accepts up to 1,000).
+pub const NOTE_MAX_CHARS: usize = 500;
+
+/// A player found by name: `(id, username)`. The server leaves out the
+/// searcher and anyone blocked in either direction.
+pub async fn search_players(query: &str) -> Result<Vec<(String, String)>, String> {
+    let encoded: String = js_sys::encode_uri_component(query.trim()).into();
+    let data: Value = api::get(&format!("/api/players/search?q={}&limit=20", encoded), Auth::Bearer)
+        .await
+        .map_err(error_text)?;
+    Ok(data
+        .get("players")
+        .and_then(Value::as_array)
+        .map(|players| {
+            players
+                .iter()
+                .filter_map(|player| {
+                    Some((
+                        player.get("playerId")?.as_str()?.to_string(),
+                        player.get("username")?.as_str()?.to_string(),
+                    ))
+                })
+                .collect()
+        })
+        .unwrap_or_default())
+}
+
+/// The signed-in player's private note about another player
+/// (`GET /api/notes/:subjectId`). `Ok(None)`: no note. `Err`: the server has
+/// no notes, or could not be asked.
+pub async fn fetch_note(subject_id: &str) -> Result<Option<String>, String> {
+    match api::get::<Value>(&format!("/api/notes/{}", subject_id), Auth::Bearer).await {
+        Ok(note) => Ok(note.get("note").and_then(Value::as_str).map(str::to_string)),
+        Err(PokerError::GameError(message)) if message.contains("Note not found") => Ok(None),
+        Err(error) => Err(error_text(error)),
+    }
+}
+
+/// Save (create or replace) the note about a player; an empty note deletes it.
+pub async fn save_note(subject_id: &str, note: &str) -> Result<(), String> {
+    if note.trim().is_empty() {
+        return match delete_request(&format!("/api/notes/{}", subject_id)).await {
+            Err(message) if !message.contains("Note not found") => Err(message),
+            _ => Ok(()),
+        };
+    }
+    api::post::<Value, Value>(
+        "/api/notes",
+        &json!({ "subjectId": subject_id, "note": note.trim() }),
+        Auth::Bearer,
+    )
+    .await
+    .map(|_| ())
+    .map_err(error_text)
+}
+
+/// One row of `/api/leaderboards` (ranked by net winnings, all time).
+#[derive(Debug, Clone, PartialEq)]
+pub struct LeaderRow {
+    pub player_id: String,
+    pub name: String,
+    pub rank: i64,
+    pub hands_played: i64,
+    pub winnings: i64,
+}
+
+/// The top of the leaderboard. `None` when the server has none.
+pub async fn fetch_leaderboard() -> Option<Vec<LeaderRow>> {
+    let data: Value = api::get("/api/leaderboards?limit=10", Auth::None).await.ok()?;
+    Some(
+        data.get("leaderboard")?
+            .as_array()?
+            .iter()
+            .enumerate()
+            .filter_map(|(index, row)| {
+                let number = |key: &str| row.get(key).and_then(Value::as_f64).map(|n| n as i64);
+                Some(LeaderRow {
+                    player_id: row.get("playerId")?.as_str()?.to_string(),
+                    name: row
+                        .get("displayName")
+                        .or_else(|| row.get("username"))
+                        .and_then(Value::as_str)?
+                        .to_string(),
+                    rank: number("rank").unwrap_or(index as i64 + 1),
+                    hands_played: number("handsPlayed").unwrap_or(0),
+                    winnings: number("winnings").unwrap_or(0),
+                })
+            })
+            .collect(),
+    )
+}
+
+/// Chips won or lost, with a sign: `+1,200`, `-63`, `0`.
+pub fn signed_chips(amount: i64) -> String {
+    match amount {
+        0 => "0".to_string(),
+        n if n > 0 => format!("+{}", format_chips(n)),
+        n => format!("-{}", format_chips(-n)),
     }
 }
 
@@ -948,6 +1190,10 @@ pub struct SocialView {
     pub friends: Vec<Friend>,
     pub incoming: Vec<Friend>,
     pub sent: Vec<SentRequest>,
+    /// The sent list is the server's (otherwise it is kept by this browser).
+    pub sent_from_server: bool,
+    /// Blocked players; `None` when the server has no block list.
+    pub blocked: Option<Vec<BlockedPlayer>>,
     pub favourites: Vec<Favourite>,
     /// Player whose friend action is in flight.
     pub busy: Option<String>,
@@ -960,8 +1206,10 @@ pub enum Relation {
     Friend { friendship_id: i64, is_online: bool },
     /// They have asked to be friends.
     Incoming { friendship_id: i64 },
-    /// A request was sent to them from this browser.
+    /// A request has been sent to them.
     Sent,
+    /// The signed-in player has blocked them.
+    Blocked,
     Stranger,
     /// Old backend only: in or out of the browser-only favourites.
     Favourite,
@@ -985,6 +1233,13 @@ impl SocialView {
                 }
             }
             Some(true) => {
+                if self
+                    .blocked
+                    .as_ref()
+                    .is_some_and(|blocked| blocked.iter().any(|entry| entry.user_id == player_id))
+                {
+                    return Relation::Blocked;
+                }
                 if let Some(friend) = self.friends.iter().find(|friend| friend.user_id == player_id) {
                     Relation::Friend {
                         friendship_id: friend.friendship_id,
@@ -1017,6 +1272,8 @@ pub enum SocialAction {
     Accept { friendship_id: i64, user_id: String, username: String },
     Decline { friendship_id: i64, user_id: String, username: String },
     RemoveFriend { friendship_id: i64, user_id: String, username: String },
+    Block { user_id: String, username: String },
+    Unblock { user_id: String, username: String },
     /// Old backend only.
     SetFavourite { user_id: String, username: String, on: bool },
 }
@@ -1028,6 +1285,8 @@ impl SocialAction {
             | SocialAction::Accept { user_id, .. }
             | SocialAction::Decline { user_id, .. }
             | SocialAction::RemoveFriend { user_id, .. }
+            | SocialAction::Block { user_id, .. }
+            | SocialAction::Unblock { user_id, .. }
             | SocialAction::SetFavourite { user_id, .. } => user_id,
         }
     }
@@ -1073,50 +1332,60 @@ pub async fn fetch_profile(player_id: &str) -> ProfileInfo {
     }
 }
 
-/// `handsPlayed` -> `Hands played`.
-fn label_from_key(key: &str) -> String {
-    let mut label = String::new();
-    for (index, ch) in key.chars().enumerate() {
-        if ch == '_' {
-            label.push(' ');
-        } else if ch.is_uppercase() && index > 0 {
-            label.push(' ');
-            label.extend(ch.to_lowercase());
-        } else if index == 0 {
-            label.extend(ch.to_uppercase());
-        } else {
-            label.push(ch);
-        }
-    }
-    label
+/// What `/api/players/:id/statistics` says about a player.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PlayerStatistics {
+    /// The server does not share this player's statistics (or has none).
+    Unavailable,
+    /// Shared, but no hand has been recorded for the player yet.
+    NoHands,
+    /// Label/value pairs for the all-time, all-games row.
+    Recorded(Vec<(String, String)>),
 }
 
-/// A player's statistics as label/value pairs, exactly as the server reports
-/// them. Empty when the server has none or does not share them (it answers 403
-/// for other players and 404 until a player has a recorded hand).
-pub async fn fetch_statistics(player_id: &str) -> Vec<(String, String)> {
+/// A player's all-time statistics. The server shares them for the signed-in
+/// player and for players with a public profile (403 otherwise).
+pub async fn fetch_statistics(player_id: &str) -> PlayerStatistics {
     let Ok(data) =
         api::get::<Value>(&format!("/api/players/{}/statistics", player_id), Auth::Bearer).await
     else {
-        return Vec::new();
+        return PlayerStatistics::Unavailable;
     };
-    let stats = data.get("statistics").unwrap_or(&data);
-    let Some(fields) = stats.as_object() else {
-        return Vec::new();
+    let rows = data.get("statistics").and_then(Value::as_array);
+    let text = |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_string);
+    // One row per period and game type; the lobby shows the overall one.
+    let Some(row) = rows.and_then(|rows| {
+        rows.iter()
+            .find(|row| {
+                text(row, "period").as_deref() == Some("all_time")
+                    && text(row, "gameType").as_deref() == Some("all")
+            })
+            .or_else(|| rows.first())
+    }) else {
+        return PlayerStatistics::Unavailable;
     };
-    fields
-        .iter()
-        .filter(|(key, _)| !key.to_lowercase().ends_with("id"))
-        .filter_map(|(key, value)| {
-            let number = value.as_f64()?;
-            let shown = if number.fract() == 0.0 {
-                format_chips(number as i64)
-            } else {
-                format!("{:.1}", number)
-            };
-            Some((label_from_key(key), shown))
-        })
-        .collect()
+    let number = |key: &str| row.get(key).and_then(Value::as_f64);
+    let hands_played = number("handsPlayed").unwrap_or(0.0);
+    if hands_played < 1.0 {
+        return PlayerStatistics::NoHands;
+    }
+    let mut stats = vec![("Hands played".to_string(), format_chips(hands_played as i64))];
+    if let Some(won) = number("handsWon") {
+        stats.push((
+            "Hands won".to_string(),
+            format!("{} ({:.0}%)", format_chips(won as i64), won / hands_played * 100.0),
+        ));
+    }
+    if let Some(winnings) = number("winnings") {
+        stats.push(("Net winnings".to_string(), format!("{} chips", signed_chips(winnings as i64))));
+    }
+    if let Some(roi) = number("roi") {
+        stats.push(("Return on buy-ins".to_string(), format!("{:+.1}%", roi)));
+    }
+    if let Some(last_active) = number("lastActiveAt").filter(|ms| *ms > 0.0) {
+        stats.push(("Last hand".to_string(), time_ago(last_active)));
+    }
+    PlayerStatistics::Recorded(stats)
 }
 
 // ---------------------------------------------------------------------------

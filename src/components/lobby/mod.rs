@@ -2,6 +2,7 @@
 pub mod controls;
 pub mod create_room_modal;
 pub mod friend_button;
+pub mod leaderboard;
 pub mod lobby_data;
 pub mod main_lobby;
 pub mod player_profile_modal;

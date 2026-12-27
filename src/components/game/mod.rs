@@ -168,6 +168,8 @@ struct SatOut {
 pub(crate) struct Wager {
     pub min: i64,
     pub max: i64,
+    /// `max` is everything we have, as opposed to a pot-limit cap.
+    pub all_in: bool,
     /// Chips we already have in front of us this round.
     pub my_bet: i64,
     /// Nobody has bet this round, so this is a bet rather than a raise.
@@ -224,6 +226,10 @@ pub struct GamePage {
     repairs_total: u8,
     /// Ticks spent watching without a socket (see `tick`).
     watch_ticks: u32,
+    /// Hand whose header line is in the hand history (see `track_chips`).
+    header_key: String,
+    /// Bring our seat into view above the action bar after the next render.
+    show_seat: bool,
     /// An action was sent and the table has not answered yet.
     action_pending: bool,
 
@@ -362,6 +368,27 @@ fn near_bottom(node: &NodeRef) -> bool {
         .map_or(true, |el| el.scroll_height() - el.scroll_top() - el.client_height() < 48)
 }
 
+/// On small screens the turn controls are a bar fixed to the bottom of the
+/// screen, which can lie over our own seat. Scroll just far enough that the
+/// seat is in view above the bar; the stylesheet gives the seat a
+/// `scroll-margin-bottom` of the bar's height (none on wide screens, where
+/// this does nothing unless the seat is off screen).
+fn show_own_seat() {
+    let seat = web_sys::window()
+        .and_then(|window| window.document())
+        .and_then(|document| document.query_selector(".pp-game-page .pp-seat.me").ok().flatten());
+    let Some(seat) = seat else { return };
+    // `scrollIntoView({ block: "nearest" })`, called through `js_sys`
+    // because the typed binding for the options needs another web-sys feature.
+    let options = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&options, &"block".into(), &"nearest".into());
+    if let Ok(function) = js_sys::Reflect::get(&seat, &"scrollIntoView".into()) {
+        if let Some(function) = function.dyn_ref::<js_sys::Function>() {
+            let _ = function.call1(&seat, &options);
+        }
+    }
+}
+
 fn scroll_to_bottom(node: &NodeRef) {
     if let Some(element) = node.cast::<web_sys::Element>() {
         element.set_scroll_top(element.scroll_height());
@@ -438,6 +465,8 @@ impl Component for GamePage {
             roster_known: false,
             repairs_total: 0,
             watch_ticks: 0,
+            header_key: String::new(),
+            show_seat: false,
             action_pending: false,
             hands_seen: 0,
             fresh_hand: false,
@@ -878,6 +907,9 @@ impl Component for GamePage {
         if std::mem::take(&mut self.stick_chat) {
             scroll_to_bottom(&self.chat_ref);
         }
+        if std::mem::take(&mut self.show_seat) {
+            show_own_seat();
+        }
     }
 
     fn destroy(&mut self, ctx: &Context<Self>) {
@@ -983,16 +1015,42 @@ impl GamePage {
         let me = self.me()?;
         let big_blind = self.config.as_ref().map_or(1, |c| c.big_blind).max(1);
         let step = game.min_raise.map_or(big_blind, |raise| (raise as i64).max(1));
-        let max = me.current_bet + me.chips;
-        if me.chips <= 0 || max <= game.current_bet {
+        let stack_max = me.current_bet + me.chips;
+        if me.chips <= 0 || stack_max <= game.current_bet {
             return None;
         }
+        // Pot limit, as the server enforces it ("Bet exceeds pot limit"):
+        // a bet may be up to the pot; a raise may add, on top of the call,
+        // up to the pot as it stands after that call. As a total in front
+        // of us that is the table's bet plus the pot plus our call.
+        let max = if self.pot_limit() {
+            stack_max.min(game.current_bet + self.hand_pot() + self.to_call())
+        } else {
+            stack_max
+        };
         Some(Wager {
             min: (game.current_bet + step).min(max),
             max,
+            all_in: max == stack_max,
             my_bet: me.current_bet,
             opening: game.current_bet == 0,
         })
+    }
+
+    fn pot_limit(&self) -> bool {
+        self.config.as_ref().map_or(false, |c| c.betting_structure == "pot_limit")
+    }
+
+    fn game_type(&self) -> &str {
+        self.config.as_ref().map_or("texas_holdem", |c| c.game_type.as_str())
+    }
+
+    /// Hole cards each player is dealt in this table's game.
+    fn hole_card_count(&self) -> usize {
+        match self.game_type() {
+            "omaha" | "omaha_hi_lo" => 4,
+            _ => 2,
+        }
     }
 
     fn bet_total(&self) -> Option<i64> {
@@ -1585,6 +1643,7 @@ impl GamePage {
             }
         }
         if self.is_my_turn() && !was_my_turn {
+            self.show_seat = true;
             self.bet_input = self.wager_bounds().map(|w| w.min.to_string()).unwrap_or_default();
             let to_call = self.to_call();
             self.announce = if to_call > 0 {
@@ -1646,12 +1705,23 @@ impl GamePage {
         let live = game.is_betting_round();
         let starting = self.fresh_hand || (!self.hand_open && live);
         if starting {
+            // After a reconnect the hand on the table is often the one we
+            // were already in: its header is in the history, so it is not
+            // a new hand to count or announce.
+            let header_key = format!("{:?}|{:?}", game.hand_number, game.dealer_id);
+            let resumed = !self.fresh_hand && header_key == self.header_key;
+            self.header_key = header_key;
             // Before the flop every chip in the pot is still in front of a
             // player, so the first state is the whole story even when the
             // `game_started` message was missed.
             self.pot_complete = self.fresh_hand || game.phase == "pre_flop";
             self.fresh_hand = false;
             self.hand_open = true;
+            if resumed {
+                self.contributed = self.players.iter().map(|p| (p.id.clone(), p.current_bet)).collect();
+                self.last_chips = self.players.iter().map(|p| (p.id.clone(), p.chips)).collect();
+                return;
+            }
             self.hands_seen += 1;
             self.actions_seen = 0;
             self.auto_folded = None;
@@ -1813,15 +1883,13 @@ impl GamePage {
         }
         self.log_board();
         let board: Vec<CardDto> = self.game.as_ref().map(|g| g.community_cards.clone()).unwrap_or_default();
-        let holdem = self.config.as_ref().map_or(true, |c| c.game_type == "texas_holdem");
+        let game_type = self.game_type().to_string();
         let shown_hand = |id: &str| {
             let cards = result.revealed.iter().find(|(shown, _)| shown == id).map(|(_, cards)| cards)?;
-            if !holdem || board.len() < 3 {
+            if board.len() < 3 {
                 return None;
             }
-            let mut all = cards.clone();
-            all.extend(board.iter().cloned());
-            hand_rank::describe(&all)
+            hand_rank::describe_for(&game_type, cards, &board)
         };
         let mut lines: Vec<String> = result
             .winners
@@ -1947,9 +2015,7 @@ impl GamePage {
                 continue;
             }
             let shown = cards.iter().map(CardDto::short).collect::<Vec<_>>().join(" ");
-            let mut all = cards.clone();
-            all.extend(board.iter().cloned());
-            let text = match hand_rank::describe(&all).filter(|_| board.len() >= 3) {
+            let text = match hand_rank::describe_for(self.game_type(), cards, &board).filter(|_| board.len() >= 3) {
                 Some(hand) => format!("{} shows {} ({})", name(self, id), shown, hand),
                 None => format!("{} shows {}", name(self, id), shown),
             };

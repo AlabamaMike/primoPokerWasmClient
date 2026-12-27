@@ -1,9 +1,10 @@
 use yew::prelude::*;
 
-use super::controls::{focus_node, focused_element};
+use super::controls::{focus_node, focused_element, input_value};
 use super::friend_button::FriendControls;
 use super::lobby_data::{
-    self, format_chips, initial, PlayerSeat, ProfileInfo, Relation, SocialAction,
+    self, format_chips, initial, PlayerSeat, PlayerStatistics, ProfileInfo, Relation, SocialAction,
+    NOTE_MAX_CHARS,
 };
 
 /// What the lobby knows about a player before asking the server for their
@@ -23,6 +24,9 @@ pub struct PlayerProfileModalProps {
     pub player: PlayerProfile,
     /// The server has profiles (`/api/profiles/:id`); the old backend does not.
     pub profiles_available: bool,
+    /// The server keeps a block list, so blocking can be offered.
+    #[prop_or_default]
+    pub can_block: bool,
     pub on_close: Callback<()>,
     pub on_action: Callback<SocialAction>,
     pub on_go_to_table: Callback<String>,
@@ -31,7 +35,16 @@ pub struct PlayerProfileModalProps {
 #[derive(Clone, PartialEq)]
 enum Loaded {
     Loading,
-    Ready(ProfileInfo, Vec<(String, String)>),
+    Ready(ProfileInfo, PlayerStatistics),
+}
+
+/// The private note about the player, as last read from or saved to the server.
+#[derive(Clone, PartialEq)]
+enum NoteState {
+    Loading,
+    /// The server has no notes (or could not be asked): the section is hidden.
+    Unavailable,
+    Ready { saved: String, saving: bool, message: Option<(bool, String)> },
 }
 
 #[function_component(PlayerProfileModal)]
@@ -52,19 +65,106 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
                 profile.set(Loaded::Loading);
                 wasm_bindgen_futures::spawn_local(async move {
                     let info = lobby_data::fetch_profile(&id).await;
-                    // Statistics are only shared for public profiles.
-                    let statistics = if matches!(info, ProfileInfo::Public { .. }) {
+                    // Statistics are shared for public profiles and for yourself.
+                    let statistics = if is_me || matches!(info, ProfileInfo::Public { .. }) {
                         lobby_data::fetch_statistics(&id).await
                     } else {
-                        Vec::new()
+                        PlayerStatistics::Unavailable
                     };
                     profile.set(Loaded::Ready(info, statistics));
                 });
             } else {
-                profile.set(Loaded::Ready(ProfileInfo::Unavailable, Vec::new()));
+                profile.set(Loaded::Ready(ProfileInfo::Unavailable, PlayerStatistics::Unavailable));
             }
         });
     }
+
+    // The private note about this player.
+    let note = use_state(|| NoteState::Loading);
+    let draft = use_state(String::new);
+    {
+        let note = note.clone();
+        let draft = draft.clone();
+        let wanted = props.profiles_available && !is_me;
+        use_effect_with(player.id.clone(), move |id| {
+            if wanted {
+                let id = id.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    match lobby_data::fetch_note(&id).await {
+                        Ok(saved) => {
+                            let saved = saved.unwrap_or_default();
+                            draft.set(saved.clone());
+                            note.set(NoteState::Ready { saved, saving: false, message: None });
+                        }
+                        Err(_) => note.set(NoteState::Unavailable),
+                    }
+                });
+            } else {
+                note.set(NoteState::Unavailable);
+            }
+        });
+    }
+    let note_input = use_node_ref();
+    let save_note = {
+        let note_input = note_input.clone();
+        let note = note.clone();
+        let draft = draft.clone();
+        let id = player.id.clone();
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let NoteState::Ready { saved, saving: false, .. } = (*note).clone() else {
+                return;
+            };
+            let text = draft.trim().to_string();
+            note.set(NoteState::Ready { saved: saved.clone(), saving: true, message: None });
+            let (note, draft, id) = (note.clone(), draft.clone(), id.clone());
+            let note_input = note_input.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                // The Save button is about to be disabled; a disabled button
+                // swallows key presses, so focus goes back to the note.
+                let refocus = move || {
+                    gloo_timers::callback::Timeout::new(0, move || focus_node(&note_input)).forget();
+                };
+                match lobby_data::save_note(&id, &text).await {
+                    Ok(()) => {
+                        draft.set(text.clone());
+                        let message = if text.is_empty() { "Note deleted." } else { "Note saved." };
+                        note.set(NoteState::Ready {
+                            saved: text,
+                            saving: false,
+                            message: Some((true, message.to_string())),
+                        });
+                        refocus();
+                    }
+                    Err(error) => note.set(NoteState::Ready {
+                        saved,
+                        saving: false,
+                        message: Some((false, format!("Could not save the note: {}", error))),
+                    }),
+                }
+            });
+        })
+    };
+    let on_note_input = {
+        let draft = draft.clone();
+        Callback::from(move |event: InputEvent| draft.set(input_value(&event)))
+    };
+
+    // Blocking asks for a second click.
+    let confirm_block = use_state(|| false);
+    let on_block = {
+        let confirm_block = confirm_block.clone();
+        let callback = props.on_action.clone();
+        let (user_id, username) = (player.id.clone(), player.username.clone());
+        Callback::from(move |_: MouseEvent| {
+            if *confirm_block {
+                confirm_block.set(false);
+                callback.emit(SocialAction::Block { user_id: user_id.clone(), username: username.clone() });
+            } else {
+                confirm_block.set(true);
+            }
+        })
+    };
 
     {
         // A friend action swaps the button that had focus for another one;
@@ -112,10 +212,10 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
     let title = public_name.clone().unwrap_or_else(|| player.username.clone());
     let relation_line = match &player.relation {
         Relation::Friend { is_online: true, .. } => Some("Friend · online"),
-        Relation::Friend { .. } if player.seats.is_empty() => Some("Friend · offline"),
         Relation::Friend { .. } => Some("Friend"),
         Relation::Incoming { .. } => Some("Wants to be friends with you"),
         Relation::Sent => Some("Friend request sent"),
+        Relation::Blocked => Some("Blocked by you"),
         Relation::Favourite => Some("In your favourites (this browser only)"),
         _ => None,
     };
@@ -169,25 +269,21 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
                                     } else {
                                         <p class="profile-bio">{bio}</p>
                                     }
-                                    if !statistics.is_empty() {
-                                        <h4 class="profile-heading">{"Statistics"}</h4>
-                                        <dl class="profile-stats">
-                                            { for statistics.iter().map(|(label, value)| html! {
-                                                <div class="profile-stat"><dt>{label}</dt><dd>{value}</dd></div>
-                                            }) }
-                                        </dl>
-                                    }
+                                    { statistics_view(statistics) }
                                 </>
                             },
-                            Loaded::Ready(ProfileInfo::Private, _) => html! {
-                                <p class="profile-state private">
-                                    <strong>{"Private profile. "}</strong>
-                                    { if is_me {
-                                        "Other players cannot see your bio. You can make your profile public on the Profile page."
-                                    } else {
-                                        "This player has not made a profile public, so their bio and statistics are not shown."
-                                    } }
-                                </p>
+                            Loaded::Ready(ProfileInfo::Private, statistics) => html! {
+                                <>
+                                    <p class="profile-state private">
+                                        <strong>{"Private profile. "}</strong>
+                                        { if is_me {
+                                            "Other players cannot see your bio or statistics. You can make your profile public on the Profile page."
+                                        } else {
+                                            "This player has not made a profile public, so their bio and statistics are not shown."
+                                        } }
+                                    </p>
+                                    if is_me { { statistics_view(statistics) } }
+                                </>
                             },
                             Loaded::Ready(ProfileInfo::Unavailable, _) if props.profiles_available => html! {
                                 <p class="profile-state">{"The profile could not be loaded."}</p>
@@ -197,6 +293,35 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
                             },
                         } }
                     </section>
+
+                    if let NoteState::Ready { saved, saving, message } = &*note {
+                        <form class="profile-note-form" onsubmit={save_note}>
+                            <label class="profile-heading" for="player-note">{"Your private note"}</label>
+                            <textarea
+                                ref={note_input}
+                                id="player-note"
+                                class="lobby-input profile-note-input"
+                                rows="3"
+                                maxlength={NOTE_MAX_CHARS.to_string()}
+                                placeholder="Only you can see this. How do they play?"
+                                value={(*draft).clone()}
+                                disabled={*saving}
+                                oninput={on_note_input}
+                            />
+                            <div class="profile-note-actions">
+                                <span class={classes!("profile-note-status", message.as_ref().map(|(ok, _)| if *ok { "ok" } else { "error" }))} role="status">
+                                    { match message {
+                                        Some((_, text)) if draft.trim() == saved.trim() || text.starts_with("Could not") => text.clone(),
+                                        _ => format!("{}/{}", draft.chars().count(), NOTE_MAX_CHARS),
+                                    } }
+                                </span>
+                                <button type="submit" class="lobby-btn secondary small note-save"
+                                    disabled={*saving || draft.trim() == saved.trim()}>
+                                    { if *saving { "Saving…" } else if draft.trim().is_empty() && !saved.is_empty() { "Delete note" } else { "Save note" } }
+                                </button>
+                            </div>
+                        </form>
+                    }
 
                     <h4 class="profile-heading">{"At the tables"}</h4>
                     if player.seats.is_empty() {
@@ -232,6 +357,13 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
                 </div>
 
                 <footer class="lobby-dialog-foot">
+                    if props.can_block && !matches!(player.relation, Relation::Me | Relation::Blocked | Relation::Unknown) {
+                        <button type="button" class={classes!("lobby-btn", "ghost", "friend-block", confirm_block.then_some("danger"))}
+                            disabled={player.busy} onclick={on_block}
+                            title="They will not be able to send you friend requests or find you in player search">
+                            { if *confirm_block { "Confirm block" } else { "Block" } }
+                        </button>
+                    }
                     <FriendControls
                         user_id={player.id.clone()}
                         username={player.username.clone()}
@@ -245,5 +377,28 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
                 <span class="focus-sentinel" tabindex="0" aria-hidden="true" onfocus={wrap_to(&first)}></span>
             </div>
         </div>
+    }
+}
+
+/// The statistics block of the profile section.
+fn statistics_view(statistics: &PlayerStatistics) -> Html {
+    match statistics {
+        PlayerStatistics::Unavailable => html! {},
+        PlayerStatistics::NoHands => html! {
+            <>
+                <h4 class="profile-heading">{"Statistics"}</h4>
+                <p class="profile-state">{"No hands recorded yet."}</p>
+            </>
+        },
+        PlayerStatistics::Recorded(stats) => html! {
+            <>
+                <h4 class="profile-heading">{"Statistics (all time)"}</h4>
+                <dl class="profile-stats">
+                    { for stats.iter().map(|(label, value)| html! {
+                        <div class="profile-stat"><dt>{label}</dt><dd>{value}</dd></div>
+                    }) }
+                </dl>
+            </>
+        },
     }
 }

@@ -870,3 +870,43 @@
         transition-duration: 0.01ms !important;
     }
 }
+
+/* Friend requests waiting: reachable from the top of the page on any width */
+.lobby-page .lobby-requests-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    margin-top: 8px;
+    padding: 5px 12px 5px 6px;
+    border: 1px solid var(--lb-border-gold);
+    border-radius: 999px;
+    background: rgba(251, 191, 36, 0.1);
+    color: var(--lb-amber);
+    font: inherit;
+    font-size: 0.85rem;
+    font-weight: 600;
+    cursor: pointer;
+}
+
+.lobby-page .lobby-requests-btn:hover {
+    background: rgba(251, 191, 36, 0.18);
+}
+
+.lobby-page .lobby-requests-btn:focus-visible {
+    outline: 2px solid var(--lb-focus);
+    outline-offset: 2px;
+}
+
+/* Create dialog: betting structure */
+.lobby-page .betting-options {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 8px;
+    margin-top: 10px;
+}
+
+@media (max-width: 480px) {
+    .lobby-page .betting-options {
+        grid-template-columns: 1fr;
+    }
+}

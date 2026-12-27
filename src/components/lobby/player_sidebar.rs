@@ -2,7 +2,10 @@ use yew::prelude::*;
 
 use super::controls::input_value;
 use super::friend_button::FriendControls;
-use super::lobby_data::{format_chips, initial, Relation, SeenPlayer, SocialAction, SocialView};
+use super::leaderboard::Leaderboard;
+use super::lobby_data::{
+    self, format_chips, initial, Relation, SeenPlayer, SocialAction, SocialView, SEARCH_MIN_CHARS,
+};
 
 #[derive(Properties, PartialEq)]
 pub struct PlayerSidebarProps {
@@ -16,7 +19,12 @@ pub struct PlayerSidebarProps {
     pub loaded: bool,
     /// The list is the server's public listing rather than remembered tables.
     pub public_listing: bool,
+    /// Bumped by the lobby to bring the friend requests into view.
+    #[prop_or_default]
+    pub show_requests: u32,
     pub on_player_select: Callback<String>,
+    /// A player the lobby may not know by name yet: `(id, username)`.
+    pub on_named_select: Callback<(String, String)>,
     pub on_action: Callback<SocialAction>,
 }
 
@@ -24,11 +32,23 @@ pub struct PlayerSidebarProps {
 enum SidebarTab {
     AtTables,
     Friends,
+    Find,
+}
+
+/// Where a player search stands.
+#[derive(Clone, PartialEq)]
+enum Found {
+    Idle,
+    Searching,
+    Results(String, Vec<(String, String)>),
+    Failed(String),
 }
 
 /// One row: a player, where they sit, and the friend action that applies.
 struct Row {
     id: String,
+    /// Account name, for the profile dialog (`name` may be a display name).
+    username: String,
     name: String,
     detail: String,
     /// Gold avatar: seated somewhere, or an online friend.
@@ -42,6 +62,45 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
     let tab = use_state(|| SidebarTab::AtTables);
     let search = use_state(String::new);
     let collapsed = use_state(|| false);
+    let find_text = use_state(String::new);
+    let found = use_state(|| Found::Idle);
+    let root = use_node_ref();
+    {
+        // The lobby asked for the friend requests: open that tab and scroll to it.
+        let (tab, collapsed, root) = (tab.clone(), collapsed.clone(), root.clone());
+        use_effect_with(props.show_requests, move |count| {
+            if *count > 0 {
+                tab.set(SidebarTab::Friends);
+                collapsed.set(false);
+                if let Some(element) = root.cast::<web_sys::Element>() {
+                    element.scroll_into_view();
+                }
+                super::controls::focus_node(&root);
+            }
+        });
+    }
+    let on_find_input = {
+        let find_text = find_text.clone();
+        Callback::from(move |event: InputEvent| find_text.set(input_value(&event)))
+    };
+    let on_find = {
+        let (find_text, found) = (find_text.clone(), found.clone());
+        Callback::from(move |event: SubmitEvent| {
+            event.prevent_default();
+            let query = find_text.trim().to_string();
+            if query.chars().count() < SEARCH_MIN_CHARS || *found == Found::Searching {
+                return;
+            }
+            found.set(Found::Searching);
+            let found = found.clone();
+            wasm_bindgen_futures::spawn_local(async move {
+                found.set(match lobby_data::search_players(&query).await {
+                    Ok(players) => Found::Results(query, players),
+                    Err(error) => Found::Failed(error),
+                });
+            });
+        })
+    };
 
     let social = &props.social;
     let server_friends = social.server == Some(true);
@@ -85,9 +144,9 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
 
     let render_row = |row: &Row| {
         let on_select = {
-            let callback = props.on_player_select.clone();
-            let id = row.id.clone();
-            Callback::from(move |_: MouseEvent| callback.emit(id.clone()))
+            let callback = props.on_named_select.clone();
+            let named = (row.id.clone(), row.username.clone());
+            Callback::from(move |_: MouseEvent| callback.emit(named.clone()))
         };
         html! {
             <li class={classes!("player-row", row.lit.then_some("seated"))} key={row.id.clone()}>
@@ -133,6 +192,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                 .filter(|player| matches(&player.username))
                 .map(|player| Row {
                     id: player.id.clone(),
+                    username: player.username.clone(),
                     name: player.username.clone(),
                     detail: seat_detail(player),
                     lit: true,
@@ -162,7 +222,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
             let friend_detail = |id: &str, online: bool| match seen(id) {
                 Some(player) => seat_detail(player),
                 None if online => "Online".to_string(),
-                None => "Offline, not at a table shown here".to_string(),
+                None => "Not at a table shown here".to_string(),
             };
             let incoming: Vec<Row> = social
                 .incoming
@@ -170,6 +230,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                 .filter(|request| matches(&request.display_name))
                 .map(|request| Row {
                     id: request.user_id.clone(),
+                    username: request.username.clone(),
                     name: request.display_name.clone(),
                     detail: "Wants to be friends".to_string(),
                     lit: false,
@@ -183,6 +244,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                 .filter(|friend| matches(&friend.display_name))
                 .map(|friend| Row {
                     id: friend.user_id.clone(),
+                    username: friend.username.clone(),
                     name: friend.display_name.clone(),
                     detail: friend_detail(&friend.user_id, friend.is_online),
                     lit: friend.is_online || seen(&friend.user_id).is_some(),
@@ -196,6 +258,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                 .filter(|request| matches(&request.username))
                 .map(|request| Row {
                     id: request.user_id.clone(),
+                    username: request.username.clone(),
                     name: request.username.clone(),
                     detail: "Waiting for their answer".to_string(),
                     lit: false,
@@ -203,7 +266,22 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                     relation: Relation::Sent,
                 })
                 .collect();
-            if incoming.is_empty() && friends.is_empty() && sent.is_empty() {
+            let blocked: Vec<Row> = social
+                .blocked
+                .iter()
+                .flatten()
+                .filter(|entry| matches(&entry.username))
+                .map(|entry| Row {
+                    id: entry.user_id.clone(),
+                    username: entry.username.clone(),
+                    name: entry.username.clone(),
+                    detail: "Open to unblock".to_string(),
+                    lit: false,
+                    online: false,
+                    relation: Relation::Blocked,
+                })
+                .collect();
+            if incoming.is_empty() && friends.is_empty() && sent.is_empty() && blocked.is_empty() {
                 if !query.is_empty() {
                     html! { <div class="sidebar-empty"><p>{format!("No friend matches \"{}\".", search.trim())}</p></div> }
                 } else {
@@ -222,17 +300,87 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                             { render_list(&incoming) }
                         }
                         if !friends.is_empty() {
-                            if !incoming.is_empty() || !sent.is_empty() {
+                            if !incoming.is_empty() || !sent.is_empty() || !blocked.is_empty() {
                                 <h4 class="sidebar-section">{format!("Friends ({})", friends.len())}</h4>
                             }
                             { render_list(&friends) }
                         }
                         if !sent.is_empty() {
-                            <h4 class="sidebar-section">{format!("Sent from this browser ({})", sent.len())}</h4>
+                            <h4 class="sidebar-section">
+                                { if social.sent_from_server {
+                                    format!("Sent by you ({})", sent.len())
+                                } else {
+                                    format!("Sent from this browser ({})", sent.len())
+                                } }
+                            </h4>
                             { render_list(&sent) }
+                        }
+                        if !blocked.is_empty() {
+                            <h4 class="sidebar-section">{format!("Blocked ({})", blocked.len())}</h4>
+                            { render_list(&blocked) }
                         }
                     </>
                 }
+            }
+        }
+        SidebarTab::Find => {
+            let results = match &*found {
+                Found::Idle => html! {
+                    <div class="sidebar-empty">
+                        <p class="sidebar-hint">{format!("Search by username ({} letters or more).", SEARCH_MIN_CHARS)}</p>
+                    </div>
+                },
+                Found::Searching => html! { <div class="sidebar-empty"><p role="status">{"Searching…"}</p></div> },
+                Found::Failed(error) => html! {
+                    <div class="sidebar-empty"><p role="alert">{format!("The search failed: {}", error)}</p></div>
+                },
+                Found::Results(query, players) if players.is_empty() => html! {
+                    <div class="sidebar-empty">
+                        <p role="status">{format!("No player's username contains \"{}\".", query)}</p>
+                        <p class="sidebar-hint">{"You are left out of your own search, and so is anyone blocked."}</p>
+                    </div>
+                },
+                Found::Results(_, players) => {
+                    let rows: Vec<Row> = players
+                        .iter()
+                        .map(|(id, username)| Row {
+                            id: id.clone(),
+                            username: username.clone(),
+                            name: username.clone(),
+                            detail: seen(id).map(seat_detail).unwrap_or_else(|| "Not at a table shown here".to_string()),
+                            lit: seen(id).is_some(),
+                            online: false,
+                            relation: social.relation(id, &props.my_id),
+                        })
+                        .collect();
+                    html! {
+                        <>
+                            <h4 class="sidebar-section" role="status">{format!("{} found", rows.len())}</h4>
+                            { render_list(&rows) }
+                        </>
+                    }
+                }
+            };
+            let too_short = find_text.trim().chars().count() < SEARCH_MIN_CHARS;
+            html! {
+                <>
+                    <form class="sidebar-find" role="search" onsubmit={on_find}>
+                        <input
+                            type="search"
+                            class="lobby-input sidebar-find-input"
+                            placeholder="Username"
+                            aria-label="Find a player by username"
+                            maxlength="40"
+                            value={(*find_text).clone()}
+                            oninput={on_find_input}
+                        />
+                        <button type="submit" class="lobby-btn secondary small sidebar-find-btn"
+                            disabled={too_short || *found == Found::Searching}>
+                            {"Search"}
+                        </button>
+                    </form>
+                    {results}
+                </>
             }
         }
         SidebarTab::Friends => {
@@ -243,6 +391,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                     let player = seen(&favourite.id);
                     Row {
                         id: favourite.id.clone(),
+                        username: favourite.username.clone(),
                         name: player.map(|p| p.username.clone()).unwrap_or_else(|| favourite.username.clone()),
                         detail: player.map(seat_detail).unwrap_or_else(|| "Not at any of your tables".to_string()),
                         lit: player.is_some(),
@@ -275,17 +424,22 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
         (SidebarTab::Friends, Some(false)) => {
             "This server has no friends list. Favourites are saved in this browser only and nobody is notified."
         }
+        (SidebarTab::Friends, _) if social.sent_from_server => {
+            "Friends and requests come from the server. It does not report who is online, and a sent request cannot be withdrawn."
+        }
         (SidebarTab::Friends, _) => {
             "Friends and requests come from the server. It lists only the requests you receive, so the ones you send are remembered in this browser."
         }
+        (SidebarTab::Find, _) => "Search covers every registered player. Open a result to see their profile.",
     };
     let list_size = match *tab {
         SidebarTab::AtTables => props.players.len(),
         SidebarTab::Friends => social.friends.len() + social.incoming.len() + social.sent.len() + social.favourites.len(),
+        SidebarTab::Find => 0,
     };
 
     html! {
-        <aside class={classes!("player-sidebar", collapsed.then_some("collapsed"))} aria-label="Players">
+        <aside ref={root} tabindex="-1" class={classes!("player-sidebar", collapsed.then_some("collapsed"))} aria-label="Players">
             <div class="sidebar-header">
                 <h3>{"Players"}</h3>
                 <button
@@ -304,6 +458,9 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                     <div class="sidebar-tabs" role="tablist" aria-label="Player lists">
                         { tab_button(SidebarTab::AtTables, format!("At tables ({})", others), 0) }
                         { tab_button(SidebarTab::Friends, friends_label, if server_friends { social.incoming.len() } else { 0 }) }
+                        if server_friends {
+                            { tab_button(SidebarTab::Find, "Find".to_string(), 0) }
+                        }
                     </div>
 
                     if list_size > 4 || !search.is_empty() {
@@ -321,6 +478,9 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
 
                     <p class="sidebar-footnote">{footnote}</p>
                 </div>
+            }
+            if server_friends {
+                <Leaderboard my_id={props.my_id.clone()} on_select={props.on_named_select.clone()} />
             }
         </aside>
     }

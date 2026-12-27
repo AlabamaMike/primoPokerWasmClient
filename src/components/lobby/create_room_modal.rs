@@ -1,8 +1,7 @@
 use yew::prelude::*;
 
 use super::controls::{focus_node, input_value, LobbySelect};
-use super::lobby_data::{error_text, format_chips};
-use crate::services::table_service;
+use super::lobby_data::{self, error_text, format_chips};
 use crate::types::{GameRoom, GameType, RoomConfig};
 
 /// Blind levels offered as one-click presets: (small blind, big blind).
@@ -17,9 +16,9 @@ const NAME_MAX: usize = 50;
 const PASSWORD_MIN: usize = 4;
 const PASSWORD_MAX: usize = 32;
 
-/// Game types the backend accepts in a table config. `playable` is false for
-/// the ones its table engine does not deal yet (every table is dealt two hole
-/// cards and played as Hold'em), so they are shown but cannot be picked.
+/// Game types a table config can name. `playable` is true for the ones every
+/// backend deals; Omaha is dealt (four hole cards) by the current backend only,
+/// which refuses Hi-Lo and Stud, so those are shown but cannot be picked.
 const GAME_TYPES: [(&str, GameType, &str, &str, bool); 4] = [
     (
         "texas_holdem",
@@ -78,6 +77,7 @@ pub enum CreateRoomMsg {
     Edit(Field, String),
     Touch(Field),
     SelectGame(GameType),
+    SetBetting(&'static str),
     SelectPreset(usize),
     SetMaxPlayers(String),
     SetPrivate(bool),
@@ -91,6 +91,8 @@ pub enum CreateRoomMsg {
 pub struct CreateRoomModal {
     name: String,
     game_type: GameType,
+    /// `no_limit` or `pot_limit`.
+    betting: &'static str,
     small_blind: String,
     big_blind: String,
     min_buy_in: String,
@@ -245,6 +247,7 @@ impl Component for CreateRoomModal {
         let mut modal = Self {
             name: String::new(),
             game_type: GameType::TexasHoldem,
+            betting: "no_limit",
             small_blind: String::new(),
             big_blind: String::new(),
             min_buy_in: String::new(),
@@ -305,7 +308,13 @@ impl Component for CreateRoomModal {
                 }
             }
             CreateRoomMsg::SelectGame(game_type) => {
+                // The usual structure for each game; the player can change it.
+                self.betting = if game_type == GameType::Omaha { "pot_limit" } else { "no_limit" };
                 self.game_type = game_type;
+                true
+            }
+            CreateRoomMsg::SetBetting(betting) => {
+                self.betting = betting;
                 true
             }
             CreateRoomMsg::SelectPreset(index) => {
@@ -346,9 +355,10 @@ impl Component for CreateRoomModal {
                     return true;
                 };
                 self.creating = true;
+                let betting = self.betting;
                 let link = ctx.link().clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    match table_service::create_room(&config).await {
+                    match lobby_data::create_table(&config, betting).await {
                         Ok(room) => link.send_message(CreateRoomMsg::Created(room)),
                         Err(error) => link.send_message(CreateRoomMsg::Failed(error_text(error))),
                     }
@@ -380,6 +390,7 @@ impl Component for CreateRoomModal {
     fn view(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
         let busy = self.creating;
+        let new_backend = ctx.props().public_listing;
         let close = link.callback(|_: MouseEvent| CreateRoomMsg::Close);
         let on_keydown = link.batch_callback(|event: KeyboardEvent| {
             (event.key() == "Escape").then_some(CreateRoomMsg::Close)
@@ -479,7 +490,7 @@ impl Component for CreateRoomModal {
                     <header class="lobby-dialog-head">
                         <div>
                             <h3 id="create-room-title">{"Create a table"}</h3>
-                            <p class="lobby-dialog-sub">{"No-limit cash game. You can share the table's invite link once it exists."}</p>
+                            <p class="lobby-dialog-sub">{"Cash game. You can share the table's invite link once it exists."}</p>
                         </div>
                         <button ref={self.close_button.clone()} type="button" class="lobby-dialog-close" aria-label="Close" disabled={busy} onclick={close.clone()}>{"×"}</button>
                     </header>
@@ -497,6 +508,7 @@ impl Component for CreateRoomModal {
                             <legend>{"Game"}</legend>
                             <div class="game-options">
                                 { for GAME_TYPES.iter().map(|(key, game_type, name, description, playable)| {
+                                    let playable = *playable || (new_backend && *game_type == GameType::Omaha);
                                     let checked = self.game_type == *game_type;
                                     let onchange = {
                                         let game_type = game_type.clone();
@@ -509,7 +521,7 @@ impl Component for CreateRoomModal {
                                             <span class="game-option-text">
                                                 <span class="game-option-name">
                                                     {*name}
-                                                    if !playable { <span class="game-option-tag">{"Not dealt by the server"}</span> }
+                                                    if !playable { <span class="game-option-tag">{"Not offered by the server"}</span> }
                                                 </span>
                                                 <span class="game-option-desc">{*description}</span>
                                             </span>
@@ -517,9 +529,30 @@ impl Component for CreateRoomModal {
                                     }
                                 }) }
                             </div>
-                            <p class="lobby-hint">
-                                {"The server accepts the other game types but deals every table as Hold'em, so only Hold'em is offered."}
-                            </p>
+                            if new_backend {
+                                <div class="betting-options" role="radiogroup" aria-label="Betting">
+                                    { for [("no_limit", "No-limit", "Bet any amount up to your stack"), ("pot_limit", "Pot-limit", "Bets are capped at the size of the pot")].into_iter().map(|(key, name, description)| {
+                                        let checked = self.betting == key;
+                                        html! {
+                                            <label class={classes!("game-option", "betting-option", checked.then_some("selected"))}>
+                                                <input type="radio" name="create-room-betting" value={key} {checked}
+                                                    onchange={link.callback(move |_: Event| CreateRoomMsg::SetBetting(key))} />
+                                                <span class="game-option-text">
+                                                    <span class="game-option-name">{name}</span>
+                                                    <span class="game-option-desc">{description}</span>
+                                                </span>
+                                            </label>
+                                        }
+                                    }) }
+                                </div>
+                                <p class="lobby-hint">
+                                    {"The server runs Hold'em and Omaha (high only) cash games; it does not offer Hi-Lo or Stud."}
+                                </p>
+                            } else {
+                                <p class="lobby-hint">
+                                    {"This server accepts the other game types but deals every table as Hold'em, so only Hold'em is offered."}
+                                </p>
+                            }
                         </fieldset>
 
                         <fieldset class="lobby-fieldset" disabled={busy}>

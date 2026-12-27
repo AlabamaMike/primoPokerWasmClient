@@ -25,6 +25,26 @@ fn card_back(class: &'static str) -> Html {
     html! { <div class={classes!("pp-card", "back", class)} aria-hidden="true"></div> }
 }
 
+fn game_name(game_type: &str) -> &'static str {
+    match game_type {
+        "texas_holdem" => "Texas Hold'em",
+        "omaha" => "Omaha",
+        "omaha_hi_lo" => "Omaha Hi-Lo",
+        "7_card_stud" => "Seven-card stud",
+        "7_card_stud_hi_lo" => "Seven-card stud Hi-Lo",
+        _ => "Poker",
+    }
+}
+
+fn structure_name(structure: &str) -> &'static str {
+    match structure {
+        "no_limit" => "no limit",
+        "pot_limit" => "pot limit",
+        "limit" | "fixed_limit" => "fixed limit",
+        _ => "",
+    }
+}
+
 fn clock(seconds: i64) -> String {
     format!("{}:{:02}", seconds / 60, seconds % 60)
 }
@@ -122,6 +142,7 @@ impl GamePage {
                     <h1 class="pp-title">{title}</h1>
                     <div class="pp-meta">
                         if let Some(config) = &self.config {
+                            <span class="pp-game-kind">{format!("{}, {}", game_name(&config.game_type), structure_name(&config.betting_structure))}</span>
                             <span>{format!("Blinds {}/{}", money(config.small_blind), money(config.big_blind))}</span>
                             <span>{format!("{} of {} seats taken", self.players.len(), config.max_players)}</span>
                         }
@@ -335,17 +356,16 @@ impl GamePage {
                 <div class="pp-seat-name" title={player.username.clone()}>{&player.username}</div>
                 <div class="pp-seat-chips">{money(player.chips)}</div>
                 if is_me && !self.hole_cards.is_empty() {
-                    <div class="pp-seat-cards">
+                    <div class={classes!("pp-seat-cards", (self.hole_cards.len() > 2).then_some("many"))}>
                         { for self.hole_cards.iter().map(|card| card_face(card, "hole")) }
                     </div>
                 } else if let Some(cards) = self.revealed.get(&player.id).filter(|_| !is_me) {
-                    <div class="pp-seat-cards">
+                    <div class={classes!("pp-seat-cards", (cards.len() > 2).then_some("many"))}>
                         { for cards.iter().map(|card| card_face(card, "hole")) }
                     </div>
                 } else if in_hand && !is_me {
-                    <div class="pp-seat-cards" aria-label="Two face-down cards" role="img">
-                        { card_back("mini") }
-                        { card_back("mini") }
+                    <div class="pp-seat-cards" aria-label={format!("{} face-down cards", self.hole_card_count())} role="img">
+                        { for (0..self.hole_card_count()).map(|_| card_back("mini")) }
                     </div>
                 }
                 { for status }
@@ -484,22 +504,19 @@ impl GamePage {
             return html! {};
         }
         let cards: Vec<String> = self.hole_cards.iter().map(CardDto::short).collect();
-        let holdem = self.config.as_ref().map_or(true, |c| c.game_type == "texas_holdem");
-        let made = holdem
-            .then(|| {
-                let mut all = self.hole_cards.clone();
-                if let Some(game) = &self.game {
-                    all.extend(game.community_cards.iter().cloned());
-                }
-                hand_rank::describe(&all)
-            })
-            .flatten();
+        let board = self.game.as_ref().map(|g| g.community_cards.as_slice()).unwrap_or_default();
+        let made = hand_rank::describe_for(self.game_type(), &self.hole_cards, board);
+        let rank_title = if self.hole_card_count() == 4 {
+            "The best hand you can make right now. In Omaha a hand is exactly two of your cards with three from the board."
+        } else {
+            "The best hand you can make right now from your cards and the board"
+        };
         html! {
             <div class="pp-my-hand">
                 <span class="pp-my-hand-label">{"Your cards"}</span>
                 <span class="pp-my-hand-cards">{cards.join(" ")}</span>
                 if let Some(made) = made {
-                    <span class="pp-my-hand-rank" title="The best hand you can make right now from your cards and the board">{made}</span>
+                    <span class="pp-my-hand-rank" title={rank_title}>{made}</span>
                 }
             </div>
         }
@@ -562,7 +579,8 @@ impl GamePage {
         }
 
         let wager_view = wager.map(|wager| {
-            let Wager { min, max, my_bet, opening } = wager;
+            let Wager { min, max, my_bet, opening, all_in } = wager;
+            let pot_limit = self.pot_limit();
             let total = self.bet_total();
             let valid = total.filter(|t| (min..=max).contains(t));
             let pot = self.hand_pot();
@@ -570,9 +588,14 @@ impl GamePage {
                 let amount = if opening { pot * num / den } else { game.current_bet + (pot + to_call) * num / den };
                 amount.clamp(min, max)
             };
-            let quick = [("Min", min), ("½ pot", sized(1, 2)), ("Pot", sized(1, 1)), ("Max", max)];
+            // Under pot limit the pot-sized bet is the most there is.
+            let quick = if pot_limit {
+                [("Min", min), ("½ pot", sized(1, 2)), ("¾ pot", sized(3, 4)), (if all_in { "All in" } else { "Pot" }, max)]
+            } else {
+                [("Min", min), ("½ pot", sized(1, 2)), ("Pot", sized(1, 1)), ("Max", max)]
+            };
             let label = match valid {
-                Some(total) if total == max => format!("All in {}", money(max)),
+                Some(total) if total == max && all_in => format!("All in {}", money(max)),
                 Some(total) if opening => format!("Bet {}", money(total)),
                 Some(total) => format!("Raise to {}", money(total)),
                 None if opening => "Bet".to_string(),
@@ -614,8 +637,16 @@ impl GamePage {
                     </div>
                     if valid.is_none() {
                         <p class="pp-note warn">
-                            { if min == max { format!("Enter {} (all in)", money(min)) } else { format!("Enter an amount from {} to {}", money(min), money(max)) } }
+                            { if min == max && all_in {
+                                format!("Enter {} (all in)", money(min))
+                            } else if pot_limit && !all_in {
+                                format!("Enter an amount from {} to {} (pot limit)", money(min), money(max))
+                            } else {
+                                format!("Enter an amount from {} to {}", money(min), money(max))
+                            } }
                         </p>
+                    } else if pot_limit && !all_in && valid == Some(max) {
+                        <p class="pp-note">{format!("Pot limit: {} is the most you can make it", money(max))}</p>
                     } else if !opening {
                         <p class="pp-note">{format!("Adds {} to the {} in front of you", money(valid.unwrap_or(min) - my_bet), money(my_bet))}</p>
                     }

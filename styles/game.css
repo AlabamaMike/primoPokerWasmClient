@@ -441,6 +441,12 @@
 .pp-game-page .pp-card-suit { font-size: 1.05rem; }
 .pp-game-page .pp-card.hole { width: 38px; height: 52px; }
 
+/* Four hole cards (Omaha) in the width of a seat. */
+.pp-game-page .pp-seat-cards.many { gap: 2px; }
+.pp-game-page .pp-seat-cards.many .pp-card.hole { width: 25px; height: 40px; border-radius: 4px; }
+.pp-game-page .pp-seat-cards.many .pp-card-rank,
+.pp-game-page .pp-seat-cards.many .pp-card-suit { font-size: 0.82rem; letter-spacing: -0.04em; }
+
 .pp-game-page .pp-card.back {
     background: repeating-linear-gradient(45deg, #1e40af, #1e40af 4px, #3b82f6 4px, #3b82f6 8px);
     border: 2px solid #fff;
@@ -767,7 +773,9 @@
        become a bar fixed to the bottom of the screen: fold, check or call
        and raise are always in reach without scrolling. The page gets room
        at the bottom so that nothing stays hidden behind the bar. */
-    .pp-game-page.acting { padding-bottom: 10.5rem; }
+    .pp-game-page.acting { padding-bottom: 14rem; }
+    /* `show_own_seat` scrolls our seat clear of the bar by this much. */
+    .pp-game-page.acting .pp-seat.me { scroll-margin-bottom: 13.5rem; }
     .pp-game-page .pp-turn {
         position: fixed;
         left: 0;
@@ -813,6 +821,7 @@
     .pp-game-page .pp-stage { max-width: 500px; aspect-ratio: 10 / 14.5; }
     .pp-game-page .pp-felt { inset: 4% 9%; border-width: 8px; border-radius: 42% / 30%; }
     .pp-game-page .pp-seat { left: var(--px); top: var(--py); }
+    .pp-game-page .pp-seat-cards.many .pp-card.hole { width: 21px; height: 36px; }
     .pp-game-page .pp-center { max-width: 52%; }
 }
 
@@ -856,7 +865,11 @@
     .pp-game-page .pp-wide-only { display: none; }
     .pp-game-page .pp-narrow-only { display: inline; }
     /* Phone: fold and call on one row, the bet sizes and raise below. */
-    .pp-game-page.acting { padding-bottom: 13.5rem; }
+    .pp-game-page.acting { padding-bottom: 17.5rem; }
+    .pp-game-page.acting .pp-seat.me { scroll-margin-bottom: 17rem; }
+    .pp-game-page .pp-seat-cards.many .pp-card.hole { width: 16px; height: 32px; border-radius: 3px; }
+    .pp-game-page .pp-seat-cards.many .pp-card-rank,
+    .pp-game-page .pp-seat-cards.many .pp-card-suit { font-size: 0.68rem; letter-spacing: -0.08em; }
     .pp-game-page .pp-turn { grid-template-columns: minmax(0, 1fr); padding-left: 0.5rem; padding-right: 0.5rem; }
     .pp-game-page .pp-turn > .pp-row,
     .pp-game-page .pp-turn > .pp-wager { grid-column: 1; }

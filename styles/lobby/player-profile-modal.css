@@ -165,3 +165,51 @@
 .lobby-page .private-join-dialog {
     max-width: 440px;
 }
+
+/* Private note and block */
+.lobby-page .profile-note-form {
+    margin-bottom: 4px;
+}
+
+.lobby-page .profile-note-form .profile-heading {
+    display: block;
+}
+
+.lobby-page .profile-note-input {
+    display: block;
+    width: 100%;
+    min-height: 68px;
+    resize: vertical;
+    font: inherit;
+    line-height: 1.4;
+}
+
+.lobby-page .profile-note-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 6px;
+}
+
+.lobby-page .profile-note-status {
+    font-size: 0.78rem;
+    color: var(--lb-muted);
+}
+
+.lobby-page .profile-note-status.ok {
+    color: var(--lb-green);
+}
+
+.lobby-page .profile-note-status.error {
+    color: var(--lb-red);
+}
+
+.lobby-page .lobby-btn.danger {
+    border-color: var(--lb-red-strong);
+    color: var(--lb-red);
+}
+
+.lobby-page .player-profile .friend-block {
+    margin-right: auto;
+}
