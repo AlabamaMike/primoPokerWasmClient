@@ -40,7 +40,8 @@ pub fn header(props: &HeaderProps) -> Html {
     };
 
     let nav_link = |to: AppRoute, label: &str| {
-        let current = route.as_ref() == Some(&to);
+        let current = route.as_ref() == Some(&to)
+            || (to == AppRoute::Tournaments && matches!(route, Some(AppRoute::Tournament { .. })));
         html! {
             <Link<AppRoute> to={to} classes={classes!("nav-link", current.then_some("active"))}>
                 {label.to_string()}
@@ -59,6 +60,8 @@ pub fn header(props: &HeaderProps) -> Html {
                 <div class="nav-links">
                     if let Some(user) = &props.user {
                         {nav_link(AppRoute::Lobby, "Lobby")}
+                        {nav_link(AppRoute::Tournaments, "Tournaments")}
+                        {nav_link(AppRoute::Hands, "Hands")}
                         {nav_link(AppRoute::Profile, "Profile")}
                         <div class="header-user">
                             <Link<AppRoute> to={AppRoute::Profile} classes="header-user-name">

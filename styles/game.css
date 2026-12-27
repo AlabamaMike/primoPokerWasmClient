@@ -875,3 +875,68 @@
     .pp-game-page .pp-turn > .pp-wager { grid-column: 1; }
     .pp-game-page .pp-turn .pp-bet-input { width: 4.6rem; }
 }
+
+/* ---- Tournament mode (tournament.rs) ---- */
+.pp-game-page .pp-tourney {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    margin: 0 0 0.75rem;
+    padding: 0.6rem 0.85rem;
+    background: rgba(15, 23, 42, 0.82);
+    border: 1px solid rgba(251, 191, 36, 0.35);
+    border-radius: 10px;
+    color: #e2e8f0;
+    font-size: 0.86rem;
+}
+.pp-game-page .pp-tourney-facts {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem 0.5rem;
+}
+.pp-game-page .pp-tourney-facts > span {
+    padding: 0.15rem 0.55rem;
+    background: rgba(148, 163, 184, 0.16);
+    border-radius: 999px;
+    white-space: nowrap;
+}
+.pp-game-page .pp-tourney-facts > .pp-tourney-payouts,
+.pp-game-page .pp-tourney-facts > .pp-tourney-next { white-space: normal; }
+.pp-game-page .pp-tourney-status { font-weight: 700; color: #0f172a; background: #fbbf24 !important; }
+.pp-game-page .pp-tourney-status.registering { background: #93c5fd !important; }
+.pp-game-page .pp-tourney-status.completed,
+.pp-game-page .pp-tourney-status.cancelled { background: #cbd5e1 !important; }
+.pp-game-page .pp-tourney-table { font-weight: 700; color: #fde68a; }
+.pp-game-page .pp-tourney-level { font-weight: 700; }
+.pp-game-page .pp-tourney-link { margin-left: auto; color: #fde68a; font-weight: 600; }
+.pp-game-page .pp-tourney-result {
+    padding: 0.45rem 0.7rem;
+    background: rgba(248, 113, 113, 0.14);
+    border-left: 3px solid #f87171;
+    border-radius: 6px;
+}
+.pp-game-page .pp-tourney-result.paid { background: rgba(52, 211, 153, 0.16); border-left-color: #34d399; }
+.pp-game-page .pp-tourney-tables { display: flex; flex-wrap: wrap; align-items: center; gap: 0.4rem; }
+.pp-game-page .pp-tourney-tables .pp-chip-btn { flex: none; padding: 0.3rem 0.7rem; }
+.pp-game-page .pp-tourney-tables .pp-chip-btn.current { background: #fbbf24; color: #0f172a; border-color: #fbbf24; font-weight: 700; }
+.pp-game-page .pp-tourney-tables .pp-note { flex: 1 1 14rem; margin: 0; text-align: left; }
+.pp-game-page .pp-game-format { padding: 0 0.45rem; color: #0f172a; background: #fbbf24; border-radius: 4px; font-weight: 700; }
+.pp-game-page a.pp-btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; }
+.pp-game-page .pp-standings { width: min(34rem, calc(100vw - 2rem)); max-height: calc(100vh - 2rem); overflow-y: auto; }
+.pp-game-page .pp-standings-winner { font-size: 1.05rem; font-weight: 700; color: #fde68a; }
+.pp-game-page .pp-standings-mine { padding: 0.4rem 0.6rem; background: rgba(148, 163, 184, 0.16); border-radius: 6px; }
+.pp-game-page .pp-standings-mine.paid { background: rgba(52, 211, 153, 0.18); }
+.pp-game-page .pp-standings-table { width: 100%; margin: 0.6rem 0; border-collapse: collapse; font-size: 0.92rem; }
+.pp-game-page .pp-standings-table th,
+.pp-game-page .pp-standings-table td { padding: 0.3rem 0.5rem; text-align: left; border-bottom: 1px solid rgba(148, 163, 184, 0.25); }
+.pp-game-page .pp-standings-table th:last-child,
+.pp-game-page .pp-standings-table td:last-child { text-align: right; font-variant-numeric: tabular-nums; }
+.pp-game-page .pp-standings-table td:nth-child(2) { overflow-wrap: anywhere; }
+.pp-game-page .pp-standings-table tr.first td { color: #fde68a; font-weight: 700; }
+.pp-game-page .pp-standings-table tr.me td { background: rgba(251, 191, 36, 0.12); }
+
+@media (max-width: 640px) {
+    .pp-game-page .pp-tourney { padding: 0.5rem 0.6rem; font-size: 0.8rem; }
+    .pp-game-page .pp-tourney-link { margin-left: 0; }
+}

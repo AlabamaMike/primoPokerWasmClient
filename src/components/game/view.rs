@@ -112,6 +112,9 @@ impl GamePage {
                 if self.confirm_leave {
                     { self.view_leave_dialog(ctx) }
                 }
+                if self.tourney.standings_open && self.stage == Stage::Live {
+                    { self.view_standings(ctx) }
+                }
                 <div class="pp-sr" role="status" aria-live="polite" aria-atomic="true">{&self.announce}</div>
             </div>
         }
@@ -125,8 +128,14 @@ impl GamePage {
             .map(|c| c.name.clone())
             .unwrap_or_else(|| "Poker table".to_string());
         let live = self.stage == Stage::Live;
+        let tournament = self.is_tournament();
+        let over = self.event().map_or(false, |event| event.status.is_over());
         let conn = if self.replaced {
             ("off", "○ Stopped: open elsewhere")
+        } else if over {
+            ("on", "● Event over")
+        } else if self.connected && tournament && self.me().is_none() {
+            ("on", "● Connected, watching")
         } else if self.connected {
             ("on", "● Connected")
         } else if self.sat_out.is_some() && !self.rest_joining {
@@ -143,23 +152,31 @@ impl GamePage {
                     <div class="pp-meta">
                         if let Some(config) = &self.config {
                             <span class="pp-game-kind">{format!("{}, {}", game_name(&config.game_type), structure_name(&config.betting_structure))}</span>
-                            <span>{format!("Blinds {}/{}", money(config.small_blind), money(config.big_blind))}</span>
-                            <span>{format!("{} of {} seats taken", self.players.len(), config.max_players)}</span>
+                            if tournament {
+                                <span class="pp-game-format">{"Tournament"}</span>
+                            } else {
+                                <span>{format!("Blinds {}/{}", money(config.small_blind), money(config.big_blind))}</span>
+                                <span>{format!("{} of {} seats taken", self.players.len(), config.max_players)}</span>
+                            }
                         }
                         if live {
                             <span class={classes!("pp-conn", conn.0)} role="status">{conn.1}</span>
                         }
                     </div>
                 </div>
-                <div class="pp-table-id">
-                    <label for="pp-table-id-field">{"Table ID (share to invite)"}</label>
-                    <input id="pp-table-id-field" readonly=true value={ctx.props().room_id.clone()}
-                        onclick={Callback::from(|e: MouseEvent| {
-                            e.target_unchecked_into::<HtmlInputElement>().select();
-                        })} />
-                </div>
+                if !tournament {
+                    <div class="pp-table-id">
+                        <label for="pp-table-id-field">{"Table ID (share to invite)"}</label>
+                        <input id="pp-table-id-field" readonly=true value={ctx.props().room_id.clone()}
+                            onclick={Callback::from(|e: MouseEvent| {
+                                e.target_unchecked_into::<HtmlInputElement>().select();
+                            })} />
+                    </div>
+                }
                 <button type="button" class="pp-btn subtle pp-leave" onclick={link.callback(|_| GameMsg::AskLeave)} disabled={self.leaving}>
-                    if self.leaving {
+                    if tournament {
+                        <span aria-hidden="true">{"‹\u{a0}"}</span>{"Event page"}
+                    } else if self.leaving {
                         {"Leaving..."}
                     } else if live && !self.replaced {
                         // Phones have no site navigation on this page: say
@@ -225,6 +242,22 @@ impl GamePage {
     fn view_leave_dialog(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
         let my_stake = self.contributed.get(&self.my_id()).copied().unwrap_or(0);
+        if self.is_tournament() {
+            return html! {
+                <div class="pp-overlay">
+                    <div class="pp-dialog" role="alertdialog" aria-modal="true" aria-labelledby="pp-leave-title" aria-describedby="pp-leave-text">
+                        <h2 id="pp-leave-title">{"Leave the table while you are still in?"}</h2>
+                        <p id="pp-leave-text">
+                            {"Your seat and chips stay in the tournament. While you are away your blinds are still posted, and the clock plays your hands: it checks when that is free and folds when you face a bet. Come back to this page to play on."}
+                        </p>
+                        <div class="pp-notice-actions">
+                            <button type="button" class="pp-btn" autofocus=true onclick={link.callback(|_| GameMsg::CancelLeave)}>{"Keep playing"}</button>
+                            <button type="button" class="pp-btn danger" onclick={link.callback(|_| GameMsg::Leave)}>{"Go to the event page"}</button>
+                        </div>
+                    </div>
+                </div>
+            };
+        }
         html! {
             <div class="pp-overlay">
                 <div class="pp-dialog" role="alertdialog" aria-modal="true" aria-labelledby="pp-leave-title" aria-describedby="pp-leave-text">
@@ -265,6 +298,10 @@ impl GamePage {
         let (lx, ly, px, py) = seat_position((seat - my_seat).rem_euclid(seat_count), seat_count);
         let style = format!("--lx:{:.2}%;--ly:{:.2}%;--px:{:.2}%;--py:{:.2}%;", lx, ly, px, py);
         let Some(player) = self.players.iter().find(|p| p.position == seat) else {
+            if self.is_tournament() {
+                // Nobody can sit down at a tournament table.
+                return html! {};
+            }
             return html! {
                 <div class="pp-seat empty" {style}>
                     <span class="pp-seat-no">{format!("Seat {}", seat + 1)}</span>
@@ -316,7 +353,12 @@ impl GamePage {
                 </div>
             })
         } else if !player.is_active() {
-            Some(html! { <div class="pp-seat-status away">{"Disconnected"}</div> })
+            Some(html! {
+                <div class="pp-seat-status away"
+                    title={ if self.is_tournament() { "Their blinds are still posted. The clock checks for them when it is free and folds when they face a bet." } else { "This player's connection dropped" } }>
+                    {"Disconnected"}
+                </div>
+            })
         } else if folded {
             Some(html! { <div class="pp-seat-status">{"Folded"}</div> })
         } else if player.chips <= 0 {
@@ -381,6 +423,9 @@ impl GamePage {
 
     /// (message, offer a manual retry) for a table with no hand running.
     fn idle_text(&self) -> (String, bool) {
+        if self.is_tournament() {
+            return (self.tournament_idle_text(), false);
+        }
         if self.players.len() < 2 {
             let text = if self.me().is_some() {
                 "You are the only player here. Share the table ID to invite someone; a hand starts when a second player sits down."
@@ -459,6 +504,10 @@ impl GamePage {
                             <span class="pp-pot-street">{format!("This round {}", money(game.pot))}</span>
                         }
                     </div>
+                } else if self.is_tournament() {
+                    if self.waiting_for_tables() || self.event().map_or(false, |event| event.status.is_over()) {
+                        <div class="pp-idle" role="status">{self.tournament_idle_text()}</div>
+                    }
                 } else if self.stall_reason().is_none()
                     && self.finished_since.map_or(false, |since| now() - since > FINISHED_GRACE_MS)
                 {
@@ -482,6 +531,10 @@ impl GamePage {
             .or_else(|| self.sat_out.and_then(|s| s.seat))
             .unwrap_or(0);
         html! {
+            <>
+            if self.is_tournament() {
+                { self.view_tournament_bar(ctx) }
+            }
             <div class="pp-body">
                 <section class="pp-table-wrap" aria-label="Poker table">
                     <div class={classes!("pp-stage", format!("seats-{}", seat_count))}>
@@ -496,6 +549,7 @@ impl GamePage {
                     { self.view_chat(ctx) }
                 </div>
             </div>
+            </>
         }
     }
 
@@ -727,7 +781,11 @@ impl GamePage {
             .and_then(|g| g.current_player.as_deref())
             .and_then(|id| self.players.iter().find(|p| p.id == id));
 
-        let body = if let Some(sat_out) = self.sat_out {
+        let tournament = self.is_tournament();
+        let event_running = self.event().map_or(false, |event| event.status == crate::services::tournament_service::TournamentStatus::Running);
+        let body = if tournament && (me.is_none() || !event_running || self.tourney.watch.is_some() || self.game.is_none()) {
+            self.view_tournament_status(ctx)
+        } else if let Some(sat_out) = self.sat_out {
             let (status, note, title, action) = match sat_out.why {
                 Away::SatOut { cashed_out: true } => (
                     "You are sitting out and watching the table.",
@@ -796,7 +854,9 @@ impl GamePage {
                 let stuck = self.finished_since.map_or(false, |since| now() - since > FINISHED_GRACE_MS);
                 html! {
                     <div class="pp-status">
-                        { if stuck && self.eligible_players().count() < 2 {
+                        { if tournament && self.waiting_for_tables() {
+                            "Hand complete. The next round is dealt when every table has finished this one.".to_string()
+                        } else if stuck && self.eligible_players().count() < 2 {
                             self.idle_text().0
                         } else {
                             "Hand complete. The next hand starts in a moment.".to_string()
@@ -812,6 +872,10 @@ impl GamePage {
                     "A hand is in progress. You will be dealt in on the next one.".to_string()
                 } else {
                     match waiting_on {
+                        Some(player) if !player.is_active() && tournament => format!(
+                            "Waiting for {}, who is disconnected. When their clock runs out the server checks for them if that is free and folds them if they face a bet.",
+                            player.username
+                        ),
                         Some(player) if !player.is_active() => format!(
                             "Waiting for {}, who is disconnected. The server waits about 30 seconds for a reconnect.",
                             player.username
@@ -828,7 +892,7 @@ impl GamePage {
 
         // Out of chips with no hand running. (With a hand running a player
         // without chips is all in, not broke.)
-        let broke = self.sat_out.is_none() && self.betting_game().is_none() && me.map_or(false, |me| me.chips <= 0);
+        let broke = !tournament && self.sat_out.is_none() && self.betting_game().is_none() && me.map_or(false, |me| me.chips <= 0);
         let can_stand = self.can_stand() && self.stand.is_none();
         let can_rebuy = can_stand || self.can_rebuy_by_leaving();
         html! {
@@ -848,7 +912,7 @@ impl GamePage {
                         }
                     </div>
                 }
-                if me.is_some() && self.sat_out.is_none() {
+                if me.is_some() && self.sat_out.is_none() && !tournament {
                     <div class="pp-seat-actions">
                         <button type="button" class="pp-btn subtle small" disabled={!can_stand}
                             title={ if !can_stand {

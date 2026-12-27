@@ -14,7 +14,8 @@
 // `log_missing_payout` (no showdown result) and `stall_reason` (hands that
 // can no longer continue). Each says which defect it covers and why it stays
 // inert once the backend is fixed, so it can be deleted later.
-mod hand_rank;
+pub mod hand_rank;
+mod tournament;
 mod view;
 
 use std::collections::HashMap;
@@ -30,6 +31,7 @@ use crate::services::protocol::{
     CardDto, GameStateDto, HandResultDto, PlayerDto, TableConfig, TableEvent, TableSnapshot,
 };
 use crate::services::websocket_service::{self, TableSocket};
+use crate::services::tournament_service::Tournament;
 use crate::services::{auth_service, table_service};
 use crate::types::{AppRoute, PokerError, User};
 
@@ -232,6 +234,10 @@ pub struct GamePage {
     show_seat: bool,
     /// An action was sent and the table has not answered yet.
     action_pending: bool,
+    /// When the pending action was sent; the table has not accepted it yet.
+    action_sent_at: Option<f64>,
+    /// Tournament mode (see `tournament.rs`); empty at a cash table.
+    tourney: tournament::Tourney,
 
     // Hand tracking (see `track_chips`).
     hands_seen: u32,
@@ -337,6 +343,15 @@ pub enum GameMsg {
     Bounced,
     SetPassword(String),
     Resync,
+    /// A lookup of the tournament came back.
+    EventLoaded(Result<Box<Tournament>, String>),
+    /// A spectator chose a tournament table.
+    WatchTable(u32),
+    WatchLoaded(u32, Result<Box<TableSnapshot>, String>),
+    /// Names of players at other tables arrived.
+    NamesLearned,
+    /// Open or close the final standings.
+    Standings(bool),
 }
 
 fn error_text(error: PokerError) -> String {
@@ -468,6 +483,8 @@ impl Component for GamePage {
             header_key: String::new(),
             show_seat: false,
             action_pending: false,
+            action_sent_at: None,
+            tourney: tournament::Tourney::default(),
             hands_seen: 0,
             fresh_hand: false,
             hand_open: false,
@@ -526,6 +543,13 @@ impl Component for GamePage {
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         match msg {
+            GameMsg::Loaded(Ok(Some(snapshot)))
+                if snapshot.tournament.is_some()
+                    || snapshot.config.as_ref().map_or(false, |c| c.game_format == "tournament") =>
+            {
+                self.load_tournament(ctx, snapshot);
+                true
+            }
             GameMsg::Loaded(Ok(Some(snapshot))) => {
                 table_service::remember_table(&ctx.props().room_id);
                 if let Some(config) = &snapshot.config {
@@ -752,6 +776,22 @@ impl Component for GamePage {
                 }
                 false
             }
+            GameMsg::AskLeave if self.is_tournament() => {
+                // Nothing is given up by going: the seat stays in the event.
+                if self.in_event() && self.me().is_some() && !self.replaced {
+                    self.confirm_leave = true;
+                    true
+                } else {
+                    self.leave_tournament(ctx);
+                    false
+                }
+            }
+            GameMsg::Leave if self.is_tournament() => {
+                self.confirm_leave = false;
+                self.leave_tournament(ctx);
+                true
+            }
+            GameMsg::SitOut | GameMsg::Rebuy if self.is_tournament() => false,
             GameMsg::AskLeave => {
                 if self.replaced {
                     // The seat is in use from another tab: just go, without
@@ -861,6 +901,14 @@ impl Component for GamePage {
                 self.repair_timer = Some(Timeout::new(400, move || link.send_message(GameMsg::Resync)));
                 false
             }
+            GameMsg::EventLoaded(result) => self.event_loaded(ctx, result),
+            GameMsg::WatchTable(number) => self.watch_table(ctx, number),
+            GameMsg::WatchLoaded(number, result) => self.watch_loaded(number, result),
+            GameMsg::NamesLearned => true,
+            GameMsg::Standings(open) => {
+                self.tourney.standings_open = open;
+                true
+            }
             GameMsg::Resync => {
                 self.repair_timer = None;
                 self.repairing = false;
@@ -875,6 +923,7 @@ impl Component for GamePage {
     fn changed(&mut self, ctx: &Context<Self>, old_props: &Self::Properties) -> bool {
         if ctx.props().room_id != old_props.room_id {
             self.abandon_seat(&old_props.room_id);
+            self.tourney = tournament::Tourney::default();
             self.socket = None;
             self.connected = false;
             self.players.clear();
@@ -1223,6 +1272,7 @@ impl GamePage {
         if let Some(socket) = &self.socket {
             socket.send("player_action", json!({ "action": action, "amount": amount }));
             self.action_pending = true;
+            self.action_sent_at = Some(now());
             self.action_error = None;
         }
     }
@@ -1256,7 +1306,9 @@ impl GamePage {
     fn abandon_seat(&mut self, table_id: &str) {
         // (When another tab has taken the table over, the seat is in use
         // there and must not be given up from here.)
-        if self.stage != Stage::Live || self.leaving || self.replaced {
+        if self.stage != Stage::Live || self.leaving || self.replaced || self.is_tournament() {
+            // (A tournament seat cannot be given up, and must not be folded
+            // for: the player may be back before their turn ends.)
             return;
         }
         if self.is_my_turn() && self.connected {
@@ -1330,9 +1382,32 @@ impl GamePage {
                     socket.send("request_state_sync", json!({ "playerId": self.my_id() }));
                 }
             }
-            TableEvent::TableState { players, game, numbered } => {
+            TableEvent::TableState { players, game, numbered, tourney } => {
                 self.modern |= numbered;
-                self.apply_state(ctx, players, game);
+                if self.take_tournament_state(ctx, tourney, &players) {
+                    self.apply_state(ctx, players, game);
+                }
+            }
+            TableEvent::TournamentComplete(event) => self.take_tournament(ctx, *event),
+            // A table a spectator chose is shown from lookups (see
+            // `Tourney::watch`); the socket's hands belong to another table.
+            TableEvent::GameStarted | TableEvent::HoleCards(_) | TableEvent::PlayerActed { .. } | TableEvent::HandResult(_)
+                if self.tourney.watch.is_some() =>
+            {
+                return false;
+            }
+            TableEvent::HandResult(result)
+                if result.table_number.is_some() && self.is_tournament() && result.table_number != self.tourney.table_number =>
+            {
+                return false;
+            }
+            TableEvent::SeatFreed { table_number, .. } if self.is_tournament() => {
+                // These reach every table; the event says who is out, and
+                // the next state who sits here.
+                if table_number == self.tourney.table_number {
+                    self.resync_wanted = true;
+                }
+                return false;
             }
             TableEvent::HeartbeatAck => {
                 self.last_ack = Some(now());
@@ -1343,7 +1418,10 @@ impl GamePage {
                 self.resync_wanted = true;
                 return false;
             }
-            TableEvent::Synced { players, mut game, .. } => {
+            TableEvent::Synced { players, mut game, tourney } => {
+                if !self.take_tournament_state(ctx, tourney, &players) {
+                    return true;
+                }
                 // (The older backend puts a `handNumber` in this reply too,
                 // though nowhere else, so it says nothing about `modern`.)
                 self.synced_at = Some(now());
@@ -1438,6 +1516,7 @@ impl GamePage {
                 return false;
             }
             TableEvent::ActionAccepted(chips) => {
+                self.action_sent_at = None;
                 // The hand can end on this action with no table state in
                 // between, so take our new stack from here.
                 let my_id = self.my_id();
@@ -1460,6 +1539,7 @@ impl GamePage {
             TableEvent::HandResult(result) => self.show_hand_result(result),
             TableEvent::Error(error) => {
                 self.action_pending = false;
+                self.action_sent_at = None;
                 match self.stand.take() {
                     // A hand started before our stand-up arrived: all is well.
                     Some(Stand::Leaving(StandReason::Redeal)) => return true,
@@ -1550,7 +1630,16 @@ impl GamePage {
         self.note_roster_changes(&players);
         self.players = players;
         self.game = game;
-        self.action_pending = false;
+        // A state that still has us to act, while the table has not yet
+        // answered our action, is not about that action (a tournament
+        // sends every table a state when anything in the event changes):
+        // the buttons stay off, or a second click would send it twice
+        // ("Not your turn"). Three seconds without an answer frees them.
+        let unanswered = self.action_sent_at.map_or(false, |at| now() - at < 3_000.0);
+        if !(unanswered && self.is_my_turn()) {
+            self.action_pending = false;
+            self.action_sent_at = None;
+        }
 
         // Hole cards belong to one hand: drop cards that were matched to an
         // earlier hand, or that we cannot hold because we are waiting for
@@ -1599,8 +1688,10 @@ impl GamePage {
             self.hole_cards.clear();
         }
 
-        // Seat.
+        // Seat. (A tournament has no seat to lose or buy: see `tournament.rs`.)
+        let tournament = self.is_tournament();
         match self.me() {
+            _ if tournament => {}
             Some(me) => {
                 if !me.is_active() && self.connected {
                     self.workaround_restore_presence(ctx);
@@ -1795,8 +1886,17 @@ impl GamePage {
         }
         let my_id = self.my_id();
         let mut lines = Vec::new();
+        let tournament = self.is_tournament();
+        let out = |id: &str| self.event().map_or(false, |event| event.eliminated.iter().any(|e| e == id) || event.status.is_over());
         for old in self.players.iter().filter(|old| old.id != my_id) {
             match players.iter().find(|p| p.id == old.id) {
+                // Eliminations are told with their place (`take_tournament`).
+                None if tournament && out(&old.id) => {}
+                None if tournament => lines.push(format!("{} was moved to another table", old.username)),
+                Some(new) if tournament && old.is_active() && !new.is_active() => lines.push(format!(
+                    "{} disconnected. Their blinds are still posted; the clock checks for them when it is free and folds when they face a bet.",
+                    old.username
+                )),
                 None if old.chips <= 0 => lines.push(format!("{} is out of chips and left the table", old.username)),
                 None => lines.push(format!("{} left the table", old.username)),
                 Some(new) if old.is_active() && !new.is_active() => {
@@ -1810,7 +1910,11 @@ impl GamePage {
         }
         for new in players.iter().filter(|p| p.id != my_id) {
             if !self.players.iter().any(|old| old.id == new.id) {
-                lines.push(format!("{} sat down", new.username));
+                lines.push(if tournament {
+                    format!("{} was moved to this table", new.username)
+                } else {
+                    format!("{} sat down", new.username)
+                });
             }
         }
         for line in lines {
@@ -1964,6 +2068,10 @@ impl GamePage {
         if !self.modern || me.chips > 0 || paid > 0 || result.winners.is_empty() || self.sat_out.is_some() {
             return;
         }
+        if self.is_tournament() {
+            // Out of the event; the next state says in which place.
+            return;
+        }
         let seat = Some(me.position);
         // Show the stacks as the result leaves them.
         for player in &mut self.players {
@@ -2096,7 +2204,13 @@ impl GamePage {
         if self.stage != Stage::Live {
             return false;
         }
+        self.tournament_tick(ctx);
         let now = now();
+        if self.action_sent_at.map_or(false, |at| now - at >= 3_000.0) {
+            // The table never answered our action; let the player try again.
+            self.action_sent_at = None;
+            self.action_pending = false;
+        }
         if self.sat_out.is_some() && self.socket.is_none() && !self.rest_joining && !self.leaving && !self.replaced {
             // Watching without a seat: the table socket is closed to us, so
             // look the table up every few seconds instead.

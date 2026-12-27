@@ -47,6 +47,30 @@ pub fn transaction_label(kind: &str) -> String {
     }
 }
 
+/// Chips with an explicit sign: `+1,250`, `−245`, `0`.
+pub fn signed_chips(amount: i64) -> String {
+    match amount {
+        0 => "0".to_string(),
+        n if n > 0 => format!("+{}", chips(n)),
+        n => format!("−{}", chips(-n)),
+    }
+}
+
+/// A number with at most two decimals and no trailing zeros, using a real
+/// minus sign: `57.14`, `50`, `−421.43`.
+pub fn decimal(value: f64) -> String {
+    let rounded = (value * 100.0).round() / 100.0;
+    let mut text = format!("{:.2}", rounded.abs());
+    if text.contains('.') {
+        text = text.trim_end_matches('0').trim_end_matches('.').to_string();
+    }
+    if rounded < 0.0 {
+        format!("−{}", text)
+    } else {
+        text
+    }
+}
+
 /// `"handsPlayed"` or `"hands_played"` -> `"Hands played"`.
 pub fn field_label(key: &str) -> String {
     let mut words = String::new();
@@ -108,6 +132,18 @@ mod tests {
         assert_eq!(transaction_label("table_bonus"), "Table bonus");
         assert!(is_debit("buy_in"));
         assert!(!is_debit("cash_out"));
+    }
+
+    #[test]
+    fn signs_and_decimals() {
+        assert_eq!(signed_chips(1250), "+1,250");
+        assert_eq!(signed_chips(-245), "−245");
+        assert_eq!(signed_chips(0), "0");
+        assert_eq!(decimal(57.14), "57.14");
+        assert_eq!(decimal(50.0), "50");
+        assert_eq!(decimal(-421.43), "−421.43");
+        assert_eq!(decimal(36.3636), "36.36");
+        assert_eq!(decimal(-0.001), "0");
     }
 
     #[test]

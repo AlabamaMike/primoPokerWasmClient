@@ -104,13 +104,27 @@ fn timestamp_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<S
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Wallet {
+    /// Everything the player owns, including chips reserved for tables and
+    /// tournaments.
     #[serde(default)]
     pub balance: f64,
     #[serde(default)]
     pub currency: String,
-    /// Chips currently committed to tables.
+    /// Chips reserved for cash-table seats and tournament entries.
     #[serde(default)]
     pub frozen: f64,
+}
+
+impl Wallet {
+    /// Chips that can be spent now: the balance without reserved chips. This
+    /// is the figure `/api/players/me` reports as `chipCount`.
+    pub fn spendable(&self) -> i64 {
+        (self.balance - self.frozen).max(0.0) as i64
+    }
+
+    pub fn reserved(&self) -> i64 {
+        self.frozen.max(0.0) as i64
+    }
 }
 
 /// The wallet is `{balance,..}` on older backends and `{wallet:{balance,..}}`
@@ -146,7 +160,66 @@ pub struct ServerProfile {
     pub bio: String,
     #[serde(default)]
     pub is_public: bool,
+    /// Two uppercase letters, when set.
+    #[serde(default)]
+    pub country_code: Option<String>,
+    /// An http(s) address, when set.
+    #[serde(default)]
+    pub avatar_url: Option<String>,
 }
+
+/// Fields to change with `PUT /api/profiles/me`; `None` leaves a field as it is.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ProfileChange {
+    pub display_name: Option<String>,
+    pub bio: Option<String>,
+    pub is_public: Option<bool>,
+    pub country_code: Option<String>,
+    pub avatar_url: Option<String>,
+}
+
+impl ProfileChange {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+
+    fn body(&self) -> Value {
+        let mut body = serde_json::Map::new();
+        if let Some(display_name) = &self.display_name {
+            body.insert("displayName".to_string(), json!(display_name.trim()));
+        }
+        if let Some(bio) = &self.bio {
+            body.insert("bio".to_string(), json!(bio.trim()));
+        }
+        if let Some(is_public) = self.is_public {
+            body.insert("isPublic".to_string(), json!(is_public));
+        }
+        if let Some(country_code) = &self.country_code {
+            body.insert("countryCode".to_string(), json!(country_code.trim().to_uppercase()));
+        }
+        if let Some(avatar_url) = &self.avatar_url {
+            body.insert("avatarUrl".to_string(), json!(avatar_url.trim()));
+        }
+        Value::Object(body)
+    }
+}
+
+/// Periods the statistics endpoint accepts, as `(query value, label)`.
+pub const STATISTICS_PERIODS: [(&str, &str); 5] = [
+    ("all_time", "All time"),
+    ("daily", "Today"),
+    ("weekly", "This week"),
+    ("monthly", "This month"),
+    ("yearly", "This year"),
+];
+
+/// Game types the statistics endpoint accepts, as `(query value, label)`.
+pub const STATISTICS_GAME_TYPES: [(&str, &str); 4] = [
+    ("all", "All games"),
+    ("cash", "Cash games"),
+    ("tournament", "Tournaments"),
+    ("sit_n_go", "Sit & go"),
+];
 
 /// What `/api/players/:id/statistics` had to say.
 #[derive(Debug, Clone, PartialEq)]
@@ -173,46 +246,83 @@ fn is_missing_endpoint(error: &PokerError) -> bool {
 
 /// Turn a statistics answer into display rows.
 ///
-/// The current server sends `statistics` as a list of rows per period and
-/// game type; the all-time row for all games is shown with fixed labels, and
-/// a player with no hands yet gets no rows. Any other shape falls back to
-/// listing every number and short string, skipping ids and timestamps.
+/// The current server sends `statistics` as a one-row list for the requested
+/// period and game type; it is shown with fixed labels, and a selection with
+/// nothing recorded gets no rows. Any other shape falls back to listing
+/// every number and short string, skipping ids and timestamps.
+///
+/// Per the backend guide: `winRate` is big blinds per 100 hands (not a
+/// percentage), `handsWonPercent` is the share of hands won, `vpip` and `pfr`
+/// are percentages of `trackedHands`, and `tournamentPrizes` is a gross
+/// payout that must never be added to the net `winnings`.
 fn statistics_rows(value: &Value) -> Vec<(String, String)> {
     let inner = value.get("statistics").or_else(|| value.get("stats"));
     if let Some(rows) = inner.and_then(Value::as_array) {
         let text = |row: &Value, key: &str| row.get(key).and_then(Value::as_str).map(str::to_string);
+        let wanted = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_string);
+        let (period, game_type) = (
+            wanted("period").unwrap_or_else(|| "all_time".to_string()),
+            wanted("gameType").unwrap_or_else(|| "all".to_string()),
+        );
         let row = rows
             .iter()
-            .find(|row| text(row, "period").as_deref() == Some("all_time") && text(row, "gameType").as_deref() == Some("all"))
+            .find(|row| {
+                text(row, "period").as_deref() == Some(period.as_str())
+                    && text(row, "gameType").as_deref() == Some(game_type.as_str())
+            })
             .or_else(|| rows.first());
         let Some(row) = row else { return Vec::new() };
         let number = |key: &str| row.get(key).and_then(Value::as_f64);
         let hands = number("handsPlayed").unwrap_or(0.0);
-        if hands <= 0.0 {
+        let events = number("tournamentsPlayed").unwrap_or(0.0);
+        if hands <= 0.0 && events <= 0.0 {
             return Vec::new();
         }
         let whole = |n: f64| crate::utils::format::chips(n.round() as i64);
+        let signed = |n: f64| crate::utils::format::signed_chips(n.round() as i64);
+        let decimal = |n: f64| crate::utils::format::decimal(n);
         let mut out = vec![("Hands played".to_string(), whole(hands))];
         if let Some(won) = number("handsWon") {
-            out.push(("Hands won".to_string(), format!("{} ({:.0}%)", whole(won), won / hands * 100.0)));
+            let share = number("handsWonPercent")
+                .or_else(|| (hands > 0.0).then(|| won / hands * 100.0))
+                .unwrap_or(0.0);
+            out.push(("Hands won".to_string(), format!("{} ({}%)", whole(won), decimal(share))));
         }
         if let Some(winnings) = number("winnings") {
-            out.push(("Net winnings".to_string(), whole(winnings)));
+            out.push(("Net winnings (hands)".to_string(), signed(winnings)));
         }
-        if let Some(rate) = number("bigBlindsPer100") {
-            out.push(("Big blinds per 100 hands".to_string(), format!("{:.1}", rate)));
+        if let Some(rate) = number("winRate").or_else(|| number("bigBlindsPer100")) {
+            let unit = text(row, "winRateUnit").unwrap_or_else(|| "BB/100".to_string());
+            out.push(("Win rate".to_string(), format!("{} {}", decimal(rate), unit)));
         }
-        if number("trackedHands").unwrap_or(0.0) > 0.0 {
+        if let Some(roi) = number("roi") {
+            out.push(("Return on chips committed".to_string(), format!("{}%", decimal(roi))));
+        }
+        let tracked = number("trackedHands").unwrap_or(0.0);
+        if tracked > 0.0 {
+            let of_tracked = format!(" of {} tracked hands", whole(tracked));
             if let Some(vpip) = number("vpip") {
-                out.push(("Voluntarily put chips in".to_string(), format!("{:.0}%", vpip)));
+                out.push(("VPIP (paid to play pre-flop)".to_string(), format!("{}%{}", decimal(vpip), of_tracked)));
             }
             if let Some(pfr) = number("pfr") {
-                out.push(("Pre-flop raise".to_string(), format!("{:.0}%", pfr)));
+                out.push(("PFR (raised pre-flop)".to_string(), format!("{}%{}", decimal(pfr), of_tracked)));
             }
         }
-        if let (Some(seen), Some(won)) = (number("showdowns"), number("showdownWins")) {
-            if seen > 0.0 {
+        if let Some(seen) = number("showdowns") {
+            out.push(("Showdowns".to_string(), whole(seen)));
+            if let (Some(won), true) = (number("showdownWins"), seen > 0.0) {
                 out.push(("Showdowns won".to_string(), format!("{} of {}", whole(won), whole(seen))));
+            }
+        }
+        if game_type != "cash" || events > 0.0 {
+            if let Some(played) = number("tournamentsPlayed") {
+                out.push(("Tournaments played".to_string(), whole(played)));
+            }
+            if let Some(won) = number("tournamentsWon") {
+                out.push(("Tournaments won (1st place)".to_string(), whole(won)));
+            }
+            if let Some(prizes) = number("tournamentPrizes") {
+                out.push(("Tournament prizes (gross payouts)".to_string(), whole(prizes)));
             }
         }
         return out;
@@ -307,16 +417,15 @@ async fn start_session(response: AuthResponse, remember: bool, display_name: Opt
             user = named;
         }
         // Server-backed where profiles exist; browser-only otherwise.
-        let _ = update_server_profile(Some(name), None, None).await;
+        let change = ProfileChange { display_name: Some(name.to_string()), ..Default::default() };
+        let _ = update_server_profile(&change).await;
     } else if let Ok(Some(profile)) = fetch_server_profile().await {
         if !profile.display_name.trim().is_empty() {
             user.display_name = profile.display_name.trim().to_string();
         }
     }
-    if let Some(balance) = fetch_wallet_balance().await {
-        user.balance = balance;
-        user.chips = balance;
-        user.wallet_known = true;
+    if let Ok(wallet) = fetch_wallet().await {
+        apply_wallet(&mut user, &wallet);
         store_user(&user);
     }
     user
@@ -377,17 +486,25 @@ fn remember_wallet(wallet: &Wallet) {
     }
 }
 
-/// Make the next wallet read ask the server (after something that may have
-/// moved chips, such as leaving a table).
+/// Drop the cached wallet without telling anyone (the shell's own re-reads).
+pub fn drop_cached_wallet() {
+    WALLET_CACHE.with(|cache| cache.borrow_mut().take());
+}
+
+/// Call after something that may have moved chips (leaving a table, a
+/// tournament finishing, registering for one): the cached wallet is dropped
+/// and the app shell is told to read it again, so the header updates in
+/// place without a change of page.
 pub fn forget_wallet() {
     WALLET_CACHE.with(|cache| cache.borrow_mut().take());
+    api::notify(api::WALLET_EVENT);
 }
 
 /// Turn the server's generic wallet failures into something a player can act on.
 fn wallet_error(error: PokerError) -> PokerError {
     match error {
         PokerError::GameError(message) if message.starts_with("Failed to get") => PokerError::GameError(
-            "The server is limiting how often the wallet can be read. Try again in a minute.".to_string(),
+            "The server could not read the wallet just now. Try again in a minute.".to_string(),
         ),
         other => other,
     }
@@ -412,9 +529,18 @@ pub async fn fetch_wallet() -> Result<Wallet, PokerError> {
     Ok(wallet)
 }
 
-/// Bankroll from the wallet service, if it can be read.
+/// Spendable chips from the wallet service (reserved chips excluded), if it
+/// can be read.
 pub async fn fetch_wallet_balance() -> Option<i64> {
-    fetch_wallet().await.ok().map(|wallet| wallet.balance as i64)
+    fetch_wallet().await.ok().map(|wallet| wallet.spendable())
+}
+
+/// Put a wallet reading on the stored user: `chips` is what can be spent,
+/// `balance` the total including reserved chips.
+fn apply_wallet(user: &mut User, wallet: &Wallet) {
+    user.chips = wallet.spendable();
+    user.balance = wallet.balance as i64;
+    user.wallet_known = true;
 }
 
 /// Most recent wallet transactions, newest first.
@@ -452,15 +578,17 @@ async fn wallet_operation(path: &str, amount: i64) -> Result<(), PokerError> {
     if let Some(balance) = reply.get("newBalance").and_then(Value::as_f64) {
         // The answer carries the new balance; no need to read the wallet again.
         let known = WALLET_CACHE.with(|cache| cache.borrow().as_ref().map(|(_, _, wallet)| wallet.clone()));
-        if let Some(mut wallet) = known {
-            wallet.balance = balance;
-            remember_wallet(&wallet);
-        }
-        if let Some(mut user) = stored_user() {
-            user.balance = balance as i64;
-            user.chips = balance as i64;
-            user.wallet_known = true;
-            store_user(&user);
+        match known {
+            Some(mut wallet) => {
+                wallet.balance = balance;
+                remember_wallet(&wallet);
+                if let Some(mut user) = stored_user() {
+                    apply_wallet(&mut user, &wallet);
+                    store_user(&user);
+                }
+            }
+            // Reserved chips are unknown here: read the wallet next time.
+            None => forget_wallet(),
         }
     }
     Ok(())
@@ -484,25 +612,21 @@ pub async fn fetch_server_profile() -> Result<Option<ServerProfile>, PokerError>
 
 /// Change the server-side profile (`PUT /api/profiles/me`); only the given
 /// fields are sent.
-pub async fn update_server_profile(
-    display_name: Option<&str>,
-    bio: Option<&str>,
-    is_public: Option<bool>,
-) -> Result<ServerProfile, PokerError> {
-    let mut body = serde_json::Map::new();
-    if let Some(display_name) = display_name {
-        body.insert("displayName".to_string(), json!(display_name.trim()));
-    }
-    if let Some(bio) = bio {
-        body.insert("bio".to_string(), json!(bio.trim()));
-    }
-    if let Some(is_public) = is_public {
-        body.insert("isPublic".to_string(), json!(is_public));
-    }
-    let profile: ServerProfile =
-        api::put("/api/profiles/me", &Value::Object(body), Auth::Bearer).await?;
+pub async fn update_server_profile(change: &ProfileChange) -> Result<ServerProfile, PokerError> {
+    let profile: ServerProfile = api::put("/api/profiles/me", &change.body(), Auth::Bearer).await?;
     adopt_display_name(&profile.display_name);
     Ok(profile)
+}
+
+/// Remove the public profile (`DELETE /api/profiles/me`). The account and
+/// wallet stay; the profile goes back to the username, an empty bio and
+/// private. Returns the profile as the server now reports it.
+pub async fn delete_server_profile() -> Result<Option<ServerProfile>, PokerError> {
+    api::delete::<Value>("/api/profiles/me", Auth::Bearer).await?;
+    if let Some(user) = stored_user() {
+        set_display_name(&user.username);
+    }
+    fetch_server_profile().await
 }
 
 /// Use the server's display name in the header.
@@ -514,8 +638,15 @@ fn adopt_display_name(name: &str) {
     }
 }
 
-pub async fn fetch_statistics(player_id: &Uuid) -> Result<Statistics, PokerError> {
-    let path = format!("/api/players/{}/statistics", player_id);
+/// Statistics for one period and game type (see `STATISTICS_PERIODS` and
+/// `STATISTICS_GAME_TYPES`). `player_id` `None` reads the signed-in player.
+pub async fn fetch_statistics(
+    player_id: Option<&Uuid>,
+    period: &str,
+    game_type: &str,
+) -> Result<Statistics, PokerError> {
+    let who = player_id.map(Uuid::to_string).unwrap_or_else(|| "me".to_string());
+    let path = format!("/api/players/{}/statistics?period={}&gameType={}", who, period, game_type);
     match api::get::<Value>(&path, Auth::Bearer).await {
         Ok(value) => {
             let rows = statistics_rows(&value);
@@ -535,10 +666,8 @@ pub async fn fetch_statistics(player_id: &Uuid) -> Result<Statistics, PokerError
 pub async fn refresh_stored_user() -> Result<User, PokerError> {
     let profile: BackendUser = api::get("/api/players/me", Auth::Bearer).await?;
     let mut user = profile.into_user(stored_user().as_ref());
-    if let Some(balance) = fetch_wallet_balance().await {
-        user.balance = balance;
-        user.chips = balance;
-        user.wallet_known = true;
+    if let Ok(wallet) = fetch_wallet().await {
+        apply_wallet(&mut user, &wallet);
     }
     // Pick up a display name changed on another device (best effort).
     if !PROFILES_MISSING.with(std::cell::Cell::get) {
@@ -576,7 +705,8 @@ pub async fn update_profile(username: Option<&str>, email: Option<&str>) -> Resu
     if mirrored {
         user.display_name = user.username.clone();
         if !PROFILES_MISSING.with(std::cell::Cell::get) {
-            let _ = update_server_profile(Some(&user.username), None, None).await;
+            let change = ProfileChange { display_name: Some(user.username.clone()), ..Default::default() };
+            let _ = update_server_profile(&change).await;
         }
     }
     store_user(&user);
@@ -617,13 +747,63 @@ mod tests {
 
     #[test]
     fn statistics_rows_from_server_list() {
-        let none = serde_json::json!({"statistics":[{"handsPlayed":0,"period":"all_time","gameType":"all"}]});
+        let none = json!({"statistics":[{"handsPlayed":0,"tournamentsPlayed":0,"period":"all_time","gameType":"all"}]});
         assert!(statistics_rows(&none).is_empty());
-        let some = serde_json::json!({"statistics":[{"handsPlayed":11,"handsWon":4,"winnings":-63,"bigBlindsPer100":-50,"trackedHands":0,"showdowns":0,"showdownWins":0,"period":"all_time","gameType":"all"}]});
+
+        // As returned by staging for a player with 7 hands and one tournament.
+        let some = json!({"playerId":"p","statistics":[{"playerId":"p","handsPlayed":7,"handsWon":4,"winnings":-245,
+            "winRate":-421.43,"roi":-49.49,"lastActiveAt":1798410355051i64,"trackedHands":7,"vpip":57.14,"pfr":28.57,
+            "showdowns":5,"showdownWins":2,"tournamentsPlayed":1,"tournamentsWon":1,"tournamentPrizes":200,
+            "winRateUnit":"BB/100","bigBlindsPer100":-421.43,"handsWonPercent":57.14,"period":"all_time","gameType":"all"}],
+            "period":"all_time","gameType":"all"});
         let rows = statistics_rows(&some);
-        assert_eq!(rows[0].0, "Hands played");
-        assert_eq!(rows[1].1, "4 (36%)");
-        assert_eq!(rows.len(), 4);
+        let get = |label: &str| rows.iter().find(|(l, _)| l == label).map(|(_, v)| v.as_str());
+        assert_eq!(rows[0], ("Hands played".to_string(), "7".to_string()));
+        assert_eq!(get("Hands won"), Some("4 (57.14%)"));
+        assert_eq!(get("Net winnings (hands)"), Some("−245"));
+        assert_eq!(get("Win rate"), Some("−421.43 BB/100"));
+        assert_eq!(get("Return on chips committed"), Some("−49.49%"));
+        assert_eq!(get("VPIP (paid to play pre-flop)"), Some("57.14% of 7 tracked hands"));
+        assert_eq!(get("PFR (raised pre-flop)"), Some("28.57% of 7 tracked hands"));
+        assert_eq!(get("Showdowns"), Some("5"));
+        assert_eq!(get("Showdowns won"), Some("2 of 5"));
+        assert_eq!(get("Tournaments played"), Some("1"));
+        assert_eq!(get("Tournaments won (1st place)"), Some("1"));
+        // Prizes are their own row and are not folded into the winnings.
+        assert_eq!(get("Tournament prizes (gross payouts)"), Some("200"));
+    }
+
+    #[test]
+    fn statistics_rows_hide_tournament_rows_for_cash() {
+        let cash = json!({"statistics":[{"handsPlayed":6,"handsWon":3,"winnings":-345,"winRate":-575,"roi":-87.34,
+            "trackedHands":0,"vpip":0,"pfr":0,"showdowns":0,"showdownWins":0,"tournamentsPlayed":0,"tournamentsWon":0,
+            "tournamentPrizes":0,"handsWonPercent":50,"period":"all_time","gameType":"cash"}],"period":"all_time","gameType":"cash"});
+        let rows = statistics_rows(&cash);
+        assert!(rows.iter().all(|(label, _)| !label.starts_with("Tournament")));
+        assert!(rows.iter().all(|(label, _)| !label.starts_with("VPIP")), "no tracked hands, no VPIP");
+        assert!(rows.contains(&("Win rate".to_string(), "−575 BB/100".to_string())));
+        assert!(rows.contains(&("Showdowns".to_string(), "0".to_string())));
+    }
+
+    #[test]
+    fn wallet_spendable_excludes_reserved() {
+        let wallet = wallet_from(json!({"wallet": {"balance": 10007, "currency": "CHIPS", "frozen": 100}})).unwrap();
+        assert_eq!((wallet.spendable(), wallet.reserved()), (9907, 100));
+    }
+
+    #[test]
+    fn profile_change_sends_only_what_changed() {
+        let change = ProfileChange { country_code: Some("gb".to_string()), is_public: Some(true), ..Default::default() };
+        assert_eq!(change.body(), json!({"countryCode": "GB", "isPublic": true}));
+        assert!(ProfileChange::default().is_empty());
+    }
+
+    #[test]
+    fn server_profile_optional_fields() {
+        let bare: ServerProfile = serde_json::from_value(json!({"playerId":"p","displayName":"x","bio":"","isPublic":false})).unwrap();
+        assert_eq!((bare.country_code, bare.avatar_url), (None, None));
+        let full: ServerProfile = serde_json::from_value(json!({"displayName":"x","countryCode":"US","avatarUrl":"https://example.com/a.png"})).unwrap();
+        assert_eq!(full.country_code.as_deref(), Some("US"));
     }
 
     #[test]

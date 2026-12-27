@@ -105,6 +105,18 @@ assets/                    # logos and textures
   the history from `/api/wallet/transactions`. The profile page adds and
   removes play chips with `POST /api/wallet/deposit` and `/withdraw`
   (`{amount, method: "bank", idempotencyKey}`).
+- **Hand history** (`/hands`, `/hands/:gameId`): `GET /api/players/me/hands`
+  (pages of 20, "Load more" follows `pagination.nextOffset`) and
+  `GET /api/games/{gameId}/history`. Records carry player ids only, so names
+  come from the signed-in user, names learned at tables in this session and
+  public profiles, with a short id as the fallback; table and tournament
+  names come from `GET /api/tables/{tableId}`.
+- **Statistics**: `GET /api/players/me/statistics?period=&gameType=` with
+  selectors on the profile. `winRate` is BB/100, `tournamentPrizes` is shown
+  apart from net `winnings`.
+- **Spendable chips**: the header and lobby show wallet `balance - frozen`;
+  the profile lists available, reserved and total. `auth_service::forget_wallet()`
+  fires the `primo-wallet` window event, on which the shell re-reads the wallet.
 - **Server unreachable**: any failed request raises a banner under the header;
   the client retries every 5 seconds and clears it when the server answers.
 

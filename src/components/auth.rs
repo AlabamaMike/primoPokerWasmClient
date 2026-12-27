@@ -555,7 +555,7 @@ pub fn register_page() -> Html {
                         optional=true
                         placeholder="Shown on your profile"
                         autocomplete="nickname"
-                        hint={"Letters, numbers, _ and -. Shown on your profile; you can change it later. Leave empty to use your username.".to_string()}
+                        hint={"Letters, numbers, spaces, _ and -. Shown on your profile; you can change it later. Leave empty to use your username.".to_string()}
                         maxlength={validation::USERNAME_MAX}
                         value={form.display_name.clone()}
                         on_input={edit("reg-display-name", |form, value| form.display_name = value)}

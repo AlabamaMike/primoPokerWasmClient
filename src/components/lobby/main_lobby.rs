@@ -716,6 +716,9 @@ impl Component for LobbyPage {
                                 {status_text}
                             </span>
                         </div>
+                        <Link<AppRoute> to={AppRoute::Tournaments} classes="lobby-btn ghost tournaments-button">
+                            {"Tournaments"}
+                        </Link<AppRoute>>
                         <Link<AppRoute> to={AppRoute::Profile} classes="lobby-btn ghost profile-button">
                             {"Profile"}
                         </Link<AppRoute>>
