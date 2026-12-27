@@ -1,0 +1,505 @@
+/* Hand history: the "My hands" list and the hand detail page. */
+
+.hh-page {
+    width: 100%;
+    max-width: 1100px;
+    margin: 0 auto;
+    padding: 2rem 1.5rem 4rem;
+    color: #e2e8f0;
+}
+
+.hh-header,
+.hh-detail-header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    justify-content: space-between;
+    gap: 1rem 2rem;
+    margin-bottom: 1.5rem;
+}
+
+.hh-page h1 {
+    font-family: 'Playfair Display', serif;
+    font-size: 2rem;
+    color: #ffffff;
+    margin-bottom: 0.25rem;
+}
+
+.hh-page h2 {
+    font-family: 'Playfair Display', serif;
+    font-size: 1.2rem;
+    color: #ffffff;
+    margin-bottom: 0.75rem;
+}
+
+.hh-sub {
+    color: #94a3b8;
+    font-size: 0.9rem;
+}
+
+.hh-back {
+    display: inline-block;
+    margin-bottom: 1rem;
+    color: var(--accent-gold, #ffc107);
+    text-decoration: none;
+    font-weight: 600;
+}
+
+.hh-back:hover {
+    text-decoration: underline;
+}
+
+/* Open by id */
+.hh-open {
+    min-width: min(100%, 22rem);
+}
+
+.hh-open .form-label {
+    display: block;
+    margin-bottom: 0.35rem;
+    font-size: 0.85rem;
+    color: #cbd5e1;
+}
+
+.hh-open-row {
+    display: flex;
+    gap: 0.5rem;
+}
+
+.hh-open-row .form-input {
+    flex: 1;
+    min-width: 0;
+    padding: 0.6rem 0.75rem;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    background: rgba(255, 255, 255, 0.06);
+    color: #ffffff;
+    font-size: 0.9rem;
+}
+
+.hh-open .error-text {
+    margin-top: 0.35rem;
+    color: #fca5a5;
+    font-size: 0.85rem;
+}
+
+/* States */
+.hh-state {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.9rem;
+    padding: 3rem 1.5rem;
+    text-align: center;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 14px;
+}
+
+.hh-state p {
+    max-width: 34rem;
+}
+
+/* Tables */
+.hh-table-wrap {
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 14px;
+    overflow-x: auto;
+}
+
+.hh-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.92rem;
+}
+
+.hh-table th,
+.hh-table td {
+    padding: 0.7rem 0.9rem;
+    text-align: left;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    vertical-align: middle;
+}
+
+.hh-table th {
+    font-size: 0.75rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #94a3b8;
+    background: rgba(255, 255, 255, 0.04);
+    white-space: nowrap;
+}
+
+.hh-table tbody tr:last-child td {
+    border-bottom: none;
+}
+
+.hh-table .num {
+    text-align: right;
+    font-family: var(--font-mono, 'JetBrains Mono', monospace);
+    white-space: nowrap;
+}
+
+.hh-table tbody tr:hover {
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.hh-when a {
+    color: var(--accent-gold, #ffc107);
+    font-weight: 600;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.hh-when a:hover,
+.hh-when a:focus-visible {
+    text-decoration: underline;
+}
+
+.hh-place-name {
+    color: #ffffff;
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.hh-tag {
+    display: inline-block;
+    margin-left: 0.5rem;
+    padding: 0.1rem 0.5rem;
+    border-radius: 999px;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    color: #cbd5e1;
+    font-size: 0.72rem;
+    font-weight: 600;
+    white-space: nowrap;
+}
+
+.hh-tag.tournament {
+    border-color: rgba(255, 193, 7, 0.5);
+    color: #ffd54f;
+}
+
+.hh-net {
+    font-family: var(--font-mono, 'JetBrains Mono', monospace);
+    font-weight: 700;
+}
+
+.hh-net.won {
+    color: #6ee7b7;
+}
+
+.hh-net.lost {
+    color: #fca5a5;
+}
+
+.hh-net.even {
+    color: #cbd5e1;
+}
+
+.hh-more {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.75rem;
+    margin-top: 1.25rem;
+}
+
+.hh-count {
+    color: #94a3b8;
+    font-size: 0.85rem;
+}
+
+/* Detail */
+.hh-my-result {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.1rem;
+    padding: 0.75rem 1.1rem;
+    border-radius: 12px;
+    background: rgba(0, 0, 0, 0.4);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.hh-my-result-label {
+    font-size: 0.75rem;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: #94a3b8;
+}
+
+.hh-my-result .hh-net {
+    font-size: 1.6rem;
+}
+
+.hh-facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+    gap: 0.75rem;
+    margin: 0 0 1.25rem;
+}
+
+.hh-facts > div {
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 10px;
+    padding: 0.65rem 0.85rem;
+}
+
+.hh-facts dt {
+    color: #94a3b8;
+    font-size: 0.78rem;
+}
+
+.hh-facts dd {
+    margin: 0;
+    color: #ffffff;
+    font-weight: 600;
+}
+
+.hh-notice {
+    margin-bottom: 1.25rem;
+    padding: 0.75rem 1rem;
+    border-radius: 10px;
+    border: 1px solid rgba(245, 158, 11, 0.5);
+    background: rgba(245, 158, 11, 0.12);
+    color: #fde68a;
+    font-size: 0.9rem;
+}
+
+.hh-card-section {
+    margin-bottom: 1.5rem;
+}
+
+.hh-board,
+.hh-cards {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.3rem;
+    vertical-align: middle;
+}
+
+.hh-card {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 2.1rem;
+    padding: 0.2rem 0.35rem;
+    border-radius: 6px;
+    background: #f8fafc;
+    color: #0f172a;
+    font-family: var(--font-mono, 'JetBrains Mono', monospace);
+    font-weight: 700;
+    font-size: 0.95rem;
+    line-height: 1.3;
+    box-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+.hh-card.red {
+    color: #b91c1c;
+}
+
+.hh-board .hh-card {
+    min-width: 2.8rem;
+    padding: 0.5rem 0.4rem;
+    font-size: 1.2rem;
+}
+
+.hh-hand-name {
+    display: inline-block;
+    margin-left: 0.6rem;
+    color: #e2e8f0;
+}
+
+.hh-player.me {
+    color: var(--accent-gold, #ffc107);
+    font-weight: 600;
+}
+
+.hh-you {
+    font-weight: 400;
+    color: #94a3b8;
+}
+
+.hh-me-row {
+    background: rgba(255, 193, 7, 0.06);
+}
+
+.hh-streets {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+    gap: 0.9rem;
+    margin-top: 0.75rem;
+}
+
+.hh-street {
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 12px;
+    padding: 0.85rem 1rem;
+}
+
+.hh-street h3 {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.5rem;
+    font-size: 0.95rem;
+    color: #ffffff;
+    margin-bottom: 0.6rem;
+}
+
+.hh-actions {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    font-size: 0.92rem;
+}
+
+.hh-forced {
+    color: #94a3b8;
+}
+
+.hh-auto-mark {
+    color: #fcd34d;
+    font-size: 0.85rem;
+}
+
+.hh-pots {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 12px;
+}
+
+.hh-pots li {
+    display: grid;
+    grid-template-columns: 7rem 6rem 1fr;
+    gap: 0.25rem 1rem;
+    align-items: baseline;
+    padding: 0.7rem 1rem;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.hh-pots li:last-child {
+    border-bottom: none;
+}
+
+.hh-pot-name {
+    color: #cbd5e1;
+    font-weight: 600;
+}
+
+.hh-pot-amount {
+    font-family: var(--font-mono, 'JetBrains Mono', monospace);
+    font-weight: 700;
+    color: #ffffff;
+    text-align: right;
+}
+
+.hh-eligible {
+    grid-column: 3;
+}
+
+.hh-id {
+    color: #94a3b8;
+    font-size: 0.8rem;
+}
+
+.hh-id code {
+    font-family: var(--font-mono, 'JetBrains Mono', monospace);
+    color: #cbd5e1;
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 720px) {
+    .hh-page {
+        padding: 1.25rem 0.75rem 3rem;
+    }
+
+    .hh-page h1 {
+        font-size: 1.6rem;
+    }
+
+    .hh-open {
+        width: 100%;
+    }
+
+    .hh-my-result {
+        align-items: flex-start;
+        width: 100%;
+    }
+
+    /* Rows become cards with a label in front of each value. */
+    .hh-table thead {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        overflow: hidden;
+        clip: rect(0 0 0 0);
+    }
+
+    .hh-table,
+    .hh-table tbody,
+    .hh-table tr,
+    .hh-table td {
+        display: block;
+        width: 100%;
+    }
+
+    .hh-table tbody tr {
+        padding: 0.6rem 0.25rem;
+        border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+    }
+
+    .hh-table tbody tr:last-child {
+        border-bottom: none;
+    }
+
+    .hh-table td,
+    .hh-table td.num {
+        display: flex;
+        justify-content: space-between;
+        align-items: baseline;
+        gap: 1rem;
+        padding: 0.2rem 0.75rem;
+        border-bottom: none;
+        text-align: right;
+        white-space: normal;
+    }
+
+    .hh-table td::before {
+        content: attr(data-label);
+        flex: none;
+        color: #94a3b8;
+        font-family: var(--font-family);
+        font-size: 0.8rem;
+        font-weight: 400;
+        text-align: left;
+    }
+
+    .hh-table td > * {
+        min-width: 0;
+    }
+
+    .hh-hand-name {
+        display: block;
+        margin: 0.2rem 0 0;
+    }
+
+    .hh-pots li {
+        grid-template-columns: 1fr auto;
+    }
+
+    .hh-pot-awards,
+    .hh-eligible {
+        grid-column: 1 / -1;
+    }
+}

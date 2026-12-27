@@ -22,12 +22,33 @@ const UNREACHABLE_RETRY_MS: u32 = 5000;
 /// Delay before re-reading the bankroll after leaving a table.
 const AFTER_TABLE_REFRESH_MS: u32 = 1_500;
 
+/// Delay before the re-read that follows a wallet event (coalesces bursts).
+const WALLET_REFRESH_MS: u32 = 300;
+/// Second re-read after a wallet event, for settlements that land late.
+const WALLET_SETTLE_MS: u32 = 3_500;
+
 thread_local! {
+    static WALLET_REFRESH_PENDING: Cell<bool> = const { Cell::new(false) };
     static LAST_REFRESH: Cell<f64> = const { Cell::new(0.0) };
 }
 
 fn current_user() -> Option<User> {
     auth_service::stored_user().filter(|_| auth_service::is_signed_in())
+}
+
+/// Re-read profile and bankroll regardless of how recently that was done.
+/// `fresh` also drops the cached wallet first, without announcing it.
+fn refresh_user_now(fresh: bool) {
+    if !auth_service::is_signed_in() {
+        return;
+    }
+    LAST_REFRESH.with(|last| last.set(js_sys::Date::now()));
+    wasm_bindgen_futures::spawn_local(async move {
+        if fresh {
+            auth_service::drop_cached_wallet();
+        }
+        let _ = auth_service::refresh_stored_user().await;
+    });
 }
 
 /// Re-read profile and bankroll in the background. The result reaches the
@@ -64,7 +85,17 @@ pub fn take_return_route() -> AppRoute {
     let path = SessionStorage::get::<String>(RETURN_TO_KEY).ok();
     SessionStorage::delete(RETURN_TO_KEY);
     path.and_then(|path| AppRoute::recognize(&path))
-        .filter(|route| matches!(route, AppRoute::Game { .. } | AppRoute::Profile))
+        .filter(|route| {
+            matches!(
+                route,
+                AppRoute::Game { .. }
+                    | AppRoute::Profile
+                    | AppRoute::Tournaments
+                    | AppRoute::Tournament { .. }
+                    | AppRoute::Hands
+                    | AppRoute::Hand { .. }
+            )
+        })
         .unwrap_or(AppRoute::Lobby)
 }
 
@@ -99,7 +130,21 @@ fn shell() -> Html {
             });
             // Coming back to the tab is a good moment to re-check the bankroll.
             let focus = EventListener::new(&window, "focus", |_| refresh_user_in_background());
-            move || drop((session, network, focus))
+            // Chips moved somewhere in the app: read the wallet again now,
+            // and once more a little later because a table or tournament
+            // settles with the wallet shortly after it announces the result.
+            let wallet = EventListener::new(&window, api::WALLET_EVENT, |_| {
+                if WALLET_REFRESH_PENDING.with(|pending| pending.replace(true)) {
+                    return;
+                }
+                gloo_timers::callback::Timeout::new(WALLET_REFRESH_MS, || {
+                    WALLET_REFRESH_PENDING.with(|pending| pending.set(false));
+                    refresh_user_now(false);
+                })
+                .forget();
+                gloo_timers::callback::Timeout::new(WALLET_SETTLE_MS, || refresh_user_now(true)).forget();
+            });
+            move || drop((session, network, focus, wallet))
         });
     }
 
@@ -116,9 +161,7 @@ fn shell() -> Html {
             let left_table = was_at_table.replace(at_table) && !at_table;
             if left_table {
                 gloo_timers::callback::Timeout::new(AFTER_TABLE_REFRESH_MS, || {
-                    LAST_REFRESH.with(|last| last.set(0.0));
                     auth_service::forget_wallet();
-                    refresh_user_in_background();
                 })
                 .forget();
             }
@@ -193,7 +236,13 @@ fn shell() -> Html {
 fn switch(route: AppRoute, signed_in: bool) -> Html {
     let needs_session = matches!(
         route,
-        AppRoute::Lobby | AppRoute::Game { .. } | AppRoute::Profile
+        AppRoute::Lobby
+            | AppRoute::Game { .. }
+            | AppRoute::Profile
+            | AppRoute::Tournaments
+            | AppRoute::Tournament { .. }
+            | AppRoute::Hands
+            | AppRoute::Hand { .. }
     );
     if needs_session && !signed_in {
         remember_return_path();
@@ -211,6 +260,10 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Game { room_id } => html! {
             <crate::components::game::GamePage room_id={room_id} />
         },
+        AppRoute::Tournaments => html! { <crate::components::tournaments::TournamentsPage /> },
+        AppRoute::Tournament { id } => html! { <crate::components::tournaments::TournamentPage {id} /> },
+        AppRoute::Hands => html! { <crate::components::history::HandsPage /> },
+        AppRoute::Hand { game_id } => html! { <crate::components::history::HandDetailPage {game_id} /> },
         AppRoute::Profile => html! { <crate::components::profile::ProfilePage /> },
         AppRoute::Rules => html! { <crate::components::pages::RulesPage /> },
         AppRoute::Help => html! { <crate::components::pages::HelpPage /> },

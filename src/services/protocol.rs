@@ -6,6 +6,7 @@
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
 
+use crate::services::tournament_service::Tournament;
 use crate::types::GameType;
 
 /// Accept any JSON number (the backend mixes ints and floats) as an i64.
@@ -229,6 +230,43 @@ pub struct TableSnapshot {
     /// Present on newer servers only.
     #[serde(default)]
     pub hand_number: Option<f64>,
+    /// The event this table belongs to, when it is a tournament table.
+    #[serde(default, deserialize_with = "lenient_tournament")]
+    pub tournament: Option<Tournament>,
+    /// Which of the tournament's tables this state describes (from one).
+    #[serde(default)]
+    pub table_number: Option<u32>,
+}
+
+fn lenient_tournament<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Tournament>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// The tournament part of a table state: the event and which of its tables
+/// the state describes. Both absent at a cash table.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct TourneyInfo {
+    pub tournament: Option<Box<Tournament>>,
+    pub table_number: Option<u32>,
+}
+
+impl TourneyInfo {
+    fn from_state(state: &Value) -> TourneyInfo {
+        TourneyInfo {
+            tournament: state
+                .get("tournament")
+                .filter(|value| value.is_object())
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok())
+                .map(Box::new),
+            table_number: table_number(state),
+        }
+    }
+}
+
+fn table_number(payload: &Value) -> Option<u32> {
+    payload.get("tableNumber").and_then(Value::as_u64).map(|n| n as u32)
 }
 
 /// A game state that does not parse counts as no game state.
@@ -266,6 +304,8 @@ pub struct HandResultDto {
     pub refunds: Vec<(String, i64)>,
     /// The final board, when the message carries it (`communityCards`).
     pub community_cards: Vec<CardDto>,
+    /// The tournament table the hand was played at (`tableNumber`).
+    pub table_number: Option<u32>,
 }
 
 /// One pot of a finished hand.
@@ -327,7 +367,7 @@ impl HandResultDto {
     /// - `pot`/`totalPot`/`potAmount`, and `message`/`description`.
     /// The same fields are also looked for one level down, under `result`.
     pub fn from_payload(payload: &Value) -> HandResultDto {
-        let mut result = HandResultDto::default();
+        let mut result = HandResultDto { table_number: table_number(payload), ..HandResultDto::default() };
         let nested = payload.get("result").filter(|value| value.is_object());
         for source in std::iter::once(payload).chain(nested) {
             let mut winners: Vec<&Value> = first_array(source, &["winners", "potWinners", "handWinners"])
@@ -437,13 +477,18 @@ pub enum TableEvent {
         game: Option<GameStateDto>,
         /// The state names a hand number, which only newer servers do.
         numbered: bool,
+        tourney: TourneyInfo,
     },
     /// Reply to `request_state_sync`: the same data as `TableState`, but without the
     /// dealer and blind ids.
     Synced {
         players: Vec<PlayerDto>,
         game: Option<GameStateDto>,
+        tourney: TourneyInfo,
     },
+    /// The tournament is over (`tournament_complete`): the final event with
+    /// every finishing place and prize.
+    TournamentComplete(Box<Tournament>),
     GameStarted,
     HoleCards(Vec<CardDto>),
     PlayerActed {
@@ -469,6 +514,8 @@ pub enum TableEvent {
     SeatFreed {
         player_id: String,
         chip_count: i64,
+        /// Tournament table the seat was at; these reach every table.
+        table_number: Option<u32>,
     },
     /// The table answered a heartbeat.
     HeartbeatAck,
@@ -505,6 +552,7 @@ impl TableEvent {
             "connection_established" => TableEvent::Connected,
             "table_state_update" => TableEvent::TableState {
                 numbered: payload.get("handNumber").is_some(),
+                tourney: TourneyInfo::from_state(&payload),
                 players: serde_json::from_value(
                     payload.get("players").cloned().unwrap_or(Value::Null),
                 )
@@ -521,6 +569,7 @@ impl TableEvent {
                     return Some(TableEvent::Other(kind));
                 };
                 TableEvent::Synced {
+                    tourney: TourneyInfo::from_state(table),
                     players: serde_json::from_value(
                         table.get("players").cloned().unwrap_or(Value::Null),
                     )
@@ -555,6 +604,14 @@ impl TableEvent {
             "player_stood_up" => TableEvent::SeatFreed {
                 player_id: text_field("playerId"),
                 chip_count: number_field("chipCount").unwrap_or(0),
+                table_number: table_number(&payload),
+            },
+            "tournament_complete" => match serde_json::from_value::<Tournament>(payload.clone()) {
+                Ok(tournament) => TableEvent::TournamentComplete(Box::new(tournament)),
+                Err(_) => {
+                    log_unhandled(&kind, &payload);
+                    TableEvent::Other(kind)
+                }
             },
             "heartbeat_ack" => TableEvent::HeartbeatAck,
             "join_table_success" => TableEvent::Seated,

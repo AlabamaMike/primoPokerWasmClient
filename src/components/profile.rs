@@ -10,7 +10,10 @@ use yew::prelude::*;
 use yew_router::prelude::*;
 
 use crate::components::auth::{use_focus_request, FormField, NETWORK_DOWN_MESSAGE};
-use crate::services::auth_service::{self, ServerProfile, Statistics, Wallet, WalletTransaction};
+use crate::services::auth_service::{
+    self, ProfileChange, ServerProfile, Statistics, Wallet, WalletTransaction, STATISTICS_GAME_TYPES,
+    STATISTICS_PERIODS,
+};
 use crate::types::{AppRoute, PokerError, User};
 use crate::utils::{format, validation};
 
@@ -47,15 +50,13 @@ pub fn profile_page() -> Html {
     let transactions = use_state(|| Remote::<Vec<WalletTransaction>>::Loading);
     // `Ready(None)`: this backend has no profile service.
     let server_profile = use_state(|| Remote::<Option<ServerProfile>>::Loading);
-    let statistics = use_state(|| Remote::<Statistics>::Loading);
     // Bumping this reloads everything.
     let reload = use_state(|| 0u32);
 
     {
         let (user, profile_error) = (user.clone(), profile_error.clone());
         let (wallet, transactions) = (wallet.clone(), transactions.clone());
-        let (server_profile, statistics) = (server_profile.clone(), statistics.clone());
-        let player_id = user.as_ref().map(|user| user.id);
+        let server_profile = server_profile.clone();
         use_effect_with(*reload, move |_| {
             // Keep what is on screen while it is being re-read, so the forms
             // inside the cards keep their state.
@@ -71,14 +72,6 @@ pub fn profile_page() -> Html {
                     Err(error) => Remote::Failed(describe(&error)),
                 });
             });
-            if let Some(player_id) = player_id {
-                wasm_bindgen_futures::spawn_local(async move {
-                    statistics.set(match auth_service::fetch_statistics(&player_id).await {
-                        Ok(found) => Remote::Ready(found),
-                        Err(error) => Remote::Failed(describe(&error)),
-                    });
-                });
-            }
             wasm_bindgen_futures::spawn_local(async move {
                 match auth_service::refresh_stored_user().await {
                     Ok(fresh) => {
@@ -106,6 +99,13 @@ pub fn profile_page() -> Html {
     let on_reload = {
         let reload = reload.clone();
         Callback::from(move |_| reload.set(*reload + 1))
+    };
+    let on_profile_saved = {
+        let (server_profile, user) = (server_profile.clone(), user.clone());
+        Callback::from(move |saved: Option<ServerProfile>| {
+            server_profile.set(Remote::Ready(saved));
+            user.set(auth_service::stored_user());
+        })
     };
     let on_user_changed = {
         let user = user.clone();
@@ -165,14 +165,15 @@ pub fn profile_page() -> Html {
                         },
                         Remote::Ready(wallet) => html! {
                             <>
-                                <p class="bankroll-amount" data-testid="bankroll">{format::money(wallet.balance as i64)}</p>
+                                <p class="bankroll-amount" data-testid="bankroll">{format::money(wallet.spendable())}</p>
+                                <p class="profile-muted bankroll-caption">{"Available to play (play chips)"}</p>
                                 <dl class="profile-facts">
-                                    <dt>{"At the tables"}</dt>
-                                    <dd>{format::money(wallet.frozen as i64)}</dd>
-                                    <dt>{"Kind"}</dt>
-                                    <dd>{"Play chips"}</dd>
+                                    <dt>{"Reserved at tables and tournaments"}</dt>
+                                    <dd data-testid="reserved">{format::money(wallet.reserved())}</dd>
+                                    <dt>{"Total"}</dt>
+                                    <dd data-testid="wallet-total">{format::money(wallet.balance as i64)}</dd>
                                 </dl>
-                                <ChipsForm available={(wallet.balance - wallet.frozen).max(0.0) as i64} on_done={on_reload.clone()} />
+                                <ChipsForm available={wallet.spendable()} on_done={on_reload.clone()} />
                                 <Link<AppRoute> to={AppRoute::Lobby} classes="btn btn-primary">{"Find a table"}</Link<AppRoute>>
                             </>
                         },
@@ -185,16 +186,10 @@ pub fn profile_page() -> Html {
                         <section class="profile-card"><h2>{"Public profile"}</h2><p class="profile-muted" role="status">{"Loading profile…"}</p></section>
                     },
                     Remote::Ready(Some(profile)) => html! {
-                        <PublicProfileForm profile={profile.clone()} on_saved={{
-                            let (server_profile, user) = (server_profile.clone(), user.clone());
-                            Callback::from(move |saved: ServerProfile| {
-                                server_profile.set(Remote::Ready(Some(saved)));
-                                user.set(auth_service::stored_user());
-                            })
-                        }} />
+                        <PublicProfileForm profile={profile.clone()} on_saved={on_profile_saved.clone()} />
                     },
                     // No profile service (or it failed): the browser-only name still works.
-                    Remote::Ready(None) => html! { <DisplayNameForm user={current.clone()} on_saved={on_user_changed} /> },
+                    Remote::Ready(None) => html! { <DisplayNameForm user={current.clone()} on_saved={on_user_changed.clone()} /> },
                     Remote::Failed(error) => html! {
                         <section class="profile-card">
                             <h2>{"Public profile"}</h2>
@@ -206,31 +201,7 @@ pub fn profile_page() -> Html {
                     },
                 } }
 
-                <section class="profile-card profile-card-wide" aria-labelledby="statistics-title">
-                    <h2 id="statistics-title">{"Statistics"}</h2>
-                    { match &*statistics {
-                        Remote::Loading => html! { <p class="profile-muted" role="status">{"Loading statistics…"}</p> },
-                        Remote::Ready(Statistics::Recorded(rows)) => html! {
-                            <dl class="stats-grid">
-                                { for rows.iter().filter(|(label, _)| !matches!(label.to_lowercase().as_str(), "game type" | "period")).map(|(label, value)| html! {
-                                    <div class="stat"><dt>{label}</dt><dd>{value}</dd></div>
-                                }) }
-                            </dl>
-                        },
-                        Remote::Ready(Statistics::None) => html! {
-                            <p class="profile-muted">{"No statistics yet. The server has not recorded any hands for this account."}</p>
-                        },
-                        Remote::Ready(Statistics::Unreadable) => html! {
-                            <p class="profile-muted">{"Statistics are not available from the server at the moment."}</p>
-                        },
-                        Remote::Ready(Statistics::Unsupported) => html! {
-                            <p class="profile-muted">{"This server does not keep player statistics."}</p>
-                        },
-                        Remote::Failed(error) => html! {
-                            <p class="profile-muted">{format!("Statistics could not be loaded: {}", error)}</p>
-                        },
-                    } }
-                </section>
+                <StatisticsCard reload={*reload} />
 
                 <section class="profile-card profile-card-wide" aria-labelledby="transactions-title">
                     <h2 id="transactions-title">{"Transactions"}</h2>
@@ -307,12 +278,22 @@ fn chips_failure(error: &PokerError, adding: bool) -> String {
         PokerError::GameError(message) if message.contains("Endpoint not found") => {
             "This server does not support adding or removing chips.".to_string()
         }
-        PokerError::GameError(message) if message.contains("Failed to process deposit") => format!(
-            "The server refused this deposit. It stops accepting deposits once about {} chips have been added or removed in a day.",
-            format::chips(validation::DEPOSIT_MAX)
-        ),
+        PokerError::GameError(message)
+            if message.contains("Daily deposit limit") || message.contains("Failed to process deposit") =>
+        {
+            format!(
+                "This would take you past the daily deposit limit of {} chips. Try a smaller amount or come back tomorrow.",
+                format::chips(validation::DEPOSIT_MAX)
+            )
+        }
+        PokerError::GameError(message) if message.contains("Daily withdrawal limit") => {
+            "This would take you past the daily withdrawal limit. Try a smaller amount or come back tomorrow.".to_string()
+        }
+        PokerError::GameError(message) if message.contains("Invalid deposit") || message.contains("Invalid withdraw") => {
+            "The server did not accept this amount. Use a whole number of chips.".to_string()
+        }
         PokerError::GameError(message) if message.contains("Insufficient") => {
-            "You do not have that many chips available. Chips at a table cannot be removed.".to_string()
+            "You do not have that many chips available. Chips reserved at a table or tournament cannot be removed.".to_string()
         }
         PokerError::GameError(message) if !adding && message.contains("Failed to process") => {
             "The server could not process this withdrawal. Please try again.".to_string()
@@ -405,27 +386,144 @@ fn chips_form(props: &ChipsFormProps) -> Html {
 }
 
 #[derive(Properties, PartialEq)]
-struct PublicProfileFormProps {
-    profile: ServerProfile,
-    on_saved: Callback<ServerProfile>,
+struct StatisticsCardProps {
+    /// Changes when the page is reloaded.
+    reload: u32,
 }
 
-/// Display name, bio and visibility, stored by the profile service.
+/// Statistics for a chosen period and game type.
+#[function_component(StatisticsCard)]
+fn statistics_card(props: &StatisticsCardProps) -> Html {
+    let period = use_state(|| STATISTICS_PERIODS[0].0);
+    let game_type = use_state(|| STATISTICS_GAME_TYPES[0].0);
+    let statistics = use_state(|| Remote::<Statistics>::Loading);
+    // Answers can arrive out of order when the selection changes quickly.
+    let latest = use_mut_ref(|| 0u32);
+
+    {
+        let (statistics, latest) = (statistics.clone(), latest.clone());
+        use_effect_with((props.reload, *period, *game_type), move |(_, period, game_type)| {
+            let (period, game_type) = (*period, *game_type);
+            let ticket = {
+                let mut latest = latest.borrow_mut();
+                *latest += 1;
+                *latest
+            };
+            statistics.set(Remote::Loading);
+            wasm_bindgen_futures::spawn_local(async move {
+                let result = auth_service::fetch_statistics(None, period, game_type).await;
+                if *latest.borrow() != ticket {
+                    return;
+                }
+                statistics.set(match result {
+                    Ok(found) => Remote::Ready(found),
+                    Err(error) => Remote::Failed(describe(&error)),
+                });
+            });
+        });
+    }
+
+    let select = |id: &'static str, label: &'static str, options: &'static [(&'static str, &'static str)], state: UseStateHandle<&'static str>| {
+        let current = *state;
+        let on_change = Callback::from(move |event: Event| {
+            let chosen = event.target_unchecked_into::<web_sys::HtmlSelectElement>().value();
+            if let Some((value, _)) = options.iter().find(|(value, _)| *value == chosen) {
+                state.set(value);
+            }
+        });
+        html! {
+            <label class="stats-filter" for={id}>
+                <span>{label}</span>
+                <select id={id} class="form-input" onchange={on_change}>
+                    { for options.iter().map(|(value, text)| html! {
+                        <option value={*value} selected={*value == current}>{*text}</option>
+                    }) }
+                </select>
+            </label>
+        }
+    };
+    let everything = *period == STATISTICS_PERIODS[0].0 && *game_type == STATISTICS_GAME_TYPES[0].0;
+
+    html! {
+        <section class="profile-card profile-card-wide" aria-labelledby="statistics-title">
+            <div class="stats-header">
+                <h2 id="statistics-title">{"Statistics"}</h2>
+                <div class="stats-filters">
+                    { select("stats-period", "Period", &STATISTICS_PERIODS, period.clone()) }
+                    { select("stats-game-type", "Games", &STATISTICS_GAME_TYPES, game_type.clone()) }
+                </div>
+            </div>
+            <div aria-live="polite">
+            { match &*statistics {
+                Remote::Loading => html! { <p class="profile-muted" role="status">{"Loading statistics…"}</p> },
+                Remote::Ready(Statistics::Recorded(rows)) => html! {
+                    <>
+                        <dl class="stats-grid">
+                            { for rows.iter().filter(|(label, _)| !matches!(label.to_lowercase().as_str(), "game type" | "period")).map(|(label, value)| html! {
+                                <div class="stat"><dt>{label}</dt><dd>{value}</dd></div>
+                            }) }
+                        </dl>
+                        <p class="profile-muted stats-note">
+                            {"Win rate is net big blinds won per 100 hands. Net winnings count chips won and lost in hands; tournament prizes are payouts when an event ends and are not part of the winnings figure. Periods follow the UTC calendar."}
+                        </p>
+                    </>
+                },
+                Remote::Ready(Statistics::None) if everything => html! {
+                    <p class="profile-muted">{"No statistics yet. The server has not recorded any hands for this account."}</p>
+                },
+                Remote::Ready(Statistics::None) => html! {
+                    <p class="profile-muted">{"Nothing recorded for this period and game type."}</p>
+                },
+                Remote::Ready(Statistics::Unreadable) => html! {
+                    <p class="profile-muted">{"Statistics are not available from the server at the moment."}</p>
+                },
+                Remote::Ready(Statistics::Unsupported) => html! {
+                    <p class="profile-muted">{"This server does not keep player statistics."}</p>
+                },
+                Remote::Failed(error) => html! {
+                    <p class="profile-muted">{format!("Statistics could not be loaded: {}", error)}</p>
+                },
+            } }
+            </div>
+            <p class="stats-links">
+                <Link<AppRoute> to={AppRoute::Hands}>{"View my hand history"}</Link<AppRoute>>
+            </p>
+        </section>
+    }
+}
+
+#[derive(Properties, PartialEq)]
+struct PublicProfileFormProps {
+    profile: ServerProfile,
+    /// The profile as the server now has it (`None`: no profile service).
+    on_saved: Callback<Option<ServerProfile>>,
+}
+
+/// Display name, bio, country, avatar address and visibility, stored by the
+/// profile service.
 #[function_component(PublicProfileForm)]
 fn public_profile_form(props: &PublicProfileFormProps) -> Html {
+    let stored_country = props.profile.country_code.clone().unwrap_or_default();
+    let stored_avatar = props.profile.avatar_url.clone().unwrap_or_default();
     let name = use_state(|| props.profile.display_name.clone());
     let bio = use_state(|| props.profile.bio.clone());
+    let country = use_state(|| stored_country.clone());
+    let avatar = use_state(|| stored_avatar.clone());
     let is_public = use_state(|| props.profile.is_public);
-    let name_error = use_state(|| None::<String>);
+    let errors = use_state(std::collections::HashMap::<&'static str, String>::new);
     let status = use_state(|| Saved::Idle);
+    let confirm_remove = use_state(|| false);
     let focus = use_focus_request();
 
     {
         let (name, bio, is_public) = (name.clone(), bio.clone(), is_public.clone());
+        let (country, avatar) = (country.clone(), avatar.clone());
         use_effect_with(props.profile.clone(), move |stored| {
             name.set(stored.display_name.clone());
             bio.set(stored.bio.clone());
             is_public.set(stored.is_public);
+            country.set(stored.country_code.clone().unwrap_or_default());
+            avatar.set(stored.avatar_url.clone().unwrap_or_default());
         });
     }
 
@@ -433,14 +531,20 @@ fn public_profile_form(props: &PublicProfileFormProps) -> Html {
     let name_changed = name.trim() != props.profile.display_name;
     let bio_changed = bio.trim() != props.profile.bio;
     let public_changed = *is_public != props.profile.is_public;
-    let changed = name_changed || bio_changed || public_changed;
+    let country_changed = country.trim().to_uppercase() != stored_country;
+    let avatar_changed = avatar.trim() != stored_avatar;
+    let changed = name_changed || bio_changed || public_changed || country_changed || avatar_changed;
     let bio_length = bio.chars().count();
 
-    let on_name = {
-        let (name, name_error, status) = (name.clone(), name_error.clone(), status.clone());
+    let text_input = |field: UseStateHandle<String>, key: &'static str| {
+        let (errors, status) = (errors.clone(), status.clone());
         Callback::from(move |value: String| {
-            name.set(value);
-            name_error.set(None);
+            field.set(value);
+            if errors.contains_key(key) {
+                let mut remaining = (*errors).clone();
+                remaining.remove(key);
+                errors.set(remaining);
+            }
             status.set(Saved::Idle);
         })
     };
@@ -462,44 +566,95 @@ fn public_profile_form(props: &PublicProfileFormProps) -> Html {
     };
     let on_submit = {
         let (name, bio, is_public) = (name.clone(), bio.clone(), is_public.clone());
-        let (name_error, status, focus) = (name_error.clone(), status.clone(), focus.clone());
+        let (country, avatar) = (country.clone(), avatar.clone());
+        let (errors, status, focus) = (errors.clone(), status.clone(), focus.clone());
         let on_saved = props.on_saved.clone();
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
             if saving || !changed {
                 return;
             }
+            let mut found = std::collections::HashMap::new();
             if name_changed {
                 if let Err(message) = validation::validate_profile_display_name(&name) {
-                    name_error.set(Some(message));
-                    focus.set((focus.0.wrapping_add(1), Some("profile-display-name")));
-                    return;
+                    found.insert("profile-display-name", message);
                 }
             }
+            if country_changed {
+                if country.trim().is_empty() {
+                    found.insert("profile-country", "The server cannot clear a country once it is set. Enter a code, or remove the public profile to start again.".to_string());
+                } else if let Err(message) = validation::validate_country_code(&country) {
+                    found.insert("profile-country", message);
+                }
+            }
+            if avatar_changed {
+                if avatar.trim().is_empty() {
+                    found.insert("profile-avatar", "The server cannot clear an avatar address once it is set. Enter another address, or remove the public profile to start again.".to_string());
+                } else if let Err(message) = validation::validate_avatar_url(&avatar) {
+                    found.insert("profile-avatar", message);
+                }
+            }
+            if !found.is_empty() {
+                let first = ["profile-display-name", "profile-country", "profile-avatar"]
+                    .into_iter()
+                    .find(|id| found.contains_key(id));
+                errors.set(found);
+                focus.set((focus.0.wrapping_add(1), first));
+                return;
+            }
+            let change = ProfileChange {
+                display_name: name_changed.then(|| (*name).clone()),
+                bio: bio_changed.then(|| (*bio).clone()),
+                is_public: public_changed.then_some(*is_public),
+                country_code: country_changed.then(|| (*country).clone()),
+                avatar_url: avatar_changed.then(|| (*avatar).clone()),
+            };
             status.set(Saved::Saving);
-            let (name, bio, is_public) = ((*name).clone(), (*bio).clone(), *is_public);
             let (status, on_saved) = (status.clone(), on_saved.clone());
             wasm_bindgen_futures::spawn_local(async move {
-                let result = auth_service::update_server_profile(
-                    name_changed.then_some(name.as_str()),
-                    bio_changed.then_some(bio.as_str()),
-                    public_changed.then_some(is_public),
-                )
-                .await;
-                match result {
+                match auth_service::update_server_profile(&change).await {
                     Ok(saved) => {
-                        on_saved.emit(saved);
+                        on_saved.emit(Some(saved));
                         status.set(Saved::Done("Saved.".to_string()));
                     }
-                    Err(PokerError::GameError(message)) if message.contains("Invalid profile data") => {
-                        status.set(Saved::Failed(
-                            "The server did not accept these details. Check the display name and the length of the bio.".to_string(),
-                        ));
+                    // The message carries the server's per-field reasons.
+                    Err(PokerError::GameError(message)) if message.starts_with("Invalid profile data") => {
+                        status.set(Saved::Failed(message.replacen(
+                            "Invalid profile data",
+                            "The server did not accept these details",
+                            1,
+                        )));
                     }
                     Err(error) => status.set(Saved::Failed(describe(&error))),
                 }
             });
         })
+    };
+    let on_remove = {
+        let (confirm_remove, status) = (confirm_remove.clone(), status.clone());
+        let on_saved = props.on_saved.clone();
+        Callback::from(move |_: MouseEvent| {
+            if !*confirm_remove {
+                confirm_remove.set(true);
+                return;
+            }
+            confirm_remove.set(false);
+            status.set(Saved::Saving);
+            let (status, on_saved) = (status.clone(), on_saved.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                match auth_service::delete_server_profile().await {
+                    Ok(fresh) => {
+                        on_saved.emit(fresh);
+                        status.set(Saved::Done("Public profile removed. Your account and chips are unchanged.".to_string()));
+                    }
+                    Err(error) => status.set(Saved::Failed(describe(&error))),
+                }
+            });
+        })
+    };
+    let on_keep = {
+        let confirm_remove = confirm_remove.clone();
+        Callback::from(move |_: MouseEvent| confirm_remove.set(false))
     };
 
     html! {
@@ -511,13 +666,13 @@ fn public_profile_form(props: &PublicProfileFormProps) -> Html {
                     label="Display name"
                     autocomplete="nickname"
                     hint={format!(
-                        "{}-{} characters: letters, numbers, _ and -. Shown on your profile and at the top of the page; at the table players see your username.",
+                        "{}-{} characters: letters, numbers, spaces, _ and -. Shown on your profile and at the top of the page; at the table players see your username.",
                         validation::USERNAME_MIN, validation::USERNAME_MAX
                     )}
                     maxlength={validation::USERNAME_MAX}
                     value={(*name).clone()}
-                    on_input={on_name}
-                    error={(*name_error).clone()}
+                    on_input={text_input(name.clone(), "profile-display-name")}
+                    error={errors.get("profile-display-name").cloned()}
                     disabled={saving}
                 />
                 <div class="form-group">
@@ -536,6 +691,32 @@ fn public_profile_form(props: &PublicProfileFormProps) -> Html {
                     />
                     <p class="field-hint" id="profile-bio-hint">{format!("{} of {} characters", bio_length, validation::BIO_MAX)}</p>
                 </div>
+                <FormField
+                    id="profile-country"
+                    label="Country"
+                    optional=true
+                    autocomplete="country"
+                    placeholder="US"
+                    hint={"Two-letter country code, such as US, GB or DE.".to_string()}
+                    maxlength={2usize}
+                    value={(*country).clone()}
+                    on_input={text_input(country.clone(), "profile-country")}
+                    error={errors.get("profile-country").cloned()}
+                    disabled={saving}
+                />
+                <FormField
+                    id="profile-avatar"
+                    label="Avatar address"
+                    optional=true
+                    input_type="url"
+                    autocomplete="off"
+                    placeholder="https://"
+                    hint={"Web address of a picture. Uploading a file is not possible.".to_string()}
+                    value={(*avatar).clone()}
+                    on_input={text_input(avatar.clone(), "profile-avatar")}
+                    error={errors.get("profile-avatar").cloned()}
+                    disabled={saving}
+                />
                 <label class="checkbox-label" for="profile-public">
                     <input type="checkbox" id="profile-public" checked={*is_public} onchange={on_public} disabled={saving} />
                     <span class="checkbox-text">{"Let other players view this profile"}</span>
@@ -544,6 +725,19 @@ fn public_profile_form(props: &PublicProfileFormProps) -> Html {
                     { if saving { "Saving…" } else { "Save profile" } }
                 </button>
                 { status_line(&status) }
+                <div class="profile-remove">
+                    if *confirm_remove {
+                        <p class="profile-muted" role="alert">
+                            {"Remove your public profile? The display name goes back to your username, and the bio, country and avatar are deleted. Your account, chips and history stay."}
+                        </p>
+                        <div class="chips-actions">
+                            <button type="button" class="btn btn-danger" id="profile-remove-confirm" onclick={on_remove} disabled={saving}>{"Yes, remove it"}</button>
+                            <button type="button" class="btn btn-secondary" onclick={on_keep} disabled={saving}>{"Keep it"}</button>
+                        </div>
+                    } else {
+                        <button type="button" class="btn-link" id="profile-remove" onclick={on_remove} disabled={saving}>{"Remove public profile"}</button>
+                    }
+                </div>
             </form>
         </section>
     }

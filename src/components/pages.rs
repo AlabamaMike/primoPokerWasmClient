@@ -245,7 +245,7 @@ pub fn help_page() -> Html {
                 <h2>{"Chips"}</h2>
                 <ul>
                     <li>{"All chips are play chips. They cannot be bought, sold or cashed out for money."}</li>
-                    <li>{"Your bankroll is shown next to your name at the top of every page, and with its transactions on your profile."}</li>
+                    <li>{"The chips you can play with are shown next to your name at the top of every page. Chips reserved for a seat or a tournament entry are not included; your profile shows available, reserved and total chips, and your transactions."}</li>
                     <li>{"On your profile you can add chips to your bankroll or remove them. The server limits how many chips can be moved in a day."}</li>
                 </ul>
             </section>
@@ -259,10 +259,31 @@ pub fn help_page() -> Html {
             </section>
 
             <section>
+                <h2 id="tournaments">{"Tournaments"}</h2>
+                <ul>
+                    <li>{"Open Tournaments in the navigation to see events that are registering, running or finished, or to create your own. Everyone pays the same buy-in once and starts with that many chips; there are no rebuys, late entries or early cash-outs. Play goes on until one player has all the chips, and the prize pool is shared as the organiser set it."}</li>
+                    <li>{"Registering reserves the buy-in from your bankroll. You get it back if you unregister before the start or the tournament is cancelled; prizes are paid into your bankroll when it ends."}</li>
+                    <li>{"An on-demand tournament starts when it is full, or when its organiser starts it once enough players have registered; if it has not started after 30 minutes it is cancelled and refunded. A scheduled tournament starts by itself at its start time if enough players are in, and refunds everyone otherwise."}</li>
+                    <li>{"When a scheduled tournament is full you can join its waiting list. If a place opens, the first player in line is registered automatically and the buy-in is taken from their bankroll then, which is why you are asked to agree first."}</li>
+                    <li>{"Blinds double every few rounds. With more than one table, players are moved to balance the tables and brought together at a final table; your table page follows you."}</li>
+                    <li>{"The organiser can pause registration, remove an entrant (who is refunded), start an on-demand event early and cancel before play. Creating a tournament does not enter the organiser: they register like everyone else."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2>{"Hand history and statistics"}</h2>
+                <ul>
+                    <li>{"\"Hands\" at the top of the page lists every completed hand you were dealt in over the last 90 days, newest first, with your result. Open a hand to see the board, the betting round by round, the pots and the hands shown at showdown. Cards that were never shown are not recorded."}</li>
+                    <li>{"Actions marked \"(automatic)\" were made by the server when a player's time ran out."}</li>
+                    <li>{"Your profile shows statistics by period and by kind of game. Win rate is big blinds won per 100 hands. Tournament prizes are listed separately from net winnings."}</li>
+                </ul>
+            </section>
+
+            <section>
                 <h2>{"Current limitations"}</h2>
                 <ul>
                     <li>{"A buy-in is taken out of your bankroll when you sit down and your stack is returned to it when you leave. Older servers keep the two separate."}</li>
-                    <li>{"Player statistics appear on your profile once the server has recorded them. Leaderboards and tournaments are not available yet."}</li>
+                    <li>{"Hand history shows other players by name only when their profile is public; the server does not record names with a hand."}</li>
                     <li>{"There is no password reset yet."}</li>
                 </ul>
             </section>

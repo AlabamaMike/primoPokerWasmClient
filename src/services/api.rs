@@ -61,7 +61,11 @@ enum RefreshOutcome {
     Unreachable(String),
 }
 
-fn notify(event_name: &str) {
+/// Fired on the window when chips may have moved and the wallet should be
+/// read again (see `auth_service::forget_wallet`).
+pub const WALLET_EVENT: &str = "primo-wallet";
+
+pub(crate) fn notify(event_name: &str) {
     if let (Some(window), Ok(event)) = (web_sys::window(), web_sys::Event::new(event_name)) {
         let _ = window.dispatch_event(&event);
     }
@@ -199,6 +203,12 @@ pub async fn put<B: Serialize, T: DeserializeOwned>(
     request("PUT", path, Some(body), auth).await
 }
 
+/// `DELETE` without a body. A `204 No Content` answer deserialises into
+/// `()` or `serde_json::Value`.
+pub async fn delete<T: DeserializeOwned>(path: &str, auth: Auth) -> Result<T, PokerError> {
+    request::<(), T>("DELETE", path, None, auth).await
+}
+
 async fn request<B: Serialize, T: DeserializeOwned>(
     method: &str,
     path: &str,
@@ -235,6 +245,11 @@ async fn request<B: Serialize, T: DeserializeOwned>(
     }
 
     let status = response.status();
+    // Readable only when the server exposes the header to web pages.
+    let retry_after = response
+        .headers()
+        .get("Retry-After")
+        .and_then(|seconds| seconds.trim().parse::<u32>().ok());
     let text = response
         .text()
         .await
@@ -244,8 +259,12 @@ async fn request<B: Serialize, T: DeserializeOwned>(
     let succeeded = (200..300).contains(&status)
         && value.get("success").and_then(Value::as_bool).unwrap_or(true);
     if !succeeded {
-        let message = error_message(&value)
-            .unwrap_or_else(|| format!("Request failed with status {}", status));
+        let message = if status == 429 {
+            rate_limit_message(retry_after)
+        } else {
+            error_message(&value)
+                .unwrap_or_else(|| format!("Request failed with status {}", status))
+        };
         return Err(if status == 401 {
             PokerError::AuthenticationError(message)
         } else {
@@ -267,6 +286,7 @@ async fn send<B: Serialize>(
     let mut builder: RequestBuilder = match method {
         "POST" => Request::post(&url),
         "PUT" => Request::put(&url),
+        "DELETE" => Request::delete(&url),
         _ => Request::get(&url),
     };
     if auth == Auth::Bearer {
@@ -278,7 +298,7 @@ async fn send<B: Serialize>(
         Some(body) => builder
             .json(body)
             .map_err(|e| PokerError::NetworkError(e.to_string()))?,
-        None if method != "GET" => builder
+        None if method == "POST" || method == "PUT" => builder
             .json(&serde_json::json!({}))
             .map_err(|e| PokerError::NetworkError(e.to_string()))?,
         None => builder
@@ -398,11 +418,55 @@ async fn exchange_refresh_token() -> RefreshOutcome {
 /// Pull a human-readable message out of an error envelope. Table errors are
 /// relayed from the Durable Object as a JSON string inside `error.message`,
 /// so unwrap one level of nesting when present.
+/// What to tell a player after a `429 Too Many Requests`.
+pub fn rate_limit_message(retry_after_seconds: Option<u32>) -> String {
+    match retry_after_seconds {
+        Some(1) => "Too many requests. Try again in 1 second.".to_string(),
+        Some(seconds) if seconds < 120 => {
+            format!("Too many requests. Try again in {} seconds.", seconds)
+        }
+        Some(seconds) => format!(
+            "Too many requests. Try again in about {} minutes.",
+            seconds.div_ceil(60)
+        ),
+        None => "Too many requests. Wait a moment and try again.".to_string(),
+    }
+}
+
+/// Whether an error is the rate-limit message above.
+pub fn is_rate_limited(error: &PokerError) -> bool {
+    matches!(error, PokerError::GameError(message) if message.starts_with("Too many requests"))
+}
+
+/// Per-field validation messages (`error.fields`), e.g. from the profile
+/// service: `{"displayName": ["..."], "countryCode": ["..."]}`.
+fn field_errors(error: &Value) -> Option<String> {
+    let fields = error.get("fields")?.as_object()?;
+    let parts: Vec<String> = fields
+        .iter()
+        .filter_map(|(field, messages)| {
+            let first = match messages {
+                Value::Array(list) => list.iter().find_map(Value::as_str)?,
+                Value::String(text) => text.as_str(),
+                _ => return None,
+            };
+            Some(format!("{}: {}", field, first))
+        })
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("; "))
+}
+
 fn error_message(value: &Value) -> Option<String> {
     let error = value.get("error")?;
     let message = match error {
         Value::String(s) => s.clone(),
-        other => other.get("message")?.as_str()?.to_string(),
+        other => {
+            let message = other.get("message")?.as_str()?.to_string();
+            match field_errors(other) {
+                Some(details) => format!("{} ({})", message, details),
+                None => message,
+            }
+        }
     };
     if let Ok(inner) = serde_json::from_str::<Value>(&message) {
         if let Some(nested) = error_message(&inner) {
@@ -424,6 +488,25 @@ mod tests {
     fn reads_plain_envelope_message() {
         let value = json!({"success": false, "error": {"code": "409", "message": "Username already exists"}});
         assert_eq!(error_message(&value).as_deref(), Some("Username already exists"));
+    }
+
+    #[test]
+    fn appends_field_errors() {
+        let value = json!({"success": false, "error": {"code": "INVALID_PROFILE", "message": "Invalid profile data",
+            "fields": {"countryCode": ["Country code must be a valid ISO 3166-1 alpha-2 code"]}}});
+        assert_eq!(
+            error_message(&value).as_deref(),
+            Some("Invalid profile data (countryCode: Country code must be a valid ISO 3166-1 alpha-2 code)")
+        );
+    }
+
+    #[test]
+    fn rate_limit_wording() {
+        use super::{is_rate_limited, rate_limit_message};
+        assert_eq!(rate_limit_message(Some(1)), "Too many requests. Try again in 1 second.");
+        assert_eq!(rate_limit_message(Some(42)), "Too many requests. Try again in 42 seconds.");
+        assert_eq!(rate_limit_message(Some(600)), "Too many requests. Try again in about 10 minutes.");
+        assert!(is_rate_limited(&crate::types::PokerError::GameError(rate_limit_message(None))));
     }
 
     #[test]

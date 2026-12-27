@@ -17,6 +17,14 @@ pub enum AppRoute {
     Lobby,
     #[at("/game/:room_id")]
     Game { room_id: String },
+    #[at("/tournaments")]
+    Tournaments,
+    #[at("/tournaments/:id")]
+    Tournament { id: String },
+    #[at("/hands")]
+    Hands,
+    #[at("/hands/:game_id")]
+    Hand { game_id: String },
     #[at("/profile")]
     Profile,
     #[at("/rules")]

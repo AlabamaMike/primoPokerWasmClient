@@ -68,23 +68,44 @@ pub fn validate_display_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// Display name stored by the profile service, which applies the same rule
-/// as usernames (3-20 of letters, numbers, _ and -; spaces are refused).
+/// Display name stored by the profile service: 3-20 letters, digits,
+/// spaces, underscores or hyphens.
 pub fn validate_profile_display_name(name: &str) -> Result<(), String> {
     let name = name.trim();
     let length = name.chars().count();
     if !(USERNAME_MIN..=USERNAME_MAX).contains(&length) {
         Err(format!("Display name must be {} to {} characters", USERNAME_MIN, USERNAME_MAX))
-    } else if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-') {
-        Err("Use only letters, numbers, _ and - (no spaces)".to_string())
+    } else if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '_' || c == '-') {
+        Err("Use only letters, numbers, spaces, _ and -".to_string())
     } else {
         Ok(())
     }
 }
 
+/// Country code for the profile: empty, or two letters (sent uppercase).
+pub fn validate_country_code(code: &str) -> Result<(), String> {
+    let code = code.trim();
+    if code.is_empty() || (code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic())) {
+        Ok(())
+    } else {
+        Err("Use a two-letter country code, such as US or GB".to_string())
+    }
+}
+
+/// Avatar address for the profile: empty, or an http(s) URL.
+pub fn validate_avatar_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    let rest = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"));
+    match rest {
+        _ if url.is_empty() => Ok(()),
+        Some(rest) if !rest.is_empty() && !rest.starts_with('/') && !url.contains(char::is_whitespace) => Ok(()),
+        _ => Err("Enter a web address starting with https:// or http://".to_string()),
+    }
+}
+
 pub const BIO_MAX: usize = 500;
-/// Largest single deposit the client offers. The server refuses deposits once
-/// about 50,000 chips have been added or removed in a day.
+/// Largest single deposit the client offers: the server's daily deposit
+/// limit (a deposit that takes the day's total past it is refused with 400).
 pub const DEPOSIT_MAX: i64 = 50_000;
 /// The server's own limit for one withdrawal.
 pub const WITHDRAW_MAX: i64 = 1_000_000;
@@ -145,9 +166,24 @@ mod tests {
         assert!(validate_profile_display_name("abc").is_ok());
         assert!(validate_profile_display_name("a_b-c").is_ok());
         assert!(validate_profile_display_name("ab").is_err());
-        assert!(validate_profile_display_name("PT Shell").is_err());
+        assert!(validate_profile_display_name("PT Shell").is_ok());
+        assert!(validate_profile_display_name("  ab  ").is_err());
         assert!(validate_profile_display_name("a.b").is_err());
         assert!(validate_profile_display_name(&"a".repeat(21)).is_err());
+    }
+
+    #[test]
+    fn country_and_avatar() {
+        assert!(validate_country_code("").is_ok());
+        assert!(validate_country_code("us").is_ok());
+        assert!(validate_country_code("USA").is_err());
+        assert!(validate_country_code("U1").is_err());
+        assert!(validate_avatar_url("").is_ok());
+        assert!(validate_avatar_url("https://example.com/a.png").is_ok());
+        assert!(validate_avatar_url("http://example.com").is_ok());
+        assert!(validate_avatar_url("ftp://example.com/a.png").is_err());
+        assert!(validate_avatar_url("https://").is_err());
+        assert!(validate_avatar_url("example.com/a.png").is_err());
     }
 
     #[test]
