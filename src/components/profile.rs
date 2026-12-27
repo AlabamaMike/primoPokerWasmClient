@@ -212,7 +212,7 @@ pub fn profile_page() -> Html {
                         Remote::Loading => html! { <p class="profile-muted" role="status">{"Loading statistics…"}</p> },
                         Remote::Ready(Statistics::Recorded(rows)) => html! {
                             <dl class="stats-grid">
-                                { for rows.iter().map(|(label, value)| html! {
+                                { for rows.iter().filter(|(label, _)| !matches!(label.to_lowercase().as_str(), "game type" | "period")).map(|(label, value)| html! {
                                     <div class="stat"><dt>{label}</dt><dd>{value}</dd></div>
                                 }) }
                             </dl>

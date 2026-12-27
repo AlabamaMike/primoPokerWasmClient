@@ -17,7 +17,7 @@ use crate::services::api;
 use crate::services::protocol::{frame, TableEvent};
 use crate::types::PokerError;
 
-const HEARTBEAT_INTERVAL_MS: u32 = 20_000;
+pub const HEARTBEAT_INTERVAL_MS: u32 = 10_000;
 
 /// Handle to an open table socket. Dropping it closes the connection.
 pub struct TableSocket {

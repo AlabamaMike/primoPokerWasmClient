@@ -93,10 +93,14 @@ pub async fn create_room(config: &RoomConfig) -> Result<GameRoom, PokerError> {
 }
 
 /// Take a seat. Being seated already counts as success.
-pub async fn join_table(table_id: &str, buy_in: i64) -> Result<(), PokerError> {
+pub async fn join_table(table_id: &str, buy_in: i64, password: Option<&str>) -> Result<(), PokerError> {
+    let body = match password.filter(|p| !p.is_empty()) {
+        Some(password) => json!({ "buyIn": buy_in, "password": password }),
+        None => json!({ "buyIn": buy_in }),
+    };
     let result: Result<Value, PokerError> = api::post(
         &format!("/api/tables/{}/join", table_id),
-        &json!({ "buyIn": buy_in }),
+        &body,
         Auth::Bearer,
     )
     .await;

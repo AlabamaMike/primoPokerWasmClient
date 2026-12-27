@@ -562,7 +562,26 @@
 .pp-game-page .pp-status { text-align: center; color: #dbe4f0; }
 .pp-game-page .pp-status.warn { color: #fecaca; }
 
+.pp-game-page .pp-turn {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+}
+
+.pp-game-page .pp-turn-cards { display: none; }
+.pp-game-page .pp-turn-cards span { padding: 0 0.3rem; margin-left: 0.2rem; background: #fff; border-radius: 4px; }
+.pp-game-page .pp-turn-cards .red { color: #b91c1c; }
+.pp-game-page .pp-turn-cards .black { color: #111827; }
+.pp-game-page .pp-turn-clock { font-variant-numeric: tabular-nums; }
+.pp-game-page .pp-turn-clock.over { padding: 0 0.3rem; color: #fff; background: #b91c1c; border-radius: 4px; }
+.pp-game-page .pp-narrow-only { display: none; }
+
 .pp-game-page .pp-turn-banner {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: center;
+    gap: 0.15rem 0.7rem;
     padding: 0.3rem 0.5rem;
     font-weight: 700;
     text-align: center;
@@ -743,6 +762,48 @@
     .pp-game-page .pp-body { grid-template-columns: minmax(0, 1fr); }
     .pp-game-page .pp-side { display: grid; grid-template-columns: 1fr 1fr; align-items: start; }
     .pp-game-page .pp-controls { grid-column: 1 / -1; }
+
+    /* The panels are below the table here, so on our turn the actions
+       become a bar fixed to the bottom of the screen: fold, check or call
+       and raise are always in reach without scrolling. The page gets room
+       at the bottom so that nothing stays hidden behind the bar. */
+    .pp-game-page.acting { padding-bottom: 10.5rem; }
+    .pp-game-page .pp-turn {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 40;
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
+        align-items: stretch;
+        gap: 0.4rem 0.75rem;
+        padding: 0.5rem 0.75rem calc(0.5rem + env(safe-area-inset-bottom, 0px));
+        background: #0b1220;
+        border-top: 2px solid var(--pp-gold);
+        box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.55);
+    }
+    .pp-game-page .pp-turn > * { grid-column: 1 / -1; }
+    .pp-game-page .pp-turn > .pp-row { grid-column: 1; }
+    .pp-game-page .pp-turn > .pp-wager { grid-column: 2; }
+    .pp-game-page .pp-turn:not(:has(.pp-wager)) > .pp-row { grid-column: 1 / -1; }
+    .pp-game-page .pp-turn-banner { padding: 0.15rem 0.5rem; font-size: 0.9rem; }
+    .pp-game-page .pp-turn-cards { display: inline; }
+    .pp-game-page .pp-turn .pp-keys,
+    .pp-game-page .pp-turn .pp-slider,
+    .pp-game-page .pp-turn .pp-wager .pp-note:not(.warn) { display: none; }
+    .pp-game-page .pp-turn .pp-note { font-size: 0.74rem; text-align: center; }
+    .pp-game-page .pp-turn .pp-action { min-height: 2.75rem; }
+    .pp-game-page .pp-turn .pp-wager {
+        display: grid;
+        grid-template-columns: auto minmax(0, 1fr);
+        gap: 0.4rem 0.5rem;
+        align-items: center;
+    }
+    .pp-game-page .pp-turn .pp-wager > * { grid-column: 1 / -1; }
+    .pp-game-page .pp-turn .pp-wager > .pp-row:not(.pp-quick) { grid-column: 1; }
+    .pp-game-page .pp-turn .pp-wager > .pp-action { grid-column: 2; }
+    .pp-game-page .pp-turn .pp-chip-btn { min-height: 2rem; }
 }
 
 /* Tall table: a wide oval cannot hold ten seats side by side here. */
@@ -779,7 +840,7 @@
     .pp-game-page .pp-card.mini { width: 16px; height: 22px; }
     .pp-game-page .pp-board { gap: 4px; }
     .pp-game-page .pp-center { gap: 0.3rem; max-width: 50%; }
-    .pp-game-page .pp-idle,
+    .pp-game-page .pp-idle { font-size: 0.74rem; }
     /* Narrow enough to pass between the side seats; the hand history has the full text. */
     .pp-game-page .pp-hand-note {
         max-width: 9.75rem;
@@ -792,4 +853,12 @@
     }
     .pp-game-page .pp-pot-total { padding: 0.1rem 0.7rem; font-size: 0.9rem; }
     .pp-game-page .pp-keys { display: none; }
+    .pp-game-page .pp-wide-only { display: none; }
+    .pp-game-page .pp-narrow-only { display: inline; }
+    /* Phone: fold and call on one row, the bet sizes and raise below. */
+    .pp-game-page.acting { padding-bottom: 13.5rem; }
+    .pp-game-page .pp-turn { grid-template-columns: minmax(0, 1fr); padding-left: 0.5rem; padding-right: 0.5rem; }
+    .pp-game-page .pp-turn > .pp-row,
+    .pp-game-page .pp-turn > .pp-wager { grid-column: 1; }
+    .pp-game-page .pp-turn .pp-bet-input { width: 4.6rem; }
 }

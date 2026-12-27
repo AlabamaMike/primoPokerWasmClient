@@ -261,7 +261,7 @@ pub fn help_page() -> Html {
             <section>
                 <h2>{"Current limitations"}</h2>
                 <ul>
-                    <li>{"Your stack at a table is separate from your bankroll: the server does not yet take a buy-in out of your bankroll or return your stack to it when you leave."}</li>
+                    <li>{"A buy-in is taken out of your bankroll when you sit down and your stack is returned to it when you leave. Older servers keep the two separate."}</li>
                     <li>{"Player statistics appear on your profile once the server has recorded them. Leaderboards and tournaments are not available yet."}</li>
                     <li>{"There is no password reset yet."}</li>
                 </ul>

@@ -169,13 +169,25 @@ pub struct GameStateDto {
     pub small_blind_id: Option<String>,
     #[serde(default)]
     pub big_blind_id: Option<String>,
+    /// Number of the hand at this table (newer servers only).
+    #[serde(default)]
+    pub hand_number: Option<f64>,
+    /// When the turn of `current_player` runs out, in epoch milliseconds
+    /// (newer servers only; they fold the player automatically then).
+    #[serde(default)]
+    pub deadline: Option<f64>,
+    /// The smallest raise the server accepts, on top of `current_bet`.
+    #[serde(default)]
+    pub min_raise: Option<f64>,
 }
 
 impl PlayerDto {
     /// The backend marks a player whose socket closed as "disconnected" and
-    /// rejects their actions until the status is restored.
+    /// rejects their actions until the status is restored. Every other status
+    /// ("active", "waiting" for the next hand, "sitting_out", ...) is a
+    /// connected player.
     pub fn is_active(&self) -> bool {
-        self.status == "active"
+        self.status != "disconnected"
     }
 }
 
@@ -211,6 +223,18 @@ pub struct TableSnapshot {
     pub players: Vec<PlayerDto>,
     #[serde(default)]
     pub is_active: bool,
+    /// The hand in progress, as far as a lookup shows it (no hole cards).
+    #[serde(default, deserialize_with = "lenient_game")]
+    pub game_state: Option<GameStateDto>,
+    /// Present on newer servers only.
+    #[serde(default)]
+    pub hand_number: Option<f64>,
+}
+
+/// A game state that does not parse counts as no game state.
+fn lenient_game<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<GameStateDto>, D::Error> {
+    let value = Option::<Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 /// One winner named by a hand-result message.
@@ -236,6 +260,28 @@ pub struct HandResultDto {
     pub revealed: Vec<(String, Vec<CardDto>)>,
     pub pot: Option<i64>,
     pub message: Option<String>,
+    /// The pots of the hand and who was awarded what (`pots`), main pot first.
+    pub pots: Vec<PotDto>,
+    /// Uncalled bets handed back: (player id, amount).
+    pub refunds: Vec<(String, i64)>,
+    /// The final board, when the message carries it (`communityCards`).
+    pub community_cards: Vec<CardDto>,
+}
+
+/// One pot of a finished hand.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct PotDto {
+    pub amount: i64,
+    /// (player id, amount) for each player paid from this pot.
+    pub awards: Vec<(String, i64)>,
+}
+
+fn id_amounts(list: Option<&Value>) -> Vec<(String, i64)> {
+    list.and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|entry| Some((first_str(entry, ID_KEYS)?, first_number(entry, &["amount"])?)))
+        .collect()
 }
 
 fn first_str(value: &Value, keys: &[&str]) -> Option<String> {
@@ -275,6 +321,9 @@ impl HandResultDto {
     /// - shown cards in `players`/`hands`/`showdownHands`/`playerHands`:
     ///   objects with an id and `holeCards`/`cards`/`hand` as a card array;
     ///   winners that carry cards count too.
+    /// - `showdown: [{playerId, cards}]`, `pots: [{amount, awards: [{playerId,
+    ///   amount}]}]`, `refunds: [{playerId, amount}]` and `communityCards`,
+    ///   as sent by the current server's `hand_complete`.
     /// - `pot`/`totalPot`/`potAmount`, and `message`/`description`.
     /// The same fields are also looked for one level down, under `result`.
     pub fn from_payload(payload: &Value) -> HandResultDto {
@@ -316,10 +365,34 @@ impl HandResultDto {
                 }
                 result.reveal_from(winner);
             }
-            for list in ["players", "hands", "showdownHands", "playerHands", "revealedHands"] {
+            for list in ["showdown", "players", "hands", "showdownHands", "playerHands", "revealedHands"] {
                 for entry in source.get(list).and_then(Value::as_array).into_iter().flatten() {
                     result.reveal_from(entry);
                 }
+            }
+            if result.pots.is_empty() {
+                result.pots = source
+                    .get("pots")
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|pot| {
+                        Some(PotDto {
+                            amount: first_number(pot, &["amount"])?,
+                            awards: id_amounts(pot.get("awards")),
+                        })
+                    })
+                    .collect();
+            }
+            if result.refunds.is_empty() {
+                result.refunds = id_amounts(source.get("refunds"));
+            }
+            if result.community_cards.is_empty() {
+                result.community_cards = source
+                    .get("communityCards")
+                    .cloned()
+                    .and_then(|cards| serde_json::from_value(cards).ok())
+                    .unwrap_or_default();
             }
             result.pot = result.pot.or_else(|| first_number(source, &["pot", "totalPot", "potAmount"]));
             result.message = result.message.take().or_else(|| first_str(source, &["message", "description"]));
@@ -346,12 +419,10 @@ impl HandResultDto {
 
 /// Message types the table sends that the table page has no use for.
 const IGNORED_TYPES: &[&str] = &[
-    "heartbeat_ack",
     "seat_availability_update",
     "seat_availability_bulk",
     "spectator_count_update",
     "wallet_balance_update",
-    "player_stood_up",
     "leave_table_success",
     "state_sync_response",
 ];
@@ -364,6 +435,8 @@ pub enum TableEvent {
     TableState {
         players: Vec<PlayerDto>,
         game: Option<GameStateDto>,
+        /// The state names a hand number, which only newer servers do.
+        numbered: bool,
     },
     /// Reply to `request_state_sync`: the same data as `TableState`, but without the
     /// dealer and blind ids.
@@ -378,6 +451,8 @@ pub enum TableEvent {
         username: String,
         action: String,
         amount: Option<i64>,
+        /// The server acted for the player (their time ran out).
+        automatic: bool,
     },
     Chat {
         username: String,
@@ -387,13 +462,22 @@ pub enum TableEvent {
     StoodUp {
         chip_count: i64,
         seat_index: Option<i64>,
+        /// The server paid the stack back into the wallet (newer servers).
+        cashed_out: bool,
     },
+    /// Somebody's seat was given up (`player_stood_up`).
+    SeatFreed {
+        player_id: String,
+        chip_count: i64,
+    },
+    /// The table answered a heartbeat.
+    HeartbeatAck,
     Seated,
     /// A player's connection or seat changed (`player_state_transition`).
     /// The server does not always follow this with a table state.
     RosterChanged,
-    /// Our own action was accepted.
-    ActionAccepted,
+    /// Our own action was accepted; with our stack after it, when given.
+    ActionAccepted(Option<i64>),
     GameEnded(String),
     /// The server announced how a hand ended (see `HandResultDto`).
     HandResult(HandResultDto),
@@ -420,6 +504,7 @@ impl TableEvent {
         Some(match kind.as_str() {
             "connection_established" => TableEvent::Connected,
             "table_state_update" => TableEvent::TableState {
+                numbered: payload.get("handNumber").is_some(),
                 players: serde_json::from_value(
                     payload.get("players").cloned().unwrap_or(Value::Null),
                 )
@@ -456,6 +541,7 @@ impl TableEvent {
                 username: text_field("username"),
                 action: text_field("action"),
                 amount: number_field("amount"),
+                automatic: payload.get("automatic").and_then(Value::as_bool).unwrap_or(false),
             },
             "chat_message" => TableEvent::Chat {
                 username: text_field("username"),
@@ -464,9 +550,15 @@ impl TableEvent {
             "stand_up_success" => TableEvent::StoodUp {
                 chip_count: number_field("chipCount").unwrap_or(0),
                 seat_index: number_field("seatIndex"),
+                cashed_out: payload.get("cashedOut").is_some(),
             },
+            "player_stood_up" => TableEvent::SeatFreed {
+                player_id: text_field("playerId"),
+                chip_count: number_field("chipCount").unwrap_or(0),
+            },
+            "heartbeat_ack" => TableEvent::HeartbeatAck,
             "join_table_success" => TableEvent::Seated,
-            "action_success" => TableEvent::ActionAccepted,
+            "action_success" => TableEvent::ActionAccepted(number_field("newChipCount")),
             "player_state_transition" => TableEvent::RosterChanged,
             "game_ended" => TableEvent::GameEnded(text_field("message")),
             "error" => TableEvent::Error(text_field("error")),

@@ -8,7 +8,9 @@
 // to the player instead of hiding. They are documented where they are handled:
 // the `workaround_*` functions (dealing on an idle table, restarting after a
 // stalled "finished" phase, folding a hand we were never dealt into,
-// restoring our status after a reconnect), `track_chips` (the pot),
+// restoring our status after a reconnect: all for the older backend and
+// switched off by `modern`; checking for an all-in player), `track_chips`
+// (the pot),
 // `log_missing_payout` (no showdown result) and `stall_reason` (hands that
 // can no longer continue). Each says which defect it covers and why it stays
 // inert once the backend is fixed, so it can be deleted later.
@@ -34,6 +36,10 @@ use crate::types::{AppRoute, PokerError, User};
 const MAX_RECONNECTS: u32 = 5;
 const MAX_RESEAT_ATTEMPTS: u8 = 3;
 const MAX_REPAIR_ATTEMPTS: u8 = 3;
+/// Presence repairs allowed over the whole life of the page.
+const MAX_REPAIRS_TOTAL: u8 = 8;
+/// A connection whose heartbeats go unanswered this long is treated as lost.
+const HEARTBEAT_DEAD_MS: f64 = 2.5 * websocket_service::HEARTBEAT_INTERVAL_MS as f64;
 const MAX_LOG_LINES: usize = 80;
 const MAX_CHAT_LINES: usize = 100;
 pub(crate) const CHAT_MAX_LEN: usize = 200;
@@ -48,7 +54,9 @@ const FINISHED_GRACE_MS: f64 = 8000.0;
 /// How long an `error` from the table stays next to the controls at least.
 const ERROR_MIN_MS: f64 = 5000.0;
 const NO_CARDS_GRACE_MS: f64 = 1500.0;
-const HAND_NOTE_MS: f64 = 9000.0;
+const HAND_NOTE_MS: f64 = 5000.0;
+/// Seconds between table lookups while watching without a socket.
+const WATCH_POLL_TICKS: u32 = 3;
 /// How long a winner's seat stays highlighted.
 const WINNER_MS: f64 = 6000.0;
 
@@ -136,11 +144,23 @@ enum Stand {
     Joining { chips: i64, seat: Option<i64> },
 }
 
-/// Our stack and seat while we watch without a seat.
+/// Why we are watching the table without a seat.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Away {
+    /// We stood up. `cashed_out`: the server paid the stack into the wallet.
+    SatOut { cashed_out: bool },
+    /// We lost our last chips and the server gave the seat up.
+    Bust,
+    /// The server gave our seat up for another reason.
+    Removed,
+}
+
+/// Our last stack and seat while we watch without a seat.
 #[derive(Clone, Copy, PartialEq)]
 struct SatOut {
     chips: i64,
     seat: Option<i64>,
+    why: Away,
 }
 
 /// Limits for a bet or raise, as totals in front of the player this round.
@@ -179,6 +199,31 @@ pub struct GamePage {
     action_error_at: f64,
     /// A seat change is going through the REST leave and join calls.
     rest_rebuy: bool,
+    /// We are watching and a REST join to sit back down is under way.
+    rest_joining: bool,
+    /// The server names hand numbers, which only the newer backend does: it
+    /// deals, restarts and tracks presence by itself, so the workarounds for
+    /// the older backend stay off (see `tick`).
+    modern: bool,
+    /// Another connection for this player took the table over.
+    replaced: bool,
+    /// The browser reported that the network is gone.
+    offline: bool,
+    /// When the table last answered a heartbeat on this connection.
+    last_ack: Option<f64>,
+    /// Community cards of this hand already listed in the hand history.
+    board_logged: usize,
+    /// Server hand number of the last state seen.
+    hand_number: Option<i64>,
+    /// `hole_cards` have been matched to a hand by a table state.
+    cards_bound: bool,
+    /// Turn (by `turn_key`) for which `workaround_check_all_in` has acted.
+    auto_checked: String,
+    /// At least one table state has been taken in.
+    roster_known: bool,
+    repairs_total: u8,
+    /// Ticks spent watching without a socket (see `tick`).
+    watch_ticks: u32,
     /// An action was sent and the table has not answered yet.
     action_pending: bool,
 
@@ -199,6 +244,8 @@ pub struct GamePage {
     turn_since: f64,
     /// Outcome of the previous hand, shown on the table for a few seconds.
     hand_note: Option<(String, f64)>,
+    /// Password typed for a private table; sent with the join.
+    password: String,
     /// Hole cards the server has shown for other players (player id -> cards).
     revealed: HashMap<String, Vec<CardDto>>,
     /// Winners the server named for the hand just played (player id -> amount).
@@ -248,6 +295,7 @@ pub struct GamePage {
     unread_chat: u32,
     _tick: Interval,
     _keys: EventListener,
+    _network: [EventListener; 2],
 }
 
 pub enum GameMsg {
@@ -273,11 +321,15 @@ pub enum GameMsg {
     Tick,
     Key(String),
     SitOut,
-    SitIn,
     SetRebuy(String),
+    /// The browser went offline (true) or came back online (false).
+    Network(bool),
+    /// Play from this tab although another connection has the table.
+    TakeOver,
     Rebuy,
     RetryDeal,
     Bounced,
+    SetPassword(String),
     Resync,
 }
 
@@ -344,6 +396,15 @@ impl Component for GamePage {
                 }
             })
         };
+        let network = {
+            let window = web_sys::window().expect("the page runs in a browser window");
+            let offline = ctx.link().callback(|_: ()| GameMsg::Network(true));
+            let online = ctx.link().callback(|_: ()| GameMsg::Network(false));
+            [
+                EventListener::new(&window, "offline", move |_| offline.emit(())),
+                EventListener::new(&window, "online", move |_| online.emit(())),
+            ]
+        };
         let mut page = Self {
             user,
             stage: Stage::Loading,
@@ -365,6 +426,18 @@ impl Component for GamePage {
             action_error: None,
             action_error_at: 0.0,
             rest_rebuy: false,
+            rest_joining: false,
+            modern: false,
+            replaced: false,
+            offline: false,
+            last_ack: None,
+            board_logged: 0,
+            hand_number: None,
+            cards_bound: false,
+            auto_checked: String::new(),
+            roster_known: false,
+            repairs_total: 0,
+            watch_ticks: 0,
             action_pending: false,
             hands_seen: 0,
             fresh_hand: false,
@@ -377,6 +450,7 @@ impl Component for GamePage {
             turn_key: String::new(),
             turn_since: now(),
             hand_note: None,
+            password: String::new(),
             revealed: HashMap::new(),
             winners: HashMap::new(),
             winners_at: 0.0,
@@ -411,6 +485,7 @@ impl Component for GamePage {
             unread_chat: 0,
             _tick: tick,
             _keys: keys,
+            _network: network,
         };
         if page.user.is_some() {
             page.load_table(ctx);
@@ -434,11 +509,29 @@ impl Component for GamePage {
                 }
                 self.config = snapshot.config;
                 self.table_active = snapshot.is_active;
-                self.players = snapshot.players;
-                if self.my_seat().is_some() {
+                self.modern |= snapshot.hand_number.is_some();
+                let my_id = self.my_id();
+                let seated = snapshot.players.iter().any(|p| p.id == my_id);
+                if seated {
+                    // (Also when we were watching: we have a seat again,
+                    // taken from another tab or by a join that got through.)
+                    self.players = snapshot.players;
+                    self.sat_out = None;
                     self.stage = Stage::Live;
                     self.open_socket(ctx);
+                } else if self.stage == Stage::Live && (self.sat_out.is_some() || self.me().is_some()) {
+                    // No seat, at a table we were playing or watching: keep
+                    // the table on screen (`apply_state` notes a lost seat)
+                    // and follow it through lookups (see `tick`), because
+                    // the table socket is for seated players only.
+                    self.socket = None;
+                    self.connected = false;
+                    self.retry = None;
+                    self.reconnects = 0;
+                    self.error = None;
+                    self.apply_state(ctx, snapshot.players, snapshot.game_state);
                 } else {
+                    self.players = snapshot.players;
                     self.stage = Stage::BuyIn;
                 }
                 true
@@ -449,6 +542,10 @@ impl Component for GamePage {
                 true
             }
             GameMsg::Loaded(Err(error)) => {
+                if self.stage == Stage::Live && self.sat_out.is_some() {
+                    // A failed lookup while watching; the next one is soon.
+                    return false;
+                }
                 if self.stage == Stage::Live {
                     // A reload during reconnection failed; keep trying.
                     self.schedule_reconnect(ctx);
@@ -462,6 +559,10 @@ impl Component for GamePage {
             GameMsg::SetBuyIn(value) => {
                 self.buy_in = value;
                 true
+            }
+            GameMsg::SetPassword(value) => {
+                self.password = value;
+                false
             }
             GameMsg::SubmitBuyIn => {
                 let Some(config) = &self.config else { return false };
@@ -478,15 +579,32 @@ impl Component for GamePage {
                 self.stage = Stage::Joining;
                 let table_id = ctx.props().room_id.clone();
                 let link = ctx.link().clone();
+                let password = self.password.clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let result = table_service::join_table(&table_id, amount).await;
+                    let result = table_service::join_table(&table_id, amount, Some(&password)).await;
                     link.send_message(GameMsg::Joined(result.map_err(error_text)));
                 });
+                true
+            }
+            GameMsg::Joined(Err(error)) if error.contains("Already seated") => {
+                // The seat is ours already; carry on as after a join.
+                ctx.link().send_message(GameMsg::Joined(Ok(())));
+                false
+            }
+            GameMsg::Joined(Err(error)) if self.rest_joining => {
+                // Still watching; the form stays for another try.
+                self.rest_joining = false;
+                self.action_error = Some(error);
+                self.action_error_at = now();
                 true
             }
             GameMsg::Joined(Ok(())) => {
                 if std::mem::take(&mut self.rest_rebuy) {
                     self.system("You rebought and sat down again");
+                }
+                if std::mem::take(&mut self.rest_joining) {
+                    self.system("You sat down again");
+                    self.action_error = None;
                 }
                 self.stage = Stage::Live;
                 self.reseat_attempts = 0;
@@ -504,6 +622,35 @@ impl Component for GamePage {
                 true
             }
             GameMsg::Event(event) => self.handle_event(ctx, event),
+            GameMsg::Network(true) => {
+                self.offline = true;
+                if self.stage == Stage::Live && !self.leaving && !self.replaced {
+                    // Whatever the socket still claims, nothing gets through.
+                    self.socket = None;
+                    self.connected = false;
+                    self.retry = None;
+                    self.action_pending = false;
+                    self.system("You are offline. The table will reconnect when the network is back.");
+                }
+                true
+            }
+            GameMsg::Network(false) => {
+                self.offline = false;
+                if self.stage == Stage::Live && !self.leaving && !self.replaced && self.socket.is_none() {
+                    self.reconnects = 0;
+                    self.error = None;
+                    self.schedule_reconnect(ctx);
+                }
+                true
+            }
+            GameMsg::TakeOver => {
+                self.replaced = false;
+                self.reconnects = 0;
+                self.error = None;
+                self.system("Playing from this tab now");
+                self.load_table(ctx);
+                true
+            }
             GameMsg::Reconnect => {
                 self.retry = None;
                 if self.stage != Stage::Live {
@@ -577,7 +724,14 @@ impl Component for GamePage {
                 false
             }
             GameMsg::AskLeave => {
-                if self.in_live_hand() {
+                if self.replaced {
+                    // The seat is in use from another tab: just go, without
+                    // giving it up (see `abandon_seat`).
+                    if let Some(navigator) = ctx.link().navigator() {
+                        navigator.push(&AppRoute::Lobby);
+                    }
+                    false
+                } else if self.in_live_hand() {
                     self.confirm_leave = true;
                     true
                 } else {
@@ -646,25 +800,17 @@ impl Component for GamePage {
                 self.request_stand(StandReason::SitOut);
                 true
             }
-            GameMsg::SitIn => {
-                let Some(sat_out) = self.sat_out else { return false };
-                if sat_out.chips <= 0 || self.stand.is_some() {
-                    return false;
-                }
-                self.send_join(sat_out.chips, sat_out.seat);
-                true
-            }
             GameMsg::SetRebuy(value) => {
                 self.rebuy_input = value;
                 true
             }
             GameMsg::Rebuy => {
                 let Some(amount) = self.rebuy_amount() else { return false };
-                if self.stand.is_some() {
+                if self.stand.is_some() || self.rest_joining {
                     return false;
                 }
-                if let Some(sat_out) = self.sat_out {
-                    self.send_join(amount, sat_out.seat);
+                if self.sat_out.is_some() {
+                    self.rest_join(ctx, amount);
                 } else if self.can_stand() {
                     self.request_stand(StandReason::Rebuy(amount));
                 } else if self.can_rebuy_by_leaving() {
@@ -709,6 +855,9 @@ impl Component for GamePage {
             self.chat.clear();
             self.stand = None;
             self.sat_out = None;
+            self.rest_joining = false;
+            self.replaced = false;
+            self.roster_known = false;
             self.hand_open = false;
             self.fresh_hand = false;
             self.contributed.clear();
@@ -794,11 +943,34 @@ impl GamePage {
         }
     }
 
-    /// The backend rejects a call for more chips than the player has; there
-    /// is no all-in call for less.
+    /// The newer backend takes a call for less than the bet as an all-in.
+    /// The older one rejects a call for more chips than the player has
+    /// ("Insufficient chips to call"), so there the call is not offered.
     fn can_call(&self) -> bool {
         let to_call = self.to_call();
-        to_call > 0 && self.me().map_or(false, |me| me.chips >= to_call)
+        to_call > 0 && self.me().map_or(false, |me| me.chips >= to_call || (self.modern && me.chips > 0))
+    }
+
+    /// What a call costs us: the bet to match, or all we have if that is less.
+    fn call_cost(&self) -> i64 {
+        self.to_call().min(self.me().map_or(0, |me| me.chips))
+    }
+
+    /// The hand's number: the server's when it gives one, else our own count
+    /// (only when we saw the hand from its start).
+    fn hand_label(&self) -> Option<String> {
+        match self.game.as_ref().and_then(|g| g.hand_number) {
+            Some(number) => Some(format!("Hand {}", number as i64)),
+            None if self.pot_complete && self.hands_seen > 0 => Some(format!("Hand {}", self.hands_seen)),
+            None => None,
+        }
+    }
+
+    /// Seconds the player to act has left, when the server runs a turn timer.
+    fn turn_seconds_left(&self) -> Option<i64> {
+        let deadline = self.betting_game()?.deadline?;
+        let time_bank = self.config.as_ref().map_or(30, |c| c.time_bank).max(1);
+        Some((((deadline - now()) / 1000.0).ceil() as i64).clamp(0, time_bank))
     }
 
     /// Limits for a bet or raise, or `None` when neither is possible.
@@ -810,12 +982,13 @@ impl GamePage {
         let game = self.betting_game()?;
         let me = self.me()?;
         let big_blind = self.config.as_ref().map_or(1, |c| c.big_blind).max(1);
+        let step = game.min_raise.map_or(big_blind, |raise| (raise as i64).max(1));
         let max = me.current_bet + me.chips;
         if me.chips <= 0 || max <= game.current_bet {
             return None;
         }
         Some(Wager {
-            min: (game.current_bet + big_blind).min(max),
+            min: (game.current_bet + step).min(max),
             max,
             my_bet: me.current_bet,
             opening: game.current_bet == 0,
@@ -850,8 +1023,33 @@ impl GamePage {
         self.connected
             && match &self.game {
                 None => true,
-                Some(game) => me.is_folded || game.phase == "showdown",
+                Some(game) => {
+                    me.is_folded || game.phase == "showdown" || (self.modern && game.phase == "finished")
+                }
             }
+    }
+
+    /// Sit down from the watching state through the REST join, which is the
+    /// one way that works on every backend (on the newer one standing up
+    /// cashes the stack out, so sitting down is a new, wallet-funded buy-in).
+    fn rest_join(&mut self, ctx: &Context<Self>, amount: i64) {
+        self.rest_joining = true;
+        self.action_error = None;
+        let table_id = ctx.props().room_id.clone();
+        let link = ctx.link().clone();
+        let password = self.password.clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = table_service::join_table(&table_id, amount, Some(&password)).await;
+            link.send_message(GameMsg::Joined(result.map_err(error_text)));
+        });
+    }
+
+    /// The buy-in to offer someone who stood up with `chips`.
+    fn buy_in_for(&self, chips: i64) -> i64 {
+        match &self.config {
+            Some(config) => chips.clamp(config.min_buy_in, config.max_buy_in.max(config.min_buy_in)),
+            None => chips,
+        }
     }
 
     /// A broke player whom the server will not let stand up, at a table with
@@ -881,10 +1079,11 @@ impl GamePage {
         self.connected = false;
         let table_id = ctx.props().room_id.clone();
         let link = ctx.link().clone();
+        let password = self.password.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let _ = table_service::leave_table(&table_id).await;
             drop(socket);
-            let result = table_service::join_table(&table_id, amount).await;
+            let result = table_service::join_table(&table_id, amount, Some(&password)).await;
             link.send_message(GameMsg::Joined(result.map_err(error_text)));
         });
     }
@@ -938,6 +1137,7 @@ impl GamePage {
         self.connected = false;
         self.socket = None;
         self.synced_at = None;
+        self.last_ack = None;
         self.repairing = false;
         self.repair_timer = None;
         match TableSocket::connect(
@@ -996,7 +1196,9 @@ impl GamePage {
     /// Give up our seat without waiting for the answer (the page is going
     /// away). Folds first when the table is waiting on us.
     fn abandon_seat(&mut self, table_id: &str) {
-        if self.stage != Stage::Live || self.leaving {
+        // (When another tab has taken the table over, the seat is in use
+        // there and must not be given up from here.)
+        if self.stage != Stage::Live || self.leaving || self.replaced {
             return;
         }
         if self.is_my_turn() && self.connected {
@@ -1054,7 +1256,6 @@ impl GamePage {
                 let reconnected = self.reconnects > 0 || self.hand_open;
                 self.connected = true;
                 self.reconnects = 0;
-                self.repair_attempts = 0;
                 self.error = None;
                 if reconnected {
                     // Hands may have come and gone while we were away.
@@ -1071,8 +1272,22 @@ impl GamePage {
                     socket.send("request_state_sync", json!({ "playerId": self.my_id() }));
                 }
             }
-            TableEvent::TableState { players, game } => self.apply_state(ctx, players, game),
-            TableEvent::Synced { players, mut game } => {
+            TableEvent::TableState { players, game, numbered } => {
+                self.modern |= numbered;
+                self.apply_state(ctx, players, game);
+            }
+            TableEvent::HeartbeatAck => {
+                self.last_ack = Some(now());
+                return false;
+            }
+            TableEvent::SeatFreed { .. } => {
+                // The table state that follows says who is left.
+                self.resync_wanted = true;
+                return false;
+            }
+            TableEvent::Synced { players, mut game, .. } => {
+                // (The older backend puts a `handNumber` in this reply too,
+                // though nowhere else, so it says nothing about `modern`.)
                 self.synced_at = Some(now());
                 // The sync reply leaves out who has the button and the blinds.
                 if let (Some(new), Some(old)) = (&mut game, &self.game) {
@@ -1087,15 +1302,25 @@ impl GamePage {
             TableEvent::GameStarted => {
                 self.finish_hand();
                 self.hole_cards.clear();
+                self.cards_bound = false;
                 self.revealed.clear();
-                // `winners` stays: the next hand can start within a second,
-                // and `tick` clears the highlight after `WINNER_MS`.
+                // The last hand's result belongs to the last hand.
+                self.winners.clear();
+                self.hand_note = None;
+                self.board_logged = 0;
                 self.fresh_hand = true;
             }
-            TableEvent::HoleCards(cards) => self.hole_cards = cards,
-            TableEvent::PlayerActed { player_id, username, action, amount } => {
+            TableEvent::HoleCards(cards) => {
+                self.hole_cards = cards;
+                // The next table state says which hand they belong to.
+                self.cards_bound = false;
+            }
+            TableEvent::PlayerActed { player_id, username, action, amount, automatic } => {
                 self.actions_seen += 1;
-                let text = self.describe_action(&player_id, &action, amount.unwrap_or(0));
+                let mut text = self.describe_action(&player_id, &action, amount.unwrap_or(0));
+                if automatic {
+                    text.push_str(" (time ran out)");
+                }
                 if action == "fold" {
                     // The next hand can start before another state arrives.
                     if let Some(player) = self.players.iter_mut().find(|p| p.id == player_id) {
@@ -1120,18 +1345,30 @@ impl GamePage {
                     self.chat.drain(..overflow);
                 }
             }
-            TableEvent::StoodUp { chip_count, seat_index } => match self.stand.take() {
-                Some(Stand::Leaving(StandReason::Redeal)) => self.send_join(chip_count, seat_index),
-                Some(Stand::Leaving(StandReason::Rebuy(amount))) => {
-                    self.system(format!("You rebought for {}", money(amount)));
-                    self.send_join(amount, seat_index);
+            TableEvent::StoodUp { chip_count, seat_index, cashed_out } => {
+                let seat = seat_index.or_else(|| self.my_seat());
+                let away = SatOut { chips: chip_count, seat, why: Away::SatOut { cashed_out } };
+                match self.stand.take() {
+                    Some(Stand::Leaving(StandReason::Redeal)) => self.send_join(chip_count, seat_index),
+                    Some(Stand::Leaving(StandReason::Rebuy(amount))) => {
+                        self.system(format!("You rebought for {}", money(amount)));
+                        // If the join fails we are left watching, with the form.
+                        self.sat_out = Some(away);
+                        self.hole_cards.clear();
+                        self.rest_join(ctx, amount);
+                    }
+                    _ => {
+                        self.sat_out = Some(away);
+                        self.rebuy_input = self.buy_in_for(chip_count).to_string();
+                        self.hole_cards.clear();
+                        self.system(if cashed_out {
+                            format!("You stood up; {} went back to your wallet", money(chip_count))
+                        } else {
+                            "You are sitting out".to_string()
+                        });
+                    }
                 }
-                _ => {
-                    self.sat_out = Some(SatOut { chips: chip_count, seat: seat_index });
-                    self.hole_cards.clear();
-                    self.system("You are sitting out");
-                }
-            },
+            }
             TableEvent::Seated => {
                 if self.sat_out.take().is_some() {
                     self.system("You sat back down");
@@ -1142,7 +1379,13 @@ impl GamePage {
                 self.resync_wanted = true;
                 return false;
             }
-            TableEvent::ActionAccepted => {
+            TableEvent::ActionAccepted(chips) => {
+                // The hand can end on this action with no table state in
+                // between, so take our new stack from here.
+                let my_id = self.my_id();
+                if let (Some(chips), Some(me)) = (chips, self.players.iter_mut().find(|p| p.id == my_id)) {
+                    me.chips = chips;
+                }
                 self.action_error = None;
                 self.restart_fold_sent = false;
             }
@@ -1169,7 +1412,8 @@ impl GamePage {
                     }
                     Some(Stand::Joining { chips, .. }) => {
                         // We are standing with our chips; offer to sit again.
-                        self.sat_out = Some(SatOut { chips, seat: None });
+                        self.sat_out = Some(SatOut { chips, seat: None, why: Away::SatOut { cashed_out: false } });
+                        self.rebuy_input = self.buy_in_for(chips).to_string();
                     }
                     _ => {}
                 }
@@ -1184,13 +1428,28 @@ impl GamePage {
                 self.action_error = Some(error);
                 self.action_error_at = now();
             }
-            TableEvent::Closed(_, _) => {
+            TableEvent::Closed(_, reason) => {
                 self.connected = false;
                 self.socket = None;
                 self.action_pending = false;
                 self.stand = None;
                 if self.leaving {
                     return false;
+                }
+                if self.sat_out.is_some() {
+                    // Watching: the server closes the socket of a player
+                    // without a seat ("Seat expired"). Lookups take over.
+                    return true;
+                }
+                if reason.eq_ignore_ascii_case("reconnected") {
+                    // The server closes a player's connection with this
+                    // reason when the same player connects to the table
+                    // again: another tab or device has it now. Reconnecting
+                    // would only take it back and start a tug of war.
+                    self.replaced = true;
+                    self.retry = None;
+                    self.system("This table was opened in another tab or device");
+                    return true;
                 }
                 // Reload the table: that either reconnects us or, if the seat
                 // is gone, returns to the buy-in step.
@@ -1205,12 +1464,19 @@ impl GamePage {
         let player = self.players.iter().find(|p| p.id == player_id);
         let in_front = player.map_or(0, |p| p.current_bet);
         let table_bet = self.game.as_ref().map_or(0, |g| g.current_bet);
+        // (The player's stack here is still the one from before the action.)
+        let stack = player.map(|p| p.chips);
+        let all_in = |put_in: i64| if stack.map_or(false, |stack| stack > 0 && put_in >= stack) { " (all in)" } else { "" };
         match action {
             "fold" => "folds".to_string(),
             "check" => "checks".to_string(),
-            "call" => format!("calls {}", money((table_bet - in_front).max(0))),
-            "bet" | "raise" if table_bet == 0 => format!("bets {}", money(amount)),
-            "bet" | "raise" => format!("raises to {}", money(in_front + amount)),
+            "call" => {
+                let owed = (table_bet - in_front).max(0);
+                let cost = stack.filter(|stack| *stack > 0).map_or(owed, |stack| owed.min(stack));
+                format!("calls {}{}", money(cost), all_in(owed))
+            }
+            "bet" | "raise" if table_bet == 0 => format!("bets {}{}", money(amount), all_in(amount)),
+            "bet" | "raise" => format!("raises to {}{}", money(in_front + amount), all_in(amount)),
             other => other.to_string(),
         }
     }
@@ -1220,10 +1486,36 @@ impl GamePage {
         let was_my_turn = self.is_my_turn();
         let was_seated = self.me().is_some();
         let previous_turn = self.betting_game().and_then(|g| g.current_player.clone());
+        let was_broke = self.me().map_or(false, |me| me.chips <= 0);
+        let old_seat = self.my_seat();
 
+        self.note_roster_changes(&players);
         self.players = players;
         self.game = game;
         self.action_pending = false;
+
+        // Hole cards belong to one hand: drop cards that were matched to an
+        // earlier hand, or that we cannot hold because we are waiting for
+        // the next one.
+        let hand_number = self.game.as_ref().and_then(|g| g.hand_number).map(|n| n as i64);
+        if self.game.is_some() {
+            if hand_number != self.hand_number && self.cards_bound {
+                self.hole_cards.clear();
+                // If we were dealt into this hand, the sync brings our cards.
+                self.resync_wanted = true;
+            }
+            self.cards_bound = true;
+        }
+        if hand_number != self.hand_number {
+            self.hand_number = hand_number;
+            if self.winners_at + 1000.0 < now() {
+                // A new hand that began without a `game_started` we saw.
+                self.winners.clear();
+            }
+        }
+        if self.me().map_or(false, |me| me.status == "waiting") {
+            self.hole_cards.clear();
+        }
         // Hole cards on the players themselves: other players' are a
         // showdown reveal, our own arrive this way on newer servers.
         let my_id = self.my_id();
@@ -1239,8 +1531,8 @@ impl GamePage {
         self.track_chips();
 
         let phase = self.game.as_ref().map(|g| g.phase.clone()).unwrap_or_default();
+        self.log_board();
         if phase != self.last_phase {
-            self.announce_phase(&phase);
             self.restart_requested = false;
             self.finished_since = matches!(phase.as_str(), "showdown" | "finished").then(now);
             self.last_phase = phase;
@@ -1254,19 +1546,29 @@ impl GamePage {
             Some(me) => {
                 if !me.is_active() && self.connected {
                     self.workaround_restore_presence(ctx);
+                } else if me.is_active() && !self.repairing {
+                    self.repair_attempts = 0;
                 }
             }
-            None if self.stand.is_none() && self.sat_out.is_none() && !self.leaving => {
-                // We are connected but no longer seated.
+            None if self.stand.is_none() && self.sat_out.is_none() && !self.leaving && was_seated => {
+                // The server gave our seat up. Keep watching: the board and
+                // the result of the hand stay on screen, and the controls
+                // offer a new buy-in.
+                let why = if was_broke { Away::Bust } else { Away::Removed };
+                self.sat_out = Some(SatOut { chips: 0, seat: old_seat, why });
+                self.hole_cards.clear();
+                self.system(if was_broke {
+                    "You are out of chips and the server gave up your seat"
+                } else {
+                    "The server gave up your seat"
+                });
+            }
+            None if self.stand.is_none() && self.sat_out.is_none() && !self.leaving && !self.rest_joining => {
+                // Connected without ever having had a seat here.
                 self.stage = Stage::BuyIn;
                 self.socket = None;
                 self.connected = false;
                 self.hole_cards.clear();
-                if was_seated {
-                    self.error = Some(
-                        "You are no longer seated at this table. The server gives a seat up about 30 seconds after its player disconnects.".to_string(),
-                    );
-                }
             }
             None => {}
         }
@@ -1368,11 +1670,7 @@ impl GamePage {
             if let (Some(sb), Some(bb)) = (name(&game.small_blind_id), name(&game.big_blind_id)) {
                 parts.push(format!("blinds {} and {}", sb, bb));
             }
-            let text = if self.pot_complete {
-                format!("Hand {}", self.hands_seen)
-            } else {
-                "Hand in progress".to_string()
-            };
+            let text = self.hand_label().unwrap_or_else(|| "Hand in progress".to_string());
             let text = if parts.is_empty() { text } else { format!("{}: {}", text, parts.join(", ")) };
             self.push_log(LogKind::Hand, "", text);
             if self.pot_complete {
@@ -1393,24 +1691,61 @@ impl GamePage {
         }
     }
 
-    /// Log a street change.
-    fn announce_phase(&mut self, phase: &str) {
-        let Some(game) = &self.game else { return };
-        let cards = &game.community_cards;
-        let shown = |range: std::ops::Range<usize>| {
-            cards
-                .get(range)
-                .map(|cards| cards.iter().map(CardDto::short).collect::<Vec<_>>().join(" "))
-                .unwrap_or_default()
+    /// List community cards in the hand history as they appear. Counting
+    /// cards rather than following the phase also covers boards that are
+    /// run out in one go when everyone is all in.
+    fn log_board(&mut self) {
+        let cards = match &self.game {
+            Some(game) => game.community_cards.clone(),
+            None => {
+                self.board_logged = 0;
+                return;
+            }
         };
-        let text = match phase {
-            "flop" if cards.len() >= 3 => format!("Flop: {}", shown(0..3)),
-            "turn" if cards.len() >= 4 => format!("Turn: {}", shown(3..4)),
-            "river" if cards.len() >= 5 => format!("River: {}", shown(4..5)),
-            _ => return,
-        };
-        self.announce = text.clone();
-        self.system(text);
+        if cards.len() < self.board_logged {
+            // A new hand's (shorter) board.
+            self.board_logged = 0;
+        }
+        let short = |cards: &[CardDto]| cards.iter().map(CardDto::short).collect::<Vec<_>>().join(" ");
+        for (name, start, end) in [("Flop", 0, 3), ("Turn", 3, 4), ("River", 4, 5)] {
+            if self.board_logged == start && cards.len() >= end {
+                let text = format!("{}: {}", name, short(&cards[start..end]));
+                self.board_logged = end;
+                self.announce = text.clone();
+                self.system(text);
+            }
+        }
+    }
+
+    /// Say in the hand history who came, went, dropped out or came back,
+    /// by comparing the new list of players with the one on screen.
+    fn note_roster_changes(&mut self, players: &[PlayerDto]) {
+        if !std::mem::replace(&mut self.roster_known, true) {
+            return;
+        }
+        let my_id = self.my_id();
+        let mut lines = Vec::new();
+        for old in self.players.iter().filter(|old| old.id != my_id) {
+            match players.iter().find(|p| p.id == old.id) {
+                None if old.chips <= 0 => lines.push(format!("{} is out of chips and left the table", old.username)),
+                None => lines.push(format!("{} left the table", old.username)),
+                Some(new) if old.is_active() && !new.is_active() => {
+                    lines.push(format!("{} disconnected", old.username))
+                }
+                Some(new) if !old.is_active() && new.is_active() => {
+                    lines.push(format!("{} reconnected", old.username))
+                }
+                Some(_) => {}
+            }
+        }
+        for new in players.iter().filter(|p| p.id != my_id) {
+            if !self.players.iter().any(|old| old.id == new.id) {
+                lines.push(format!("{} sat down", new.username));
+            }
+        }
+        for line in lines {
+            self.system(line);
+        }
     }
 
     /// Close the books on the current hand, once.
@@ -1462,6 +1797,32 @@ impl GamePage {
                 self.revealed.insert(id.clone(), cards.clone());
             }
         }
+        // The final board: when everyone is all in the server runs it out
+        // inside this message, with no table state per street.
+        if let Some(game) = &mut self.game {
+            if result.community_cards.len() > game.community_cards.len() {
+                game.community_cards = result.community_cards.clone();
+            }
+            if !result.winners.is_empty() {
+                // The hand is over now, not when the next table state says
+                // so a moment later: nobody is to act any more.
+                game.phase = "finished".to_string();
+                game.current_player = None;
+                game.deadline = None;
+            }
+        }
+        self.log_board();
+        let board: Vec<CardDto> = self.game.as_ref().map(|g| g.community_cards.clone()).unwrap_or_default();
+        let holdem = self.config.as_ref().map_or(true, |c| c.game_type == "texas_holdem");
+        let shown_hand = |id: &str| {
+            let cards = result.revealed.iter().find(|(shown, _)| shown == id).map(|(_, cards)| cards)?;
+            if !holdem || board.len() < 3 {
+                return None;
+            }
+            let mut all = cards.clone();
+            all.extend(board.iter().cloned());
+            hand_rank::describe(&all)
+        };
         let mut lines: Vec<String> = result
             .winners
             .iter()
@@ -1475,7 +1836,7 @@ impl GamePage {
                     Some(amount) => format!("{} wins {}", name, money(amount)),
                     None => format!("{} wins the hand", name),
                 };
-                if let Some(hand) = &winner.hand {
+                if let Some(hand) = winner.hand.clone().or_else(|| shown_hand(&winner.player_id)) {
                     line.push_str(&format!(" with {}", hand));
                 }
                 line
@@ -1512,6 +1873,92 @@ impl GamePage {
         self.announce = note.clone();
         self.hand_note = Some((note.clone(), now()));
         self.system(note);
+        self.log_pots(&result);
+        self.note_own_bust(&result);
+    }
+
+    /// The server gives up the seat of a player who lost their last chips
+    /// as soon as the hand ends, and from then on sends that player nothing
+    /// more: no table state, no notice. So work it out from the result: we
+    /// had no chips left and were paid nothing. From here the table is
+    /// followed through lookups (see `tick`), and the controls offer a new
+    /// buy-in.
+    fn note_own_bust(&mut self, result: &HandResultDto) {
+        let my_id = self.my_id();
+        let Some(me) = self.me() else { return };
+        let paid: i64 = result
+            .winners
+            .iter()
+            .filter(|winner| winner.player_id == my_id)
+            .filter_map(|winner| winner.amount)
+            .chain(result.refunds.iter().filter(|(id, _)| *id == my_id).map(|(_, amount)| *amount))
+            .sum();
+        if !self.modern || me.chips > 0 || paid > 0 || result.winners.is_empty() || self.sat_out.is_some() {
+            return;
+        }
+        let seat = Some(me.position);
+        // Show the stacks as the result leaves them.
+        for player in &mut self.players {
+            let won: i64 = result
+                .winners
+                .iter()
+                .filter(|winner| winner.player_id == player.id)
+                .filter_map(|winner| winner.amount)
+                .chain(result.refunds.iter().filter(|(id, _)| *id == player.id).map(|(_, amount)| *amount))
+                .sum();
+            player.chips += won;
+            player.current_bet = 0;
+        }
+        self.players.retain(|player| player.id != my_id);
+        self.last_chips = self.players.iter().map(|p| (p.id.clone(), p.chips)).collect();
+        self.sat_out = Some(SatOut { chips: 0, seat, why: Away::Bust });
+        self.rebuy_input = self.buy_in_for(0).to_string();
+        self.socket = None;
+        self.connected = false;
+        self.finish_hand();
+        self.system("You are out of chips and the server gave up your seat");
+        self.announce = "You are out of chips.".to_string();
+    }
+
+    /// Hand-history lines for what a single "X wins" line does not say:
+    /// each pot when there are side pots, the hands shown by players who
+    /// did not win, and uncalled bets handed back.
+    fn log_pots(&mut self, result: &HandResultDto) {
+        let name = |page: &Self, id: &str| page.player_name(id).unwrap_or_else(|| "A player".to_string());
+        if result.pots.len() > 1 {
+            for (index, pot) in result.pots.iter().enumerate() {
+                let label = if index == 0 { "Main pot".to_string() } else { format!("Side pot {}", index) };
+                let awards: Vec<String> = pot
+                    .awards
+                    .iter()
+                    .map(|(id, amount)| format!("{} {}", name(self, id), money(*amount)))
+                    .collect();
+                let text = if awards.is_empty() {
+                    format!("{} {}", label, money(pot.amount))
+                } else {
+                    format!("{} {}: {}", label, money(pot.amount), awards.join(", "))
+                };
+                self.system(text);
+            }
+        }
+        let board: Vec<CardDto> = self.game.as_ref().map(|g| g.community_cards.clone()).unwrap_or_default();
+        for (id, cards) in &result.revealed {
+            if result.winners.iter().any(|winner| winner.player_id == *id) {
+                continue;
+            }
+            let shown = cards.iter().map(CardDto::short).collect::<Vec<_>>().join(" ");
+            let mut all = cards.clone();
+            all.extend(board.iter().cloned());
+            let text = match hand_rank::describe(&all).filter(|_| board.len() >= 3) {
+                Some(hand) => format!("{} shows {} ({})", name(self, id), shown, hand),
+                None => format!("{} shows {}", name(self, id), shown),
+            };
+            self.system(text);
+        }
+        for (id, amount) in &result.refunds {
+            let text = format!("{} gets an uncalled {} back", name(self, id), money(*amount));
+            self.system(text);
+        }
     }
 
     /// Spot the server paying out: a stack that grew between two states.
@@ -1555,25 +2002,54 @@ impl GamePage {
     /// 'disconnected'"). The server keeps the status "disconnected" after a
     /// reconnect and then rejects the player's actions ("Player not active
     /// in game"). See `websocket_service::bounce_presence` for how the status
-    /// is restored. A backend that restores it on reconnect never reports us
-    /// as disconnected while we are connected, so this never runs.
+    /// is restored. Only for the older backend (see the guard below).
     fn workaround_restore_presence(&mut self, ctx: &Context<Self>) {
-        if self.repairing || self.repair_attempts >= MAX_REPAIR_ATTEMPTS || self.socket.is_none() {
+        // Never on the newer backend: there a second connection closes the
+        // first, so the repair itself would disconnect us. `repair_attempts`
+        // starts again only once the table has shown us as present, and
+        // `repairs_total` bounds the repairs of one page for good, so this
+        // cannot loop whatever the server answers.
+        if self.modern
+            || self.repairing
+            || self.repair_attempts >= MAX_REPAIR_ATTEMPTS
+            || self.repairs_total >= MAX_REPAIRS_TOTAL
+            || self.socket.is_none()
+        {
             return;
         }
         note_workaround("restore_presence");
         self.repairing = true;
         self.repair_attempts += 1;
+        self.repairs_total += 1;
         websocket_service::bounce_presence(&ctx.props().room_id, ctx.link().callback(|_| GameMsg::Bounced));
     }
 
     /// Once a second: keep the turn clock moving and run the backend
     /// workarounds that depend on time passing.
-    fn tick(&mut self, _ctx: &Context<Self>) -> bool {
+    fn tick(&mut self, ctx: &Context<Self>) -> bool {
         if self.stage != Stage::Live {
             return false;
         }
         let now = now();
+        if self.sat_out.is_some() && self.socket.is_none() && !self.rest_joining && !self.leaving && !self.replaced {
+            // Watching without a seat: the table socket is closed to us, so
+            // look the table up every few seconds instead.
+            self.watch_ticks += 1;
+            if self.watch_ticks % WATCH_POLL_TICKS == 0 {
+                self.load_table(ctx);
+            }
+        }
+        if self.connected && !self.leaving && self.last_ack.map_or(false, |at| now - at > HEARTBEAT_DEAD_MS) {
+            // The table used to answer our heartbeats and has stopped:
+            // the connection is dead although the browser has not said so.
+            self.socket = None;
+            self.connected = false;
+            self.action_pending = false;
+            self.stand = None;
+            self.system("Connection to the table lost; reconnecting");
+            self.schedule_reconnect(ctx);
+            return true;
+        }
         let mut redraw = self.betting_game().is_some() || self.game.is_none() || self.finished_since.is_some();
         if self.hand_note.as_ref().map_or(false, |(_, since)| now - since > HAND_NOTE_MS) {
             self.hand_note = None;
@@ -1595,6 +2071,15 @@ impl GamePage {
             return redraw;
         }
         let Some(me) = self.me().cloned() else { return redraw };
+        if self.workaround_check_all_in(&me) {
+            return true;
+        }
+        if self.modern {
+            // The newer backend deals, restarts and keeps players who sat
+            // down mid-hand out of the betting by itself; the workarounds
+            // below are for the older one and would only get in its way.
+            return redraw;
+        }
         let acted = match &self.game {
             None => self.workaround_deal_idle_table(&me, now),
             Some(game) if !game.is_betting_round() => {
@@ -1607,6 +2092,29 @@ impl GamePage {
             }
         };
         redraw || acted
+    }
+
+    /// BACKEND WORKAROUND ("an all-in player is still asked to act").
+    ///
+    /// A player with no chips left has nothing to decide, but the server
+    /// puts them in the betting order anyway and waits for a check on every
+    /// street. Send that check for them, once per turn. A backend that skips
+    /// all-in players never makes it our turn with an empty stack, so this
+    /// never runs there.
+    fn workaround_check_all_in(&mut self, me: &PlayerDto) -> bool {
+        if !self.is_my_turn()
+            || me.chips > 0
+            || self.to_call() > 0
+            || self.hole_cards.is_empty()
+            || self.action_pending
+            || self.auto_checked == self.turn_key
+        {
+            return false;
+        }
+        note_workaround("check_all_in");
+        self.auto_checked = self.turn_key.clone();
+        self.send_action("check", None);
+        true
     }
 
     /// BACKEND WORKAROUND (brief defect 1, "a hand is only dealt when someone
