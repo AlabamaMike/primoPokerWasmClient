@@ -199,3 +199,16 @@ generic 500 once roughly 50,000 chips have been added in a day.
 The client also runs against older builds of the backend that lack the lobby
 listing, friends and profiles: the lobby then shows the tables this browser
 has created or joined, and the display name is kept in the browser.
+
+## Deployment
+
+`.github/workflows/deploy-pages.yml` builds the client and publishes it to the
+Cloudflare Pages project `primo-poker-client` on every push to `main` (and on
+demand from the Actions tab). It needs two repository secrets:
+
+- `CLOUDFLARE_API_TOKEN`: a token with Account > Cloudflare Pages > Edit
+- `CLOUDFLARE_ACCOUNT_ID`: the account that owns the Pages project
+
+The build talks to the staging backend unless the repository variable
+`PRIMO_API_URL` is set. `_redirects` makes deep links such as
+`/tournaments/<id>` load the app on Pages.
