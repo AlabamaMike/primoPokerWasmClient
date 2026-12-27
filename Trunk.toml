@@ -1,17 +1,14 @@
 [build]
 target = "index.html"
-dist = "dist" 
+dist = "dist"
 public_url = "/"
+
+[watch]
+# index.html copies `styles/` and `assets/` into dist with
+# <link data-trunk rel="copy-dir">, so they are watched here too.
+watch = ["src", "styles", "assets", "index.html", "Cargo.toml"]
 
 [serve]
 addresses = ["127.0.0.1"]
 port = 8080
-open = true
-
-# Enable file watching for hot reload
-watch = ["src", "styles", "index.html", "assets"]
-
-# Copy assets directory to dist
-[[assets]]
-src = "assets"
-dest = "assets"
+open = false

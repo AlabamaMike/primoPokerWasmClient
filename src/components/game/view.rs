@@ -1,0 +1,810 @@
+// Rendering for the table page. All styles live in `styles/game.css`, scoped
+// under `.pp-game-page`.
+use web_sys::HtmlInputElement;
+use yew::prelude::*;
+use yew_router::prelude::*;
+
+use super::{
+    hand_rank, money, now, GameMsg, GamePage, LogKind, Stage, Stand, StandReason, Wager, CHAT_MAX_LEN,
+    FINISHED_GRACE_MS, MAX_REPAIR_ATTEMPTS, MAX_RESEAT_ATTEMPTS,
+};
+use crate::services::protocol::{CardDto, PlayerDto};
+use crate::types::AppRoute;
+
+fn card_face(card: &CardDto, class: &'static str) -> Html {
+    let classes = classes!("pp-card", class, if card.is_red() { "red" } else { "black" });
+    html! {
+        <div class={classes} role="img" aria-label={card.spoken()}>
+            <span class="pp-card-rank" aria-hidden="true">{&card.rank}</span>
+            <span class="pp-card-suit" aria-hidden="true">{card.suit_symbol()}</span>
+        </div>
+    }
+}
+
+fn card_back(class: &'static str) -> Html {
+    html! { <div class={classes!("pp-card", "back", class)} aria-hidden="true"></div> }
+}
+
+fn clock(seconds: i64) -> String {
+    format!("{}:{:02}", seconds / 60, seconds % 60)
+}
+
+fn input_value(event: &InputEvent) -> String {
+    event.target_unchecked_into::<HtmlInputElement>().value()
+}
+
+/// Where a seat sits, as percentages of the table area: (left, top) for the
+/// wide table and for the tall table used on narrow screens. `offset` counts
+/// seats clockwise from our own, which is always bottom centre.
+fn seat_position(offset: i64, count: i64) -> (f64, f64, f64, f64) {
+    let angle = std::f64::consts::FRAC_PI_2 + offset as f64 * std::f64::consts::TAU / count as f64;
+    let (sin, cos) = angle.sin_cos();
+    (50.0 + 45.5 * cos, 50.0 + 42.0 * sin, 50.0 + 39.5 * cos, 50.0 + 44.0 * sin)
+}
+
+impl GamePage {
+    pub(super) fn view_page(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        html! {
+            <div class="pp-game-page">
+                { self.view_header(ctx) }
+                if let Some(error) = &self.error {
+                    <div class="pp-error" role="alert">
+                        <span>{error}</span>
+                        <button type="button" onclick={link.callback(|_| GameMsg::DismissError)} aria-label="Dismiss this message">{"×"}</button>
+                    </div>
+                }
+                {
+                    match &self.stage {
+                        Stage::Loading => html! { <div class="pp-notice" role="status">{"Loading table..."}</div> },
+                        Stage::NotFound => html! {
+                            <div class="pp-notice">
+                                <h2>{"Table not found"}</h2>
+                                <p>{"No table exists with this ID. It may have been closed."}</p>
+                                <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn">{"Back to lobby"}</Link<AppRoute>>
+                            </div>
+                        },
+                        Stage::Failed(error) => html! {
+                            <div class="pp-notice">
+                                <h2>{"Could not load the table"}</h2>
+                                <p>{error}</p>
+                                <div class="pp-notice-actions">
+                                    <button type="button" class="pp-btn" onclick={link.callback(|_| GameMsg::Reconnect)}>{"Try again"}</button>
+                                    <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle">{"Back to lobby"}</Link<AppRoute>>
+                                </div>
+                            </div>
+                        },
+                        Stage::BuyIn | Stage::Joining => self.view_buy_in(ctx),
+                        Stage::Live => self.view_table(ctx),
+                    }
+                }
+                if self.confirm_leave {
+                    { self.view_leave_dialog(ctx) }
+                }
+                <div class="pp-sr" role="status" aria-live="polite" aria-atomic="true">{&self.announce}</div>
+            </div>
+        }
+    }
+
+    fn view_header(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let title = self
+            .config
+            .as_ref()
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| "Poker table".to_string());
+        let live = self.stage == Stage::Live;
+        html! {
+            <header class="pp-header">
+                <div class="pp-header-main">
+                    <h1 class="pp-title">{title}</h1>
+                    <div class="pp-meta">
+                        if let Some(config) = &self.config {
+                            <span>{format!("Blinds {}/{}", money(config.small_blind), money(config.big_blind))}</span>
+                            <span>{format!("{} of {} seats taken", self.players.len(), config.max_players)}</span>
+                        }
+                        if live {
+                            <span class={classes!("pp-conn", if self.connected { "on" } else { "off" })} role="status">
+                                { if self.connected { "● Connected" } else { "○ Reconnecting..." } }
+                            </span>
+                        }
+                    </div>
+                </div>
+                <div class="pp-table-id">
+                    <label for="pp-table-id-field">{"Table ID (share to invite)"}</label>
+                    <input id="pp-table-id-field" readonly=true value={ctx.props().room_id.clone()}
+                        onclick={Callback::from(|e: MouseEvent| {
+                            e.target_unchecked_into::<HtmlInputElement>().select();
+                        })} />
+                </div>
+                <button type="button" class="pp-btn subtle pp-leave" onclick={link.callback(|_| GameMsg::AskLeave)} disabled={self.leaving}>
+                    { if self.leaving { "Leaving..." } else if live { "Leave table" } else { "Back to lobby" } }
+                </button>
+            </header>
+        }
+    }
+
+    fn view_buy_in(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let Some(config) = &self.config else { return html! {} };
+        let joining = self.stage == Stage::Joining;
+        let full = self.players.len() >= config.max_players as usize;
+        let on_submit = link.callback(|e: SubmitEvent| {
+            e.prevent_default();
+            GameMsg::SubmitBuyIn
+        });
+        html! {
+            <div class="pp-notice">
+                <h2>{ if full { "This table is full" } else { "Take a seat" } }</h2>
+                <p>{format!("{} of {} seats taken", self.players.len(), config.max_players)}</p>
+                if full {
+                    <p>{"A seat opens when a player leaves."}</p>
+                    <div class="pp-notice-actions">
+                        <button type="button" class="pp-btn" onclick={link.callback(|_| GameMsg::Reconnect)}>{"Check again"}</button>
+                        <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle">{"Back to lobby"}</Link<AppRoute>>
+                    </div>
+                } else {
+                    if self.table_active {
+                        <p>{"A hand is in progress. You will be dealt in when the next hand starts."}</p>
+                    } else if self.players.is_empty() {
+                        <p>{"You will be the first player here. A hand starts once a second player sits down."}</p>
+                    }
+                    <form class="pp-buy-in" onsubmit={on_submit}>
+                        <label for="pp-buy-in-field">
+                            {format!("Buy-in ({} to {})", money(config.min_buy_in), money(config.max_buy_in))}
+                        </label>
+                        <input id="pp-buy-in-field" type="number" inputmode="numeric" step="1"
+                            min={config.min_buy_in.to_string()} max={config.max_buy_in.to_string()}
+                            value={self.buy_in.clone()} disabled={joining}
+                            oninput={link.callback(|e: InputEvent| GameMsg::SetBuyIn(input_value(&e)))} />
+                        <button type="submit" class="pp-btn" disabled={joining}>
+                            { if joining { "Sitting down..." } else { "Sit down" } }
+                        </button>
+                    </form>
+                }
+            </div>
+        }
+    }
+
+    fn view_leave_dialog(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let my_stake = self.contributed.get(&self.my_id()).copied().unwrap_or(0);
+        html! {
+            <div class="pp-overlay">
+                <div class="pp-dialog" role="alertdialog" aria-modal="true" aria-labelledby="pp-leave-title" aria-describedby="pp-leave-text">
+                    <h2 id="pp-leave-title">{"Leave in the middle of a hand?"}</h2>
+                    <p id="pp-leave-text">
+                        { if my_stake > 0 {
+                            format!("You will fold this hand and give up the {} you have put into the pot.", money(my_stake))
+                        } else {
+                            "You will fold this hand.".to_string()
+                        } }
+                    </p>
+                    <div class="pp-notice-actions">
+                        <button type="button" class="pp-btn" autofocus=true onclick={link.callback(|_| GameMsg::CancelLeave)}>{"Keep playing"}</button>
+                        <button type="button" class="pp-btn danger" onclick={link.callback(|_| GameMsg::Leave)}>{"Fold and leave"}</button>
+                    </div>
+                </div>
+            </div>
+        }
+    }
+
+    fn seat_count(&self) -> i64 {
+        self.config
+            .as_ref()
+            .map_or(6, |c| c.max_players as i64)
+            .max(self.players.iter().map(|p| p.position + 1).max().unwrap_or(0))
+            .max(2)
+    }
+
+    /// The player holds cards in the current hand, as far as we can tell.
+    fn holds_cards(&self, player: &PlayerDto) -> bool {
+        self.game.is_some()
+            && !player.is_folded
+            && (!self.pot_complete || self.contributed.contains_key(&player.id))
+    }
+
+    fn view_seat(&self, seat: i64, seat_count: i64, my_seat: i64) -> Html {
+        let (lx, ly, px, py) = seat_position((seat - my_seat).rem_euclid(seat_count), seat_count);
+        let style = format!("--lx:{:.2}%;--ly:{:.2}%;--px:{:.2}%;--py:{:.2}%;", lx, ly, px, py);
+        let Some(player) = self.players.iter().find(|p| p.position == seat) else {
+            return html! {
+                <div class="pp-seat empty" {style}>
+                    <span class="pp-seat-no">{format!("Seat {}", seat + 1)}</span>
+                    <span>{"Open"}</span>
+                </div>
+            };
+        };
+
+        let game = self.game.as_ref();
+        let is_me = player.id == self.my_id();
+        let is_turn = self
+            .betting_game()
+            .map_or(false, |g| g.current_player.as_deref() == Some(player.id.as_str()));
+        let is = |id: Option<&Option<String>>| id.and_then(|v| v.as_deref()) == Some(player.id.as_str());
+        let is_dealer = is(game.map(|g| &g.dealer_id));
+        let is_small_blind = is(game.map(|g| &g.small_blind_id));
+        let is_big_blind = is(game.map(|g| &g.big_blind_id));
+        let folded = game.is_some() && player.is_folded;
+        let in_hand = self.holds_cards(player);
+        let betting = self.betting_game().is_some();
+
+        let won = self.winners.get(&player.id).copied();
+        let status = if let Some(amount) = won.filter(|_| !is_turn) {
+            Some(html! {
+                <div class="pp-seat-status won">
+                    <span aria-hidden="true">{"★ "}</span>
+                    { match amount { Some(amount) => format!("Won {}", money(amount)), None => "Winner".to_string() } }
+                </div>
+            })
+        } else if is_turn {
+            let waited = ((now() - self.turn_since) / 1000.0).max(0.0) as i64;
+            let time_bank = self.config.as_ref().map_or(0, |c| c.time_bank);
+            let over = time_bank > 0 && waited > time_bank;
+            Some(html! {
+                <div class={classes!("pp-seat-status", "turn", over.then_some("over"))}>
+                    <span aria-hidden="true">{"▶ "}</span>
+                    { if player.is_active() { "To act " } else { "Away " } }
+                    <span class="pp-clock" title={format!("Time taken. The table's time bank is {} seconds; the server does not enforce it.", time_bank)}>
+                        {clock(waited)}
+                    </span>
+                </div>
+            })
+        } else if !player.is_active() {
+            Some(html! { <div class="pp-seat-status away">{"Disconnected"}</div> })
+        } else if folded {
+            Some(html! { <div class="pp-seat-status">{"Folded"}</div> })
+        } else if player.chips <= 0 {
+            Some(html! { <div class="pp-seat-status allin">{ if betting && in_hand { "All in" } else { "Out of chips" } }</div> })
+        } else if is_me && game.is_some() && self.hole_cards.is_empty() {
+            Some(html! { <div class="pp-seat-status">{"In next hand"}</div> })
+        } else {
+            None
+        };
+
+        let label = format!(
+            "Seat {}: {}{}, {} in chips{}{}",
+            seat + 1,
+            player.username,
+            if is_me { " (you)" } else { "" },
+            money(player.chips),
+            if is_turn { ", to act" } else { "" },
+            if folded { ", folded" } else { "" },
+        );
+        let classes = classes!(
+            "pp-seat",
+            is_me.then_some("me"),
+            is_turn.then_some("turn"),
+            folded.then_some("folded"),
+            won.is_some().then_some("winner"),
+            (!player.is_active()).then_some("away"),
+        );
+        html! {
+            <div class={classes} {style} role="group" aria-label={label}>
+                <div class="pp-badges">
+                    if is_me { <span class="pp-badge you">{"You"}</span> }
+                    if is_dealer { <span class="pp-badge dealer" title="Dealer button">{"D"}</span> }
+                    if is_small_blind { <span class="pp-badge" title="Small blind">{"SB"}</span> }
+                    if is_big_blind { <span class="pp-badge" title="Big blind">{"BB"}</span> }
+                    if betting && in_hand && player.chips <= 0 { <span class="pp-badge allin">{"All in"}</span> }
+                </div>
+                <div class="pp-seat-name" title={player.username.clone()}>{&player.username}</div>
+                <div class="pp-seat-chips">{money(player.chips)}</div>
+                if is_me && !self.hole_cards.is_empty() {
+                    <div class="pp-seat-cards">
+                        { for self.hole_cards.iter().map(|card| card_face(card, "hole")) }
+                    </div>
+                } else if let Some(cards) = self.revealed.get(&player.id).filter(|_| !is_me) {
+                    <div class="pp-seat-cards">
+                        { for cards.iter().map(|card| card_face(card, "hole")) }
+                    </div>
+                } else if in_hand && !is_me {
+                    <div class="pp-seat-cards" aria-label="Two face-down cards" role="img">
+                        { card_back("mini") }
+                        { card_back("mini") }
+                    </div>
+                }
+                { for status }
+                if player.current_bet > 0 && betting {
+                    <div class="pp-seat-bet" title="Chips bet in this betting round">
+                        <span class="pp-chip" aria-hidden="true"></span>
+                        {format!("Bet {}", money(player.current_bet))}
+                    </div>
+                }
+            </div>
+        }
+    }
+
+    /// (message, offer a manual retry) for a table with no hand running.
+    fn idle_text(&self) -> (String, bool) {
+        if self.players.len() < 2 {
+            let text = if self.me().is_some() {
+                "You are the only player here. Share the table ID to invite someone; a hand starts when a second player sits down."
+            } else {
+                "Waiting for players to sit down."
+            };
+            return (text.to_string(), false);
+        }
+        if self.eligible_players().count() < 2 {
+            let reasons: Vec<String> = self
+                .players
+                .iter()
+                .filter(|p| !(p.is_active() && p.chips > 0))
+                .map(|p| {
+                    let who = if p.id == self.my_id() { "You are".to_string() } else { format!("{} is", p.username) };
+                    if p.is_active() { format!("{} out of chips.", who) } else { format!("{} disconnected.", who) }
+                })
+                .collect();
+            return (
+                format!("A hand needs two connected players with chips. {}", reasons.join(" ")),
+                false,
+            );
+        }
+        if self.reseat_attempts >= MAX_RESEAT_ATTEMPTS && self.stand.is_none() {
+            return (
+                format!(
+                    "The server has not dealt a hand after {} attempts to start one. It may be waiting for a player to connect.",
+                    MAX_RESEAT_ATTEMPTS
+                ),
+                true,
+            );
+        }
+        ("Dealing the next hand...".to_string(), false)
+    }
+
+    fn view_center(&self, ctx: &Context<Self>) -> Html {
+        let note = self.hand_note.as_ref().map(|(text, _)| html! { <div class="pp-hand-note">{text}</div> });
+        let Some(game) = &self.game else {
+            let (text, retry) = self.idle_text();
+            return html! {
+                <div class="pp-center">
+                    <div class="pp-idle" role="status">{text}</div>
+                    if retry && self.me().is_some() {
+                        <button type="button" class="pp-btn small" onclick={ctx.link().callback(|_| GameMsg::RetryDeal)}>{"Try to deal again"}</button>
+                    }
+                    { for note }
+                </div>
+            };
+        };
+        let board: Vec<String> = game.community_cards.iter().map(CardDto::spoken).collect();
+        let board_label = if board.is_empty() {
+            "Community cards: none yet".to_string()
+        } else {
+            format!("Community cards: {}", board.join(", "))
+        };
+        let betting = game.is_betting_round();
+        let pot = self.hand_pot();
+        html! {
+            <div class="pp-center">
+                <div class="pp-phase">
+                    <span class="pp-phase-name">{game.phase_label()}</span>
+                    if self.pot_complete && self.hands_seen > 0 {
+                        <span class="pp-hand-no">{format!("Hand {}", self.hands_seen)}</span>
+                    }
+                </div>
+                <div class="pp-board" role="group" aria-label={board_label}>
+                    { for game.community_cards.iter().map(|card| card_face(card, "board")) }
+                    { for (game.community_cards.len()..5).map(|_| html! { <div class="pp-card slot" aria-hidden="true"></div> }) }
+                </div>
+                if betting {
+                    <div class="pp-pot">
+                        <span class="pp-pot-total" title={ if self.pot_is_exact() { "All chips bet in this hand" } else { "Chips bet since you connected; earlier bets in this hand were not seen" } }>
+                            { if self.pot_is_exact() { format!("Pot {}", money(pot)) } else { format!("Pot {}+", money(pot)) } }
+                        </span>
+                        if game.pot > 0 && game.pot < pot {
+                            <span class="pp-pot-street">{format!("This round {}", money(game.pot))}</span>
+                        }
+                    </div>
+                } else if self.stall_reason().is_none()
+                    && self.finished_since.map_or(false, |since| now() - since > FINISHED_GRACE_MS)
+                {
+                    <div class="pp-idle" role="status">
+                        { if self.eligible_players().count() < 2 {
+                            self.idle_text().0
+                        } else {
+                            "Waiting for the server to start the next hand...".to_string()
+                        } }
+                    </div>
+                }
+                { for note }
+            </div>
+        }
+    }
+
+    fn view_table(&self, ctx: &Context<Self>) -> Html {
+        let seat_count = self.seat_count();
+        let my_seat = self
+            .my_seat()
+            .or_else(|| self.sat_out.and_then(|s| s.seat))
+            .unwrap_or(0);
+        html! {
+            <div class="pp-body">
+                <section class="pp-table-wrap" aria-label="Poker table">
+                    <div class={classes!("pp-stage", format!("seats-{}", seat_count))}>
+                        <div class="pp-felt" aria-hidden="true"></div>
+                        { for (0..seat_count).map(|seat| self.view_seat(seat, seat_count, my_seat)) }
+                        { self.view_center(ctx) }
+                    </div>
+                </section>
+                <div class="pp-side">
+                    { self.view_controls(ctx) }
+                    { self.view_log() }
+                    { self.view_chat(ctx) }
+                </div>
+            </div>
+        }
+    }
+
+    fn view_my_hand(&self) -> Html {
+        if self.hole_cards.is_empty() || self.game.is_none() {
+            return html! {};
+        }
+        let cards: Vec<String> = self.hole_cards.iter().map(CardDto::short).collect();
+        let holdem = self.config.as_ref().map_or(true, |c| c.game_type == "texas_holdem");
+        let made = holdem
+            .then(|| {
+                let mut all = self.hole_cards.clone();
+                if let Some(game) = &self.game {
+                    all.extend(game.community_cards.iter().cloned());
+                }
+                hand_rank::describe(&all)
+            })
+            .flatten();
+        html! {
+            <div class="pp-my-hand">
+                <span class="pp-my-hand-label">{"Your cards"}</span>
+                <span class="pp-my-hand-cards">{cards.join(" ")}</span>
+                if let Some(made) = made {
+                    <span class="pp-my-hand-rank" title="The best hand you can make right now from your cards and the board">{made}</span>
+                }
+            </div>
+        }
+    }
+
+    fn view_rebuy(&self, ctx: &Context<Self>, enabled: bool) -> Html {
+        let link = ctx.link();
+        let Some(config) = &self.config else { return html! {} };
+        let valid = self.rebuy_amount().is_some();
+        let on_submit = link.callback(|e: SubmitEvent| {
+            e.prevent_default();
+            GameMsg::Rebuy
+        });
+        html! {
+            <form class="pp-rebuy" onsubmit={on_submit}>
+                <label for="pp-rebuy-field">{format!("Rebuy ({} to {})", money(config.min_buy_in), money(config.max_buy_in))}</label>
+                <div class="pp-row">
+                    <input id="pp-rebuy-field" type="number" inputmode="numeric" step="1"
+                        min={config.min_buy_in.to_string()} max={config.max_buy_in.to_string()}
+                        value={self.rebuy_input.clone()}
+                        oninput={link.callback(|e: InputEvent| GameMsg::SetRebuy(input_value(&e)))} />
+                    <button type="submit" class="pp-btn" disabled={!enabled || !valid || self.stand.is_some()}>{"Rebuy"}</button>
+                </div>
+            </form>
+        }
+    }
+
+    fn view_turn(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let Some(game) = self.betting_game() else { return html! {} };
+        let Some(me) = self.me() else { return html! {} };
+        let ready = self.can_act();
+        let to_call = self.to_call();
+        let can_call = self.can_call();
+        let wager = self.wager_bounds();
+
+        if self.hole_cards.is_empty() {
+            return html! {
+                <>
+                    <div class="pp-turn-banner">{"The table is waiting for you"}</div>
+                    <p class="pp-note">{"You sat down during this hand and hold no cards, but the server has put you in the betting order. Folding lets the others carry on; it happens automatically in a moment."}</p>
+                    <div class="pp-row">
+                        <button type="button" class="pp-action fold" disabled={!ready} onclick={link.callback(|_| GameMsg::Act("fold"))}>{"Fold"}</button>
+                    </div>
+                </>
+            };
+        }
+
+        let wager_view = wager.map(|wager| {
+            let Wager { min, max, my_bet, opening } = wager;
+            let total = self.bet_total();
+            let valid = total.filter(|t| (min..=max).contains(t));
+            let pot = self.hand_pot();
+            let sized = |num: i64, den: i64| {
+                let amount = if opening { pot * num / den } else { game.current_bet + (pot + to_call) * num / den };
+                amount.clamp(min, max)
+            };
+            let quick = [("Min", min), ("½ pot", sized(1, 2)), ("Pot", sized(1, 1)), ("Max", max)];
+            let label = match valid {
+                Some(total) if total == max => format!("All in {}", money(max)),
+                Some(total) if opening => format!("Bet {}", money(total)),
+                Some(total) => format!("Raise to {}", money(total)),
+                None if opening => "Bet".to_string(),
+                None => "Raise".to_string(),
+            };
+            let on_submit = link.callback(|e: SubmitEvent| {
+                e.prevent_default();
+                GameMsg::Wager
+            });
+            let on_input = link.callback(|e: InputEvent| GameMsg::SetBet(input_value(&e)));
+            let slider_value = total.unwrap_or(min).clamp(min, max);
+            let field_label = if opening { "Bet amount" } else { "Raise to (your total bet this round)" };
+            html! {
+                <form class="pp-wager" onsubmit={on_submit}>
+                    <div class="pp-row pp-quick" role="group" aria-label="Bet sizes">
+                        { for quick.iter().map(|(name, amount)| {
+                            let amount = *amount;
+                            html! {
+                                <button type="button" class={classes!("pp-chip-btn", (valid == Some(amount)).then_some("on"))}
+                                    disabled={!ready} aria-pressed={(valid == Some(amount)).to_string()}
+                                    aria-label={format!("{}: {}", name, money(amount))}
+                                    onclick={link.callback(move |_| GameMsg::SetBet(amount.to_string()))}>
+                                    {*name}
+                                </button>
+                            }
+                        }) }
+                    </div>
+                    <div class="pp-row">
+                        <input type="range" class="pp-slider" aria-label={field_label} disabled={!ready || min == max}
+                            min={min.to_string()} max={max.to_string()} step="1"
+                            value={slider_value.to_string()} oninput={on_input.clone()} />
+                        <span class="pp-money-field">
+                            <span aria-hidden="true">{"$"}</span>
+                            <input type="number" inputmode="numeric" class="pp-bet-input" aria-label={field_label}
+                                aria-invalid={valid.is_none().to_string()} disabled={!ready}
+                                min={min.to_string()} max={max.to_string()} step="1"
+                                value={self.bet_input.clone()} oninput={on_input} />
+                        </span>
+                    </div>
+                    if valid.is_none() {
+                        <p class="pp-note warn">
+                            { if min == max { format!("Enter {} (all in)", money(min)) } else { format!("Enter an amount from {} to {}", money(min), money(max)) } }
+                        </p>
+                    } else if !opening {
+                        <p class="pp-note">{format!("Adds {} to the {} in front of you", money(valid.unwrap_or(min) - my_bet), money(my_bet))}</p>
+                    }
+                    <button type="submit" class="pp-action raise" disabled={!ready || valid.is_none()}>
+                        {label}<kbd aria-hidden="true">{"R"}</kbd>
+                    </button>
+                </form>
+            }
+        });
+
+        html! {
+            <>
+                <div class="pp-turn-banner">
+                    <span aria-hidden="true">{"▶ "}</span>
+                    { if to_call > 0 { format!("Your turn: {} to call", money(to_call)) } else { "Your turn".to_string() } }
+                </div>
+                if !self.players.iter().any(|p| p.id != me.id && !p.is_folded) {
+                    <p class="pp-note warn">{"Everyone else has left this hand. The server still waits for your action before it ends the hand."}</p>
+                }
+                <div class="pp-row">
+                    <button type="button" class="pp-action fold" disabled={!ready} onclick={link.callback(|_| GameMsg::Act("fold"))}>
+                        {"Fold"}<kbd aria-hidden="true">{"F"}</kbd>
+                    </button>
+                    if to_call == 0 {
+                        <button type="button" class="pp-action call" disabled={!ready} onclick={link.callback(|_| GameMsg::Act("check"))}>
+                            {"Check"}<kbd aria-hidden="true">{"C"}</kbd>
+                        </button>
+                    } else {
+                        <button type="button" class="pp-action call" disabled={!ready || !can_call} onclick={link.callback(|_| GameMsg::Act("call"))}>
+                            {format!("Call {}", money(to_call))}<kbd aria-hidden="true">{"C"}</kbd>
+                        </button>
+                    }
+                </div>
+                if to_call > 0 && !can_call {
+                    <p class="pp-note warn">
+                        {format!(
+                            "The call is {} and you have {}. This server does not accept an all-in call for less, so the only action it will take from you is a fold.",
+                            money(to_call), money(me.chips)
+                        )}
+                    </p>
+                } else if wager.is_none() && to_call == 0 && me.chips <= 0 {
+                    <p class="pp-note">{"You are all in. The server still asks you to check each round."}</p>
+                } else if wager.is_none() && can_call {
+                    <p class="pp-note">{"Calling takes all your chips, so you cannot raise."}</p>
+                }
+                { for wager_view }
+                <p class="pp-keys">{"Keys: F fold, C check or call, R bet or raise"}</p>
+            </>
+        }
+    }
+
+    fn view_controls(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let me = self.me();
+        let waiting_on = self
+            .betting_game()
+            .and_then(|g| g.current_player.as_deref())
+            .and_then(|id| self.players.iter().find(|p| p.id == id));
+
+        let body = if let Some(sat_out) = self.sat_out {
+            let busy = self.stand.is_some();
+            html! {
+                <>
+                    <div class="pp-status">{"You are sitting out and watching the table."}</div>
+                    if sat_out.chips > 0 {
+                        <p class="pp-note">{format!("Your stack of {} is waiting for you.", money(sat_out.chips))}</p>
+                        <button type="button" class="pp-btn" disabled={busy || !self.connected} onclick={link.callback(|_| GameMsg::SitIn)}>
+                            { if busy { "Sitting down...".to_string() } else { format!("Sit back down with {}", money(sat_out.chips)) } }
+                        </button>
+                    } else {
+                        <p class="pp-note">{"You have no chips left. Rebuy to sit back down."}</p>
+                        { self.view_rebuy(ctx, self.connected) }
+                    }
+                    if self.game.is_some() {
+                        <p class="pp-note">{"If you sit down during a hand you are dealt in on the next one."}</p>
+                    }
+                </>
+            }
+        } else if let Some(stand) = self.stand {
+            let text = match stand {
+                Stand::Leaving(StandReason::Redeal) | Stand::Joining { .. } if self.game.is_none() => "Asking the server to deal...",
+                Stand::Leaving(StandReason::SitOut) => "Standing up...",
+                _ => "Returning to your seat...",
+            };
+            html! { <div class="pp-status" role="status">{text}</div> }
+        } else if let Some(me) = me {
+            if !me.is_active() {
+                html! {
+                    <div class="pp-status" role="status">
+                        { if self.repair_attempts >= MAX_REPAIR_ATTEMPTS && !self.repairing {
+                            "The server still lists you as disconnected and will not accept your actions. Leave the table and sit down again."
+                        } else {
+                            "Restoring your seat after a reconnect..."
+                        } }
+                    </div>
+                }
+            } else if let Some(reason) = self.stall_reason() {
+                html! {
+                    <>
+                        <div class="pp-status warn" role="status">{reason}</div>
+                        <p class="pp-note">{"This is a limitation of the server. To keep playing, leave and open a new table."}</p>
+                    </>
+                }
+            } else if self.game.is_none() {
+                let (text, _) = self.idle_text();
+                html! { <div class="pp-status">{text}</div> }
+            } else if self.betting_game().is_none() {
+                let stuck = self.finished_since.map_or(false, |since| now() - since > FINISHED_GRACE_MS);
+                html! {
+                    <div class="pp-status">
+                        { if stuck && self.eligible_players().count() < 2 {
+                            self.idle_text().0
+                        } else {
+                            "Hand complete. The next hand starts in a moment.".to_string()
+                        } }
+                    </div>
+                }
+            } else if self.is_my_turn() {
+                self.view_turn(ctx)
+            } else {
+                let text = if me.is_folded {
+                    "You folded. Waiting for the next hand.".to_string()
+                } else if self.hole_cards.is_empty() {
+                    "A hand is in progress. You will be dealt in on the next one.".to_string()
+                } else {
+                    match waiting_on {
+                        Some(player) if !player.is_active() => format!(
+                            "Waiting for {}, who is disconnected. The server waits about 30 seconds for a reconnect.",
+                            player.username
+                        ),
+                        Some(player) => format!("Waiting for {}", player.username),
+                        None => "Waiting".to_string(),
+                    }
+                };
+                html! { <div class="pp-status">{text}</div> }
+            }
+        } else {
+            html! {}
+        };
+
+        let broke = self.sat_out.is_none() && me.map_or(false, |me| me.chips <= 0);
+        let can_stand = self.can_stand() && self.stand.is_none();
+        let can_rebuy = can_stand || self.can_rebuy_by_leaving();
+        html! {
+            <section class="pp-panel pp-controls" aria-label="Your actions">
+                { self.view_my_hand() }
+                { body }
+                if let Some(error) = &self.action_error {
+                    <div class="pp-action-error" role="alert">
+                        <span class="pp-action-error-label">{"The table said: "}</span>{error}
+                    </div>
+                }
+                if broke {
+                    <div class="pp-broke">
+                        if self.betting_game().is_some() {
+                            <div class="pp-status">{"You are out of chips."}</div>
+                        }
+                        { self.view_rebuy(ctx, can_rebuy) }
+                        if !can_rebuy {
+                            <p class="pp-note">{"The server lets you leave your seat to rebuy only between hands or after you have folded."}</p>
+                        }
+                    </div>
+                }
+                if me.is_some() && self.sat_out.is_none() {
+                    <div class="pp-seat-actions">
+                        <button type="button" class="pp-btn subtle small" disabled={!can_stand}
+                            title={ if can_stand { "Give up your seat for now and keep watching" } else { "Available between hands or after you fold" } }
+                            onclick={link.callback(|_| GameMsg::SitOut)}>
+                            {"Sit out"}
+                        </button>
+                        if !can_stand && self.game.is_some() {
+                            <span class="pp-note">{"Sit out is available after you fold or between hands"}</span>
+                        }
+                    </div>
+                }
+            </section>
+        }
+    }
+
+    fn view_log(&self) -> Html {
+        html! {
+            <section class="pp-panel pp-log" aria-labelledby="pp-log-title">
+                <h2 id="pp-log-title" class="pp-panel-title">{"Hand history"}</h2>
+                <div class="pp-lines" ref={self.log_ref.clone()} role="log" aria-label="Hand history" tabindex="0">
+                    if self.log.is_empty() {
+                        <p class="pp-empty">{"Bets, folds and new cards are listed here as they happen."}</p>
+                    }
+                    { for self.log.iter().map(|line| match line.kind {
+                        LogKind::Hand => html! { <div class="pp-line hand">{&line.text}</div> },
+                        LogKind::System => html! { <div class="pp-line system">{&line.text}</div> },
+                        LogKind::Action => html! {
+                            <div class="pp-line action"><span class="pp-who">{&line.who}</span>{" "}{&line.text}</div>
+                        },
+                    }) }
+                </div>
+            </section>
+        }
+    }
+
+    fn view_chat(&self, ctx: &Context<Self>) -> Html {
+        let link = ctx.link();
+        let on_submit = link.callback(|e: SubmitEvent| {
+            e.prevent_default();
+            GameMsg::SendChat
+        });
+        let seated = self.me().is_some();
+        let enabled = self.connected && seated;
+        let length = self.chat_input.chars().count();
+        let placeholder = if !seated {
+            "Only seated players can chat"
+        } else if !self.connected {
+            "Reconnecting..."
+        } else {
+            "Message the table"
+        };
+        html! {
+            <section class="pp-panel pp-chat" aria-labelledby="pp-chat-title">
+                <h2 id="pp-chat-title" class="pp-panel-title">{"Chat"}</h2>
+                <div class="pp-lines-wrap">
+                    <div class="pp-lines" ref={self.chat_ref.clone()} role="log" aria-label="Table chat" tabindex="0"
+                        onscroll={link.callback(|_| GameMsg::ChatScrolled)}>
+                        if self.chat.is_empty() {
+                            <p class="pp-empty">{"No messages yet. Say hello to the table."}</p>
+                        }
+                        { for self.chat.iter().map(|line| html! {
+                            <div class={classes!("pp-line", "chat", line.mine.then_some("mine"))}>
+                                <span class="pp-who">{&line.who}{":"}</span>{" "}{&line.text}
+                            </div>
+                        }) }
+                    </div>
+                    if self.unread_chat > 0 {
+                        <button type="button" class="pp-unread" onclick={link.callback(|_| GameMsg::ChatToBottom)}>
+                            { if self.unread_chat == 1 { "1 new message ↓".to_string() } else { format!("{} new messages ↓", self.unread_chat) } }
+                        </button>
+                    }
+                </div>
+                <form class="pp-chat-form" onsubmit={on_submit}>
+                    <input type="text" {placeholder} aria-label="Chat message" maxlength={CHAT_MAX_LEN.to_string()}
+                        autocomplete="off" value={self.chat_input.clone()} disabled={!enabled}
+                        oninput={link.callback(|e: InputEvent| GameMsg::SetChat(input_value(&e)))} />
+                    <button type="submit" class="pp-btn" disabled={!enabled || self.chat_input.trim().is_empty()}>{"Send"}</button>
+                </form>
+                if length + 40 >= CHAT_MAX_LEN {
+                    <p class="pp-note pp-count" aria-live="polite">{format!("{} of {} characters", length, CHAT_MAX_LEN)}</p>
+                }
+            </section>
+        }
+    }
+}

@@ -1,17 +1,16 @@
 // Table (room) operations against the serverless backend.
 //
 // The deployed backend has no table registry: `GET /api/tables` only reports
-// a table when asked for it by id. Until the lobby API (`/api/lobby/tables`)
-// is deployed, the client keeps the ids of tables it has created or joined in
-// localStorage and looks each one up. Tables made elsewhere are reached with
-// "join by table ID".
+// a table when asked for it by id. The client therefore keeps the ids of
+// tables it has created or joined in localStorage (the lobby looks each one
+// up and also asks for a server-side listing in case one is deployed).
 use chrono::Utc;
 use gloo_storage::{LocalStorage, Storage};
 use serde_json::{json, Value};
 
 use crate::services::api::{self, Auth};
 use crate::services::protocol::{
-    game_type_from_wire, game_type_to_wire, TableConfig, TableSnapshot,
+    game_type_to_wire, TableConfig, TableSnapshot,
 };
 use crate::types::{GameRoom, PokerError, RoomConfig};
 
@@ -36,95 +35,19 @@ pub fn forget_table(table_id: &str) {
     let _ = LocalStorage::set(KNOWN_TABLES_KEY, &ids);
 }
 
-fn room_from_snapshot(table_id: &str, snapshot: &TableSnapshot) -> Option<GameRoom> {
-    let config = snapshot.config.as_ref()?;
-    Some(GameRoom {
-        id: table_id.to_string(),
-        name: config.name.clone(),
-        game_type: game_type_from_wire(&config.game_type),
-        current_players: snapshot.players.len() as u8,
-        max_players: config.max_players,
-        small_blind: config.small_blind,
-        big_blind: config.big_blind,
-        min_buy_in: config.min_buy_in,
-        max_buy_in: config.max_buy_in,
-        is_private: config.is_private,
-        is_active: snapshot.is_active,
-        created_at: Utc::now(),
-    })
-}
-
-/// Lobby listing entry, as returned by `/api/lobby/tables` on newer backends.
-fn room_from_listing(entry: &Value) -> Option<GameRoom> {
-    let text = |key: &str| entry.get(key).and_then(Value::as_str);
-    let number = |value: Option<&Value>| value.and_then(Value::as_f64).map(|n| n as i64);
-    let stakes = entry.get("stakes");
-    let small_blind = number(stakes.and_then(|s| s.get("smallBlind")))
-        .or_else(|| number(entry.get("smallBlind")))?;
-    let big_blind = number(stakes.and_then(|s| s.get("bigBlind")))
-        .or_else(|| number(entry.get("bigBlind")))?;
-    Some(GameRoom {
-        id: text("id").or_else(|| text("tableId"))?.to_string(),
-        name: text("name")?.to_string(),
-        game_type: game_type_from_wire(text("gameType").unwrap_or("texas_holdem")),
-        current_players: number(entry.get("playerCount").or_else(|| entry.get("currentPlayers")))
-            .unwrap_or(0) as u8,
-        max_players: number(entry.get("maxPlayers")).unwrap_or(9) as u8,
-        small_blind,
-        big_blind,
-        min_buy_in: number(entry.get("minBuyIn")).unwrap_or(big_blind * 20),
-        max_buy_in: number(entry.get("maxBuyIn")).unwrap_or(big_blind * 100),
-        is_private: entry.get("isPrivate").and_then(Value::as_bool).unwrap_or(false),
-        is_active: entry.get("isActive").and_then(Value::as_bool).unwrap_or(true),
-        created_at: Utc::now(),
-    })
-}
-
 /// Current state of one table, or `None` when no such table exists.
+///
+/// The backend answers a lookup of an unknown id with 200 and a placeholder
+/// table ("Poker Table") whose `config.id` is a fresh, different id, so a
+/// snapshot only counts when its config carries the id that was asked for.
 pub async fn get_table(table_id: &str) -> Result<Option<TableSnapshot>, PokerError> {
     let snapshot: TableSnapshot =
         api::get(&format!("/api/tables/{}", table_id), Auth::None).await?;
-    Ok(snapshot.config.is_some().then_some(snapshot))
-}
-
-/// Rooms to show in the lobby.
-pub async fn list_rooms() -> Result<Vec<GameRoom>, PokerError> {
-    let mut rooms: Vec<GameRoom> = Vec::new();
-
-    // Newer backends expose a real lobby listing.
-    if let Ok(listing) = api::get::<Value>("/api/lobby/tables", Auth::None).await {
-        let entries = listing
-            .as_array()
-            .or_else(|| listing.get("tables").and_then(Value::as_array))
-            .cloned()
-            .unwrap_or_default();
-        rooms.extend(entries.iter().filter_map(room_from_listing));
-    }
-
-    // Tables this browser already knows about.
-    let mut answered = false;
-    let mut last_error = None;
-    for table_id in known_table_ids() {
-        if rooms.iter().any(|room| room.id == table_id) {
-            continue;
-        }
-        match get_table(&table_id).await {
-            Ok(Some(snapshot)) => {
-                answered = true;
-                rooms.extend(room_from_snapshot(&table_id, &snapshot));
-            }
-            Ok(None) => {
-                answered = true;
-                forget_table(&table_id);
-            }
-            Err(error) => last_error = Some(error),
-        }
-    }
-
-    match last_error {
-        Some(error) if rooms.is_empty() && !answered => Err(error),
-        _ => Ok(rooms),
-    }
+    let exists = snapshot
+        .config
+        .as_ref()
+        .is_some_and(|config| config.id.is_empty() || config.id == table_id);
+    Ok(exists.then_some(snapshot))
 }
 
 /// Create a table and return it as a lobby room.

@@ -1,4 +1,4 @@
-// Services module - handles external API interactions and business logic
+// Services module - backend API access and session handling
 pub mod api;
 pub mod auth_service;
 pub mod protocol;

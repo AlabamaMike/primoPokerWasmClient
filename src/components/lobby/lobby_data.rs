@@ -1,0 +1,1256 @@
+// The lobby's data layer. Components only talk to the functions in this file,
+// so the UI does not care which generation of the backend it is talking to.
+//
+// * Tables. `load_lobby` lists every public table from `/api/lobby/tables`
+//   (paged with `limit` + `cursor`; the endpoint ignores filter parameters, so
+//   filtering and sorting stay client-side). `GET /api/tables/:id` is only
+//   asked for tables this browser remembers (created or joined here) that have
+//   someone seated or are not in the listing (private tables are never
+//   listed). That keeps a refresh at one request plus a handful.
+//   On the old backend, which has no listing, the remembered ids are the list.
+// * Friends. `load_social` and the `*_friend*` functions use `/api/friends/*`.
+//   The server only reports incoming requests, so requests sent from this
+//   browser are remembered locally (`sent_requests`). On the old backend, which
+//   has no friends API, the browser-only favourites list stands in.
+// * Profiles. `fetch_profile` reads `/api/profiles/:id` (public profiles only)
+//   and `fetch_statistics` reads `/api/players/:id/statistics`.
+use std::cell::Cell;
+
+use futures::future::join_all;
+use gloo_net::http::Request;
+use gloo_storage::{LocalStorage, Storage};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use wasm_bindgen::{JsCast, JsValue};
+
+use crate::config;
+use crate::services::api::{self, Auth};
+use crate::services::protocol::{game_type_from_wire, PlayerDto, TableConfig};
+use crate::services::table_service;
+use crate::types::{GameRoom, GameType, PokerError, RoomFilter};
+
+const FAVOURITES_KEY: &str = "primo_poker_favourite_players";
+const SENT_REQUESTS_KEY: &str = "primo_poker_sent_friend_requests";
+const FILTER_KEY: &str = "primo_poker_room_filters_v2";
+const SORT_KEY: &str = "primo_poker_room_sort";
+/// Tables asked for per listing request, and how many pages are followed.
+const LISTING_PAGE_SIZE: usize = 50;
+const LISTING_MAX_PAGES: usize = 4;
+/// Occupied tables the browser does not remember whose players are looked up
+/// per refresh.
+const EXTRA_DETAIL_LOOKUPS: usize = 6;
+
+// ---------------------------------------------------------------------------
+// Tables
+// ---------------------------------------------------------------------------
+
+/// A player seated at a table, as reported by `GET /api/tables/:id`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeatedPlayer {
+    pub id: String,
+    pub username: String,
+    pub chips: i64,
+    /// Seat index, 0-based.
+    pub seat: i64,
+}
+
+/// One table in the lobby list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LobbyTable {
+    pub room: GameRoom,
+    /// Who is seated. Only filled when `players_known`; the public listing
+    /// reports seat counts, not names.
+    pub players: Vec<SeatedPlayer>,
+    pub players_known: bool,
+    /// A hand is being played right now.
+    pub hand_in_progress: bool,
+    /// Milliseconds since the epoch of the table's last activity, if reported.
+    pub last_activity_ms: Option<f64>,
+    /// Milliseconds since the epoch the table was created, if reported.
+    pub created_ms: Option<f64>,
+    /// The id is in this browser's remembered list, so it can be removed from it.
+    pub remembered: bool,
+    /// The table is in the server's public listing.
+    pub listed: bool,
+    /// Table statistics from the listing (0 when the server has none yet).
+    pub avg_pot: i64,
+    pub hands_per_hour: i64,
+    pub waiting: i64,
+}
+
+impl LobbyTable {
+    pub fn is_full(&self) -> bool {
+        self.room.current_players >= self.room.max_players
+    }
+
+    pub fn seat_of(&self, player_id: &str) -> Option<&SeatedPlayer> {
+        self.players.iter().find(|p| p.id == player_id)
+    }
+}
+
+/// A remembered table id that could not be shown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StaleTable {
+    pub id: String,
+    /// True when the server answered that no such table exists; false when the
+    /// lookup itself failed (network or server error).
+    pub gone: bool,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct LobbySnapshot {
+    /// Remembered tables first (most recently visited first), then the rest of
+    /// the public listing, newest first.
+    pub tables: Vec<LobbyTable>,
+    pub stale: Vec<StaleTable>,
+    /// The server's public table listing answered, so the list is every public
+    /// table and not just the ones this browser remembers.
+    pub public_listing: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TableState {
+    #[serde(default)]
+    config: Option<TableConfig>,
+    #[serde(default)]
+    players: Vec<PlayerDto>,
+    #[serde(default)]
+    game_state: Option<Value>,
+    #[serde(default)]
+    is_active: bool,
+    #[serde(default)]
+    last_activity: Option<f64>,
+}
+
+fn says_not_found(message: &str) -> bool {
+    message.to_lowercase().contains("not found")
+}
+
+/// Look one table up, with its seated players.
+///
+/// `Ok(None)` means the server has no table under this id: the current backend
+/// answers 404 "Table not found"; the old one answered with a placeholder table
+/// carrying a different id.
+pub async fn fetch_table(table_id: &str) -> Result<Option<LobbyTable>, PokerError> {
+    let state: TableState =
+        match api::get(&format!("/api/tables/{}", table_id), Auth::None).await {
+            Ok(state) => state,
+            Err(PokerError::GameError(message)) if says_not_found(&message) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+    let config = match state.config {
+        Some(config) if config.id.is_empty() || config.id == table_id => config,
+        _ => return Ok(None),
+    };
+
+    let mut players: Vec<SeatedPlayer> = state
+        .players
+        .iter()
+        .map(|p| SeatedPlayer {
+            id: p.id.clone(),
+            username: p.username.clone(),
+            chips: p.chips,
+            seat: p.position,
+        })
+        .collect();
+    players.sort_by_key(|p| p.seat);
+
+    let hand_in_progress = state
+        .game_state
+        .as_ref()
+        .and_then(|game| game.get("phase"))
+        .and_then(Value::as_str)
+        .map(|phase| !matches!(phase, "waiting" | "finished"))
+        .unwrap_or(false);
+
+    Ok(Some(LobbyTable {
+        room: GameRoom {
+            id: table_id.to_string(),
+            name: config.name.clone(),
+            game_type: game_type_from_wire(&config.game_type),
+            current_players: players.len() as u8,
+            max_players: config.max_players,
+            small_blind: config.small_blind,
+            big_blind: config.big_blind,
+            min_buy_in: config.min_buy_in,
+            max_buy_in: config.max_buy_in,
+            is_private: config.is_private,
+            is_active: state.is_active,
+            created_at: chrono::Utc::now(),
+        },
+        players,
+        players_known: true,
+        hand_in_progress,
+        last_activity_ms: state.last_activity,
+        created_ms: None,
+        remembered: true,
+        listed: false,
+        avg_pot: 0,
+        hands_per_hour: 0,
+        waiting: 0,
+    }))
+}
+
+/// One entry of `/api/lobby/tables` as a lobby table (seat counts, no names).
+fn table_from_listing(entry: &Value) -> Option<LobbyTable> {
+    let text = |key: &str| entry.get(key).and_then(Value::as_str);
+    let number = |value: Option<&Value>| value.and_then(Value::as_f64).map(|n| n as i64);
+    let stakes = entry.get("stakes");
+    let seats = entry.get("seats");
+    let statistics = entry.get("statistics");
+    let small_blind = number(stakes.and_then(|s| s.get("smallBlind")))
+        .or_else(|| number(entry.get("smallBlind")))?;
+    let big_blind = number(stakes.and_then(|s| s.get("bigBlind")))
+        .or_else(|| number(entry.get("bigBlind")))?;
+    let is_active = entry.get("isActive").and_then(Value::as_bool).unwrap_or(false);
+    let created_ms = text("createdAt")
+        .map(|created| js_sys::Date::parse(created))
+        .filter(|ms| ms.is_finite());
+
+    Some(LobbyTable {
+        room: GameRoom {
+            id: text("id").or_else(|| text("tableId"))?.to_string(),
+            name: text("name")?.to_string(),
+            game_type: game_type_from_wire(text("gameType").unwrap_or("texas_holdem")),
+            current_players: number(seats.and_then(|s| s.get("occupied")))
+                .or_else(|| number(entry.get("playerCount")))
+                .unwrap_or(0)
+                .clamp(0, 255) as u8,
+            max_players: number(seats.and_then(|s| s.get("total")))
+                .or_else(|| number(entry.get("maxPlayers")))
+                .unwrap_or(9)
+                .clamp(0, 255) as u8,
+            small_blind,
+            big_blind,
+            min_buy_in: number(entry.get("minBuyIn")).unwrap_or(big_blind * 20),
+            max_buy_in: number(entry.get("maxBuyIn")).unwrap_or(big_blind * 100),
+            is_private: entry.get("isPrivate").and_then(Value::as_bool).unwrap_or(false),
+            is_active,
+            created_at: chrono::Utc::now(),
+        },
+        players: Vec::new(),
+        players_known: false,
+        hand_in_progress: is_active,
+        last_activity_ms: None,
+        created_ms,
+        remembered: false,
+        listed: true,
+        avg_pot: number(statistics.and_then(|s| s.get("avgPot"))).unwrap_or(0),
+        hands_per_hour: number(statistics.and_then(|s| s.get("handsPerHour"))).unwrap_or(0),
+        waiting: number(entry.get("waitingList")).unwrap_or(0),
+    })
+}
+
+thread_local! {
+    /// Whether `/api/lobby/tables` is worth asking again. The old backend does
+    /// not have it, and is asked only once per page load.
+    static LISTING_AVAILABLE: Cell<bool> = const { Cell::new(true) };
+}
+
+/// Every public table, following the listing's cursor.
+///
+/// `Ok(None)` when the endpoint does not exist (old backend).
+async fn fetch_listing() -> Result<Option<Vec<LobbyTable>>, PokerError> {
+    if !LISTING_AVAILABLE.with(Cell::get) {
+        return Ok(None);
+    }
+    let mut tables: Vec<LobbyTable> = Vec::new();
+    let mut cursor: Option<String> = None;
+    for page in 0..LISTING_MAX_PAGES {
+        let mut path = format!("/api/lobby/tables?limit={}", LISTING_PAGE_SIZE);
+        if let Some(cursor) = &cursor {
+            path.push_str(&format!("&cursor={}", cursor));
+        }
+        let listing: Value = match api::get(&path, Auth::None).await {
+            Ok(listing) => listing,
+            // The server answered, but not with a listing: an old backend.
+            Err(PokerError::GameError(_)) if page == 0 => {
+                LISTING_AVAILABLE.with(|flag| flag.set(false));
+                return Ok(None);
+            }
+            Err(error) if page == 0 => return Err(error),
+            // A later page failed: show what was loaded.
+            Err(_) => break,
+        };
+        let entries = listing
+            .as_array()
+            .or_else(|| listing.get("tables").and_then(Value::as_array))
+            .cloned()
+            .unwrap_or_default();
+        for table in entries.iter().filter_map(table_from_listing) {
+            // The listing's order shifts between requests; skip repeats.
+            if !tables.iter().any(|known| known.room.id == table.room.id) {
+                tables.push(table);
+            }
+        }
+        let pagination = listing.get("pagination");
+        let has_more = pagination
+            .and_then(|p| p.get("hasMore"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        cursor = pagination.and_then(|p| p.get("cursor")).and_then(|c| match c {
+            Value::String(text) => Some(text.clone()),
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        });
+        if !has_more || cursor.is_none() || entries.is_empty() {
+            break;
+        }
+    }
+    Ok(Some(tables))
+}
+
+/// Everything the lobby list needs. Fails only when the server could not be
+/// reached at all.
+pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
+    // Remembered ids are kept most-recent-first by `remember_table`.
+    let known = table_service::known_table_ids();
+    let listing = fetch_listing().await?;
+    let public_listing = listing.is_some();
+    let listed = listing.unwrap_or_default();
+
+    if !public_listing && known.is_empty() {
+        return if table_service::server_reachable().await {
+            Ok(LobbySnapshot::default())
+        } else {
+            Err(PokerError::NetworkError(
+                "The poker server did not answer".to_string(),
+            ))
+        };
+    }
+
+    // Detail lookups: remembered tables that are occupied (to know who sits
+    // there, the player included) or that the listing does not show.
+    let detail_ids: Vec<String> = known
+        .iter()
+        .filter(|id| {
+            listed
+                .iter()
+                .find(|table| &table.room.id == *id)
+                .map(|table| table.room.current_players > 0)
+                .unwrap_or(true)
+        })
+        .cloned()
+        .collect();
+    // ...plus a few of the busiest other tables, so the lobby can show who is
+    // playing (and notice a seat taken from another browser).
+    let mut busiest: Vec<&LobbyTable> = listed
+        .iter()
+        .filter(|table| table.room.current_players > 0 && !known.contains(&table.room.id))
+        .collect();
+    busiest.sort_by(|a, b| b.room.current_players.cmp(&a.room.current_players));
+    let mut detail_ids = detail_ids;
+    detail_ids.extend(
+        busiest
+            .iter()
+            .take(EXTRA_DETAIL_LOOKUPS)
+            .map(|table| table.room.id.clone()),
+    );
+    let results = join_all(detail_ids.iter().map(|id| fetch_table(id))).await;
+
+    let mut details: Vec<LobbyTable> = Vec::new();
+    let mut stale: Vec<StaleTable> = Vec::new();
+    let mut answered = public_listing;
+    let mut last_error = None;
+    for (id, result) in detail_ids.iter().zip(results) {
+        let is_listed = listed.iter().any(|table| &table.room.id == id);
+        match result {
+            Ok(Some(table)) => {
+                answered = true;
+                details.push(table);
+            }
+            Ok(None) => {
+                answered = true;
+                if !is_listed {
+                    stale.push(StaleTable {
+                        id: id.clone(),
+                        gone: true,
+                        reason: "This table no longer exists on the server".to_string(),
+                    });
+                }
+            }
+            Err(error) => {
+                let reason = error_text(error);
+                if !is_listed {
+                    stale.push(StaleTable {
+                        id: id.clone(),
+                        gone: false,
+                        reason: reason.clone(),
+                    });
+                }
+                last_error = Some(reason);
+            }
+        }
+    }
+    if let Some(reason) = last_error {
+        if !answered {
+            return Err(PokerError::NetworkError(reason));
+        }
+    }
+
+    // Remembered tables first, in remembered order; then the other public
+    // tables, newest first.
+    let mut tables: Vec<LobbyTable> = Vec::new();
+    for id in &known {
+        let from_listing = listed.iter().find(|table| &table.room.id == id);
+        let detail = details.iter().find(|table| &table.room.id == id);
+        let merged = match (from_listing, detail) {
+            (Some(listing), Some(detail)) => Some(LobbyTable {
+                listed: true,
+                created_ms: listing.created_ms,
+                avg_pot: listing.avg_pot,
+                hands_per_hour: listing.hands_per_hour,
+                waiting: listing.waiting,
+                ..detail.clone()
+            }),
+            (Some(listing), None) => Some(listing.clone()),
+            (None, Some(detail)) => Some(detail.clone()),
+            (None, None) => None,
+        };
+        if let Some(mut table) = merged {
+            table.remembered = true;
+            tables.push(table);
+        }
+    }
+    let mut others: Vec<LobbyTable> = listed
+        .into_iter()
+        .filter(|table| !known.contains(&table.room.id))
+        .map(|listing| match details.iter().find(|table| table.room.id == listing.room.id) {
+            Some(detail) => LobbyTable {
+                listed: true,
+                remembered: false,
+                created_ms: listing.created_ms,
+                avg_pot: listing.avg_pot,
+                hands_per_hour: listing.hands_per_hour,
+                waiting: listing.waiting,
+                ..detail.clone()
+            },
+            None => listing,
+        })
+        .collect();
+    others.sort_by(|a, b| {
+        b.created_ms
+            .unwrap_or(0.0)
+            .partial_cmp(&a.created_ms.unwrap_or(0.0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    tables.extend(others);
+
+    Ok(LobbySnapshot {
+        tables,
+        stale,
+        public_listing,
+    })
+}
+
+/// Sit down at a table from the lobby, sending the table password. Used for
+/// private tables, whose password the game page does not ask for. Being
+/// seated already counts as success.
+pub async fn join_with_password(table_id: &str, buy_in: i64, password: &str) -> Result<(), String> {
+    let result: Result<Value, PokerError> = api::post(
+        &format!("/api/tables/{}/join", table_id),
+        &json!({ "buyIn": buy_in, "password": password }),
+        Auth::Bearer,
+    )
+    .await;
+    match result {
+        Ok(_) => {}
+        Err(PokerError::GameError(message)) if message.contains("already at table") => {}
+        Err(error) => return Err(error_text(error)),
+    }
+    table_service::remember_table(table_id);
+    Ok(())
+}
+
+/// The message inside a backend error, without the error-kind prefix.
+pub fn error_text(error: PokerError) -> String {
+    match error {
+        PokerError::GameError(message)
+        | PokerError::AuthenticationError(message)
+        | PokerError::NetworkError(message) => message,
+        other => other.to_string(),
+    }
+}
+
+/// Pull a table id out of what a player pasted: a bare id or a `/game/<id>`
+/// invite link. `None` when it is not shaped like a table id.
+pub fn parse_table_reference(input: &str) -> Option<String> {
+    let trimmed = input.trim();
+    let without_query = trimmed.split(['?', '#']).next().unwrap_or_default();
+    let candidate = without_query
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
+        .unwrap_or_default()
+        .trim();
+    uuid::Uuid::parse_str(candidate)
+        .ok()
+        .map(|id| id.hyphenated().to_string())
+}
+
+/// Shareable link that opens the table in this client.
+pub fn invite_link(table_id: &str) -> String {
+    let origin = web_sys::window()
+        .and_then(|window| window.location().origin().ok())
+        .unwrap_or_default();
+    format!("{}/game/{}", origin, table_id)
+}
+
+// ---------------------------------------------------------------------------
+// Sorting and filtering
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, Default)]
+pub enum RoomSort {
+    /// The order tables were last created or joined from this browser.
+    #[default]
+    Recent,
+    MostPlayers,
+    StakesLowHigh,
+    StakesHighLow,
+}
+
+impl RoomSort {
+    pub const ALL: [RoomSort; 4] = [
+        RoomSort::Recent,
+        RoomSort::MostPlayers,
+        RoomSort::StakesLowHigh,
+        RoomSort::StakesHighLow,
+    ];
+
+    pub fn key(self) -> &'static str {
+        match self {
+            RoomSort::Recent => "recent",
+            RoomSort::MostPlayers => "players",
+            RoomSort::StakesLowHigh => "stakes_asc",
+            RoomSort::StakesHighLow => "stakes_desc",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            RoomSort::Recent => "Recent first",
+            RoomSort::MostPlayers => "Most players",
+            RoomSort::StakesLowHigh => "Stakes: low to high",
+            RoomSort::StakesHighLow => "Stakes: high to low",
+        }
+    }
+
+    pub fn from_key(key: &str) -> RoomSort {
+        Self::ALL
+            .into_iter()
+            .find(|sort| sort.key() == key)
+            .unwrap_or_default()
+    }
+}
+
+pub fn saved_sort() -> RoomSort {
+    LocalStorage::get::<RoomSort>(SORT_KEY).unwrap_or_default()
+}
+
+pub fn save_sort(sort: RoomSort) {
+    let _ = LocalStorage::set(SORT_KEY, sort);
+}
+
+/// A filter that hides nothing.
+pub fn default_filter() -> RoomFilter {
+    RoomFilter {
+        min_stakes: None,
+        max_stakes: None,
+        max_players_filter: None,
+        game_types: Vec::new(),
+        show_full_rooms: true,
+        show_empty_rooms: true,
+    }
+}
+
+pub fn saved_filter() -> RoomFilter {
+    LocalStorage::get::<RoomFilter>(FILTER_KEY).unwrap_or_else(|_| default_filter())
+}
+
+pub fn save_filter(filter: &RoomFilter) {
+    if *filter == default_filter() {
+        LocalStorage::delete(FILTER_KEY);
+    } else {
+        let _ = LocalStorage::set(FILTER_KEY, filter);
+    }
+}
+
+/// Table-size buckets used by the "Table size" filter, stored in
+/// `RoomFilter::max_players_filter` as the bucket's upper bound.
+pub fn size_bucket(max_players: u8) -> u8 {
+    match max_players {
+        0..=2 => 2,
+        3..=6 => 6,
+        _ => 10,
+    }
+}
+
+pub fn matches_filter(table: &LobbyTable, filter: &RoomFilter) -> bool {
+    let room = &table.room;
+    if !filter.game_types.is_empty() && !filter.game_types.contains(&room.game_type) {
+        return false;
+    }
+    if filter.min_stakes.is_some_and(|min| room.big_blind < min) {
+        return false;
+    }
+    if filter.max_stakes.is_some_and(|max| room.big_blind > max) {
+        return false;
+    }
+    if filter
+        .max_players_filter
+        .is_some_and(|bucket| size_bucket(room.max_players) != bucket)
+    {
+        return false;
+    }
+    if room.current_players == 0 && !filter.show_empty_rooms {
+        return false;
+    }
+    if table.is_full() && !filter.show_full_rooms {
+        return false;
+    }
+    true
+}
+
+/// Apply the filter, then order. `tables` arrives most-recent-first and the
+/// sorts are stable, so recency breaks ties.
+pub fn visible_tables(tables: &[LobbyTable], filter: &RoomFilter, sort: RoomSort) -> Vec<LobbyTable> {
+    let mut visible: Vec<LobbyTable> = tables
+        .iter()
+        .filter(|table| matches_filter(table, filter))
+        .cloned()
+        .collect();
+    match sort {
+        RoomSort::Recent => {}
+        RoomSort::MostPlayers => {
+            visible.sort_by(|a, b| b.room.current_players.cmp(&a.room.current_players))
+        }
+        RoomSort::StakesLowHigh => visible.sort_by_key(|table| table.room.big_blind),
+        RoomSort::StakesHighLow => {
+            visible.sort_by(|a, b| b.room.big_blind.cmp(&a.room.big_blind))
+        }
+    }
+    visible
+}
+
+/// Outcome of looking for a table to quick-join.
+#[derive(Debug, Clone, PartialEq)]
+pub enum QuickJoin {
+    Table(String),
+    Unavailable(String),
+}
+
+/// Pick a table to sit at: one with a free seat that the bankroll can afford,
+/// preferring tables where opponents are already waiting (fullest first), then
+/// the most recently visited.
+pub fn pick_quick_join(
+    all: &[LobbyTable],
+    visible: &[LobbyTable],
+    my_id: &str,
+    bankroll: i64,
+) -> QuickJoin {
+    if all.is_empty() {
+        return QuickJoin::Unavailable(
+            "There are no tables yet. Create a table, or paste a table ID or invite link from another player."
+                .to_string(),
+        );
+    }
+    if visible.is_empty() {
+        return QuickJoin::Unavailable(
+            "Your filters hide every table. Reset the filters and try again.".to_string(),
+        );
+    }
+
+    let open: Vec<&LobbyTable> = visible
+        .iter()
+        .filter(|table| {
+            // Private tables need their password, so they are never picked.
+            !table.is_full() && !table.room.is_private && table.seat_of(my_id).is_none()
+        })
+        .collect();
+    if open.is_empty() {
+        let seated_everywhere = visible.iter().all(|table| table.seat_of(my_id).is_some());
+        return QuickJoin::Unavailable(if seated_everywhere {
+            "You already have a seat at every table shown. Use \"Return to table\" on a card, or create a new table."
+                .to_string()
+        } else if visible.len() == 1 {
+            "The only table shown is full or private. Create a new table or try again when a seat opens.".to_string()
+        } else {
+            format!(
+                "All {} tables shown are full, private, or already have you seated. Create a new table or try again when a seat opens.",
+                visible.len()
+            )
+        });
+    }
+
+    let affordable: Vec<&LobbyTable> = open
+        .iter()
+        .copied()
+        .filter(|table| table.room.min_buy_in <= bankroll)
+        .collect();
+    if affordable.is_empty() {
+        let cheapest = open
+            .iter()
+            .map(|table| table.room.min_buy_in)
+            .min()
+            .unwrap_or_default();
+        return QuickJoin::Unavailable(format!(
+            "Your bankroll of {} chips is below the smallest buy-in among the open tables ({} chips).",
+            format_chips(bankroll),
+            format_chips(cheapest)
+        ));
+    }
+
+    // `max_by_key` returns the last maximum, so walk in reverse to keep the
+    // most recent table on ties.
+    affordable
+        .iter()
+        .rev()
+        .max_by_key(|table| table.room.current_players)
+        .map(|table| QuickJoin::Table(table.room.id.clone()))
+        .unwrap_or_else(|| QuickJoin::Unavailable("No table is available.".to_string()))
+}
+
+// ---------------------------------------------------------------------------
+// Players seen at tables, and local favourites
+// ---------------------------------------------------------------------------
+
+/// Where a player is sitting.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PlayerSeat {
+    pub table_id: String,
+    pub table_name: String,
+    pub chips: i64,
+    pub seat: i64,
+    pub stakes: String,
+}
+
+/// A player seen at one or more of the tables in the lobby list.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeenPlayer {
+    pub id: String,
+    pub username: String,
+    pub seats: Vec<PlayerSeat>,
+}
+
+/// Everyone seated at the given tables, one entry per player, by username.
+pub fn players_at_tables(tables: &[LobbyTable]) -> Vec<SeenPlayer> {
+    let mut seen: Vec<SeenPlayer> = Vec::new();
+    for table in tables {
+        for player in &table.players {
+            let seat = PlayerSeat {
+                table_id: table.room.id.clone(),
+                table_name: table.room.name.clone(),
+                chips: player.chips,
+                seat: player.seat,
+                stakes: format_stakes(table.room.small_blind, table.room.big_blind),
+            };
+            match seen.iter_mut().find(|entry| entry.id == player.id) {
+                Some(entry) => entry.seats.push(seat),
+                None => seen.push(SeenPlayer {
+                    id: player.id.clone(),
+                    username: player.username.clone(),
+                    seats: vec![seat],
+                }),
+            }
+        }
+    }
+    seen.sort_by_key(|player| player.username.to_lowercase());
+    seen
+}
+
+// ---------------------------------------------------------------------------
+// Friends (`/api/friends/*`)
+// ---------------------------------------------------------------------------
+
+/// A friend, or the sender of an incoming friend request.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Friend {
+    /// Id of the friendship/request row; accept, reject and remove use it.
+    pub friendship_id: i64,
+    pub user_id: String,
+    pub username: String,
+    pub display_name: String,
+    pub is_online: bool,
+}
+
+/// A friend request sent from this browser. The server has no "sent requests"
+/// listing, so this is what the lobby knows about them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SentRequest {
+    pub user_id: String,
+    pub username: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SocialSnapshot {
+    pub friends: Vec<Friend>,
+    /// Requests other players have sent to the signed-in player.
+    pub incoming: Vec<Friend>,
+}
+
+fn friend_from(entry: &Value) -> Option<Friend> {
+    let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
+    let username = text("username").or_else(|| text("displayName"))?;
+    Some(Friend {
+        friendship_id: entry
+            .get("friendshipId")
+            .or_else(|| entry.get("id"))
+            .and_then(Value::as_i64)?,
+        user_id: text("userId").or_else(|| text("playerId"))?,
+        display_name: text("displayName")
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| username.clone()),
+        username,
+        is_online: entry.get("isOnline").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+fn friends_in(data: &Value, key: &str) -> Vec<Friend> {
+    data.get(key)
+        .and_then(Value::as_array)
+        .or_else(|| data.as_array())
+        .map(|entries| entries.iter().filter_map(friend_from).collect())
+        .unwrap_or_default()
+}
+
+/// Friends and incoming requests. `Ok(None)` when the server has no friends
+/// API (old backend): the caller falls back to browser-only favourites.
+pub async fn load_social() -> Result<Option<SocialSnapshot>, PokerError> {
+    let friends: Value = match api::get("/api/friends", Auth::Bearer).await {
+        Ok(data) => data,
+        Err(PokerError::GameError(message)) if says_not_found(&message) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let requests: Value = api::get("/api/friends/requests", Auth::Bearer).await?;
+    let mut friends = friends_in(&friends, "friends");
+    friends.sort_by_key(|friend| (!friend.is_online, friend.display_name.to_lowercase()));
+    Ok(Some(SocialSnapshot {
+        friends,
+        incoming: friends_in(&requests, "requests"),
+    }))
+}
+
+/// Ask a player to be friends. A request that already exists counts as sent.
+pub async fn send_friend_request(user_id: &str) -> Result<(), String> {
+    let result: Result<Value, PokerError> = api::post(
+        "/api/friends/request",
+        &json!({ "receiverId": user_id }),
+        Auth::Bearer,
+    )
+    .await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(PokerError::GameError(message)) if message.contains("already exists") => Ok(()),
+        Err(error) => Err(error_text(error)),
+    }
+}
+
+pub async fn accept_friend_request(friendship_id: i64) -> Result<(), String> {
+    api::post::<Value, Value>(
+        &format!("/api/friends/{}/accept", friendship_id),
+        &json!({}),
+        Auth::Bearer,
+    )
+    .await
+    .map(|_| ())
+    .map_err(error_text)
+}
+
+pub async fn reject_friend_request(friendship_id: i64) -> Result<(), String> {
+    api::post::<Value, Value>(
+        &format!("/api/friends/{}/reject", friendship_id),
+        &json!({}),
+        Auth::Bearer,
+    )
+    .await
+    .map(|_| ())
+    .map_err(error_text)
+}
+
+/// `DELETE /api/friends/:userId` (the friend's player id; the friendship id is
+/// accepted but removes nothing). The shared API client has no DELETE helper,
+/// so this request is made directly.
+pub async fn remove_friend(user_id: &str) -> Result<(), String> {
+    let token = api::access_token().ok_or_else(|| "Please sign in again".to_string())?;
+    let url = format!("{}/api/friends/{}", config::api_base(), user_id);
+    let response = Request::delete(&url)
+        .header("Authorization", &format!("Bearer {}", token))
+        .send()
+        .await
+        .map_err(|error| format!("Could not reach the poker server ({})", error))?;
+    if response.ok() {
+        Ok(())
+    } else {
+        let body: Value = response.json().await.unwrap_or(Value::Null);
+        Err(body
+            .get("error")
+            .and_then(|error| error.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Request failed with status {}", response.status())))
+    }
+}
+
+fn sent_requests_key(my_id: &str) -> String {
+    format!("{}:{}", SENT_REQUESTS_KEY, my_id)
+}
+
+pub fn sent_requests(my_id: &str) -> Vec<SentRequest> {
+    LocalStorage::get::<Vec<SentRequest>>(sent_requests_key(my_id)).unwrap_or_default()
+}
+
+pub fn remember_sent_request(my_id: &str, user_id: &str, username: &str) -> Vec<SentRequest> {
+    let mut list = sent_requests(my_id);
+    if !list.iter().any(|request| request.user_id == user_id) {
+        list.push(SentRequest {
+            user_id: user_id.to_string(),
+            username: username.to_string(),
+        });
+        let _ = LocalStorage::set(sent_requests_key(my_id), &list);
+    }
+    list
+}
+
+pub fn forget_sent_request(my_id: &str, user_id: &str) -> Vec<SentRequest> {
+    let mut list = sent_requests(my_id);
+    list.retain(|request| request.user_id != user_id);
+    let _ = LocalStorage::set(sent_requests_key(my_id), &list);
+    list
+}
+
+/// Drop remembered requests that have turned into friendships or have been
+/// answered by a request coming the other way.
+pub fn prune_sent_requests(my_id: &str, social: &SocialSnapshot) -> Vec<SentRequest> {
+    let mut list = sent_requests(my_id);
+    let before = list.len();
+    list.retain(|request| {
+        !social
+            .friends
+            .iter()
+            .chain(social.incoming.iter())
+            .any(|friend| friend.user_id == request.user_id)
+    });
+    if list.len() != before {
+        let _ = LocalStorage::set(sent_requests_key(my_id), &list);
+    }
+    list
+}
+
+/// Everything the lobby knows about the player's social graph.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SocialView {
+    /// `Some(true)`: the server's friends API is in use. `Some(false)`: the
+    /// server has none and browser-only favourites stand in. `None`: not known yet.
+    pub server: Option<bool>,
+    pub friends: Vec<Friend>,
+    pub incoming: Vec<Friend>,
+    pub sent: Vec<SentRequest>,
+    pub favourites: Vec<Favourite>,
+    /// Player whose friend action is in flight.
+    pub busy: Option<String>,
+}
+
+/// How another player relates to the signed-in one.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Relation {
+    Me,
+    Friend { friendship_id: i64, is_online: bool },
+    /// They have asked to be friends.
+    Incoming { friendship_id: i64 },
+    /// A request was sent to them from this browser.
+    Sent,
+    Stranger,
+    /// Old backend only: in or out of the browser-only favourites.
+    Favourite,
+    NotFavourite,
+    /// Friends have not loaded yet.
+    Unknown,
+}
+
+impl SocialView {
+    pub fn relation(&self, player_id: &str, my_id: &str) -> Relation {
+        if player_id == my_id {
+            return Relation::Me;
+        }
+        match self.server {
+            None => Relation::Unknown,
+            Some(false) => {
+                if self.favourites.iter().any(|favourite| favourite.id == player_id) {
+                    Relation::Favourite
+                } else {
+                    Relation::NotFavourite
+                }
+            }
+            Some(true) => {
+                if let Some(friend) = self.friends.iter().find(|friend| friend.user_id == player_id) {
+                    Relation::Friend {
+                        friendship_id: friend.friendship_id,
+                        is_online: friend.is_online,
+                    }
+                } else if let Some(request) =
+                    self.incoming.iter().find(|request| request.user_id == player_id)
+                {
+                    Relation::Incoming {
+                        friendship_id: request.friendship_id,
+                    }
+                } else if self.sent.iter().any(|request| request.user_id == player_id) {
+                    Relation::Sent
+                } else {
+                    Relation::Stranger
+                }
+            }
+        }
+    }
+
+    pub fn is_busy(&self, player_id: &str) -> bool {
+        self.busy.as_deref() == Some(player_id)
+    }
+}
+
+/// Something the player asked to do about another player.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SocialAction {
+    SendRequest { user_id: String, username: String },
+    Accept { friendship_id: i64, user_id: String, username: String },
+    Decline { friendship_id: i64, user_id: String, username: String },
+    RemoveFriend { friendship_id: i64, user_id: String, username: String },
+    /// Old backend only.
+    SetFavourite { user_id: String, username: String, on: bool },
+}
+
+impl SocialAction {
+    pub fn user_id(&self) -> &str {
+        match self {
+            SocialAction::SendRequest { user_id, .. }
+            | SocialAction::Accept { user_id, .. }
+            | SocialAction::Decline { user_id, .. }
+            | SocialAction::RemoveFriend { user_id, .. }
+            | SocialAction::SetFavourite { user_id, .. } => user_id,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Profiles (`/api/profiles/:id`, `/api/players/:id/statistics`)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum ProfileInfo {
+    /// The player has made their profile public.
+    Public { display_name: String, bio: String },
+    /// The player has no public profile (private, or never set one up).
+    Private,
+    /// The server has no profiles, or could not be asked.
+    Unavailable,
+}
+
+pub async fn fetch_profile(player_id: &str) -> ProfileInfo {
+    match api::get::<Value>(&format!("/api/profiles/{}", player_id), Auth::Bearer).await {
+        Ok(profile) => ProfileInfo::Public {
+            display_name: profile
+                .get("displayName")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string(),
+            bio: profile
+                .get("bio")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string(),
+        },
+        // 404 "Profile unavailable" (private) or "Profile not found" (never set up).
+        Err(PokerError::GameError(message))
+            if message.to_lowercase().contains("unavailable")
+                || message.to_lowercase().contains("profile not found") =>
+        {
+            ProfileInfo::Private
+        }
+        Err(_) => ProfileInfo::Unavailable,
+    }
+}
+
+/// `handsPlayed` -> `Hands played`.
+fn label_from_key(key: &str) -> String {
+    let mut label = String::new();
+    for (index, ch) in key.chars().enumerate() {
+        if ch == '_' {
+            label.push(' ');
+        } else if ch.is_uppercase() && index > 0 {
+            label.push(' ');
+            label.extend(ch.to_lowercase());
+        } else if index == 0 {
+            label.extend(ch.to_uppercase());
+        } else {
+            label.push(ch);
+        }
+    }
+    label
+}
+
+/// A player's statistics as label/value pairs, exactly as the server reports
+/// them. Empty when the server has none or does not share them (it answers 403
+/// for other players and 404 until a player has a recorded hand).
+pub async fn fetch_statistics(player_id: &str) -> Vec<(String, String)> {
+    let Ok(data) =
+        api::get::<Value>(&format!("/api/players/{}/statistics", player_id), Auth::Bearer).await
+    else {
+        return Vec::new();
+    };
+    let stats = data.get("statistics").unwrap_or(&data);
+    let Some(fields) = stats.as_object() else {
+        return Vec::new();
+    };
+    fields
+        .iter()
+        .filter(|(key, _)| !key.to_lowercase().ends_with("id"))
+        .filter_map(|(key, value)| {
+            let number = value.as_f64()?;
+            let shown = if number.fract() == 0.0 {
+                format_chips(number as i64)
+            } else {
+                format!("{:.1}", number)
+            };
+            Some((label_from_key(key), shown))
+        })
+        .collect()
+}
+
+// ---------------------------------------------------------------------------
+// Browser-only favourites (fallback for a backend without a friends API)
+// ---------------------------------------------------------------------------
+
+/// A player saved to this browser's favourites list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Favourite {
+    pub id: String,
+    pub username: String,
+    /// Milliseconds since the epoch.
+    pub added_at: f64,
+}
+
+pub fn favourites() -> Vec<Favourite> {
+    LocalStorage::get::<Vec<Favourite>>(FAVOURITES_KEY).unwrap_or_default()
+}
+
+pub fn add_favourite(id: &str, username: &str) -> Vec<Favourite> {
+    let mut list = favourites();
+    if !list.iter().any(|favourite| favourite.id == id) {
+        list.push(Favourite {
+            id: id.to_string(),
+            username: username.to_string(),
+            added_at: js_sys::Date::now(),
+        });
+        list.sort_by_key(|favourite| favourite.username.to_lowercase());
+        let _ = LocalStorage::set(FAVOURITES_KEY, &list);
+    }
+    list
+}
+
+pub fn remove_favourite(id: &str) -> Vec<Favourite> {
+    let mut list = favourites();
+    list.retain(|favourite| favourite.id != id);
+    let _ = LocalStorage::set(FAVOURITES_KEY, &list);
+    list
+}
+
+// ---------------------------------------------------------------------------
+// Formatting
+// ---------------------------------------------------------------------------
+
+/// `12500` -> `12,500`.
+pub fn format_chips(amount: i64) -> String {
+    let digits = amount.unsigned_abs().to_string();
+    let mut out = String::with_capacity(digits.len() + digits.len() / 3 + 1);
+    for (index, ch) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    if amount < 0 {
+        out.insert(0, '-');
+    }
+    out
+}
+
+pub fn format_stakes(small_blind: i64, big_blind: i64) -> String {
+    format!("{}/{}", format_chips(small_blind), format_chips(big_blind))
+}
+
+pub fn game_type_name(game_type: &GameType) -> &'static str {
+    match game_type {
+        GameType::TexasHoldem => "Texas Hold'em",
+        GameType::Omaha => "Omaha",
+        GameType::OmahaHiLo => "Omaha Hi-Lo",
+        GameType::SevenCardStud => "Seven Card Stud",
+    }
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 d ago".
+pub fn time_ago(timestamp_ms: f64) -> String {
+    let seconds = ((js_sys::Date::now() - timestamp_ms) / 1000.0).max(0.0);
+    if seconds < 60.0 {
+        "just now".to_string()
+    } else if seconds < 3600.0 {
+        format!("{} min ago", (seconds / 60.0) as i64)
+    } else if seconds < 86_400.0 {
+        format!("{} h ago", (seconds / 3600.0) as i64)
+    } else {
+        format!("{} d ago", (seconds / 86_400.0) as i64)
+    }
+}
+
+/// Current local time as `HH:MM:SS`.
+pub fn clock_time() -> String {
+    let now = js_sys::Date::new_0();
+    format!(
+        "{:02}:{:02}:{:02}",
+        now.get_hours(),
+        now.get_minutes(),
+        now.get_seconds()
+    )
+}
+
+/// First letter of a name, upper-cased, for avatar circles.
+pub fn initial(name: &str) -> String {
+    name.chars()
+        .find(|c| c.is_alphanumeric())
+        .map(|c| c.to_uppercase().to_string())
+        .unwrap_or_else(|| "?".to_string())
+}
+
+// ---------------------------------------------------------------------------
+// Browser helpers
+// ---------------------------------------------------------------------------
+
+/// Copy text with `navigator.clipboard.writeText`. Returns false when the
+/// browser has no clipboard API (the caller then shows the text instead).
+pub fn copy_to_clipboard(text: &str) -> bool {
+    let Some(window) = web_sys::window() else {
+        return false;
+    };
+    let get = |target: &JsValue, key: &str| js_sys::Reflect::get(target, &JsValue::from_str(key)).ok();
+    let Some(clipboard) = get(&window, "navigator").and_then(|nav| get(&nav, "clipboard")) else {
+        return false;
+    };
+    if clipboard.is_undefined() || clipboard.is_null() {
+        return false;
+    }
+    let Some(write) = get(&clipboard, "writeText").and_then(|f| f.dyn_into::<js_sys::Function>().ok())
+    else {
+        return false;
+    };
+    write.call1(&clipboard, &JsValue::from_str(text)).is_ok()
+}
+
+/// True while the browser tab is in the background.
+pub fn page_hidden() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .map(|document| document.hidden())
+        .unwrap_or(false)
+}

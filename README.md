@@ -10,133 +10,103 @@ A modern poker client built with Rust and WebAssembly, using the Yew framework f
 - **Authentication System**: Secure user authentication and session management
 - **Professional Design**: Casino-quality visual theme with premium styling
 - **Responsive Design**: Mobile-friendly layouts with modern CSS
-- **Component Library**: Comprehensive UI components with accessibility features
 
 ## 🛠️ Technology Stack
 
 - **Language**: Rust
 - **Frontend Framework**: Yew v0.21
-- **Build Tool**: Cargo (WebAssembly target)
+- **Build Tool**: Trunk (Cargo, WebAssembly target)
 - **Target**: `wasm32-unknown-unknown`
 - **Styling**: CSS3 with modern layouts
 - **Communication**: WebSockets via gloo-net
 
 ## 📋 Prerequisites
 
-- [Rust](https://rustup.rs/) (latest stable version)
-- WebAssembly target: `rustup target add wasm32-unknown-unknown`
-- Modern web browser with WebAssembly support
+- [Rust](https://rustup.rs/) (stable) with the WebAssembly target: `rustup target add wasm32-unknown-unknown`
+- [Trunk](https://trunkrs.dev/): `cargo install trunk`
 
-## 🔧 Installation
+## 🎮 Development
 
-1. Clone the repository:
 ```bash
-git clone <repository-url>
-cd primoPokerWasmClient
+# run against a local backend (wrangler dev) with live reload on http://127.0.0.1:8080
+PRIMO_API_URL=http://127.0.0.1:8787 trunk serve
+
+# production build into dist/ (uses the deployed backend unless PRIMO_API_URL is set)
+trunk build --release
+
+# type check only
+cargo check --target wasm32-unknown-unknown
+
+# unit tests (pure logic: validation, formatting, error mapping); these run natively
+cargo test --lib
 ```
 
-2. Install the WebAssembly target:
-```bash
-rustup target add wasm32-unknown-unknown
-```
-
-3. Build the project:
-```bash
-cargo build --target wasm32-unknown-unknown
-```
+`index.html` is the Trunk entry point. It copies `styles/` and `assets/` into
+the build with `data-trunk rel="copy-dir"` links; `styles/main.css` imports the
+other stylesheets. The app is a single-page app, so the host must serve
+`index.html` for unknown paths (`/lobby`, `/game/<id>`, ...).
 
 ## 🏗️ Project Structure
 
 ```
-primoPokerWasmClient/
-├── src/
-│   ├── app.rs              # Main application component
-│   ├── auth.rs             # Authentication logic
-│   ├── game.rs             # Game state management
-│   ├── lib.rs              # Library root
-│   ├── types.rs            # Type definitions
-│   ├── components/         # UI components
-│   │   ├── mod.rs
-│   │   ├── common.rs       # Shared components
-│   │   ├── auth.rs         # Authentication components
-│   │   ├── lobby.rs        # Lobby interface
-│   │   ├── game.rs         # Game interface
-│   │   ├── pages.rs        # Page components
-│   │   └── profile.rs      # Profile components
-│   ├── services/           # Business logic services
-│   │   ├── mod.rs
-│   │   ├── auth_service.rs # Authentication service
-│   │   └── websocket_service.rs # WebSocket handling
-│   ├── networking/         # Network communication
-│   │   └── mod.rs
-│   ├── graphics/           # Graphics and rendering
-│   │   └── mod.rs
-│   └── utils/              # Utility functions
-│       └── mod.rs
-├── styles/
-│   └── main.css            # Main stylesheet
-├── Cargo.toml              # Project configuration
-├── Trunk.toml              # Trunk build configuration
-└── index.html              # HTML entry point
+src/
+├── lib.rs                 # entry point (mounts the app)
+├── app.rs                 # app shell: session state, route guards, server banner
+├── config.rs              # API / WebSocket base URL
+├── types.rs               # routes and shared types
+├── components/
+│   ├── common.rs          # header, footer, component gallery widgets
+│   ├── auth.rs            # sign-in and registration pages, form field
+│   ├── profile.rs         # profile: account, bankroll, transactions
+│   ├── pages.rs           # home, rules, help, 404
+│   ├── lobby/             # lobby
+│   ├── game/              # poker table
+│   └── demo.rs            # component gallery at /demo (development only, not linked)
+├── services/
+│   ├── api.rs             # HTTP client, token storage, refresh, session events
+│   ├── auth_service.rs    # login, register, profile, wallet
+│   ├── table_service.rs   # tables: create, join, leave, look up
+│   ├── protocol.rs        # WebSocket message types
+│   └── websocket_service.rs
+└── utils/                 # validation and formatting (unit tested)
+styles/                    # main.css + page stylesheets
+assets/                    # logos and textures
 ```
 
-## 🔑 Key Dependencies
+## 🔐 Accounts and sessions
 
-- **yew** v0.21 - React-like framework for Rust/WebAssembly
-- **gloo-net** - HTTP requests and WebSocket communication
-- **serde** - Serialization framework
-- **uuid** - UUID generation with serde support
-- **chrono** - Date and time handling
-- **yew-router** - Client-side routing
-
-## 🎮 Development
-
-### Building for Development
-```bash
-cargo build --target wasm32-unknown-unknown
-```
-
-### Building for Release
-```bash
-cargo build --target wasm32-unknown-unknown --release
-```
-
-### Running Tests
-```bash
-cargo test
-```
-
-## 🌐 Architecture
-
-### Component Architecture
-The application follows a component-based architecture with:
-
-- **App Component**: Root component handling routing and global state
-- **Page Components**: Auth, Lobby, Game, Profile pages
-- **Service Layer**: Authentication and WebSocket services
-- **State Management**: Centralized game state and user session
-
-### Communication Flow
-1. **Authentication**: HTTP requests for login/register
-2. **Real-time Updates**: WebSocket connection for game events
-3. **State Updates**: Reactive UI updates via Yew's virtual DOM
-
-## 🔐 Authentication
-
-The authentication system includes:
-- ✅ User registration with validation
-- ✅ User login with "remember me" functionality  
-- ✅ JWT token management (mock implementation)
-- ✅ Session persistence via browser storage
-- ✅ Authentication-aware routing and navigation
-- ✅ Professional UI with loading states and error handling
-- 🔄 Token refresh mechanism (ready for backend)
-
-### Authentication Features:
-- **LoginPage**: Username/email + password with validation
-- **RegisterPage**: Full registration form with real-time validation
-- **Session Management**: Persistent login across browser sessions
-- **Security**: Form validation, error handling, logout functionality
+- **Sign in / register** against `/api/auth/login` and `/api/auth/register`.
+  Client-side validation mirrors the backend: usernames 3-20 characters from
+  `[A-Za-z0-9_-]`, an email of the form `name@host.tld`, passwords of at least
+  6 characters. Backend errors (wrong password, unknown user, duplicate
+  username or email) are shown on the field they belong to.
+- **Remember me**: with it the session (tokens and user) is kept in
+  localStorage; without it in sessionStorage, so it ends with the tab.
+  Registration always remembers.
+- **Route guards**: `/lobby`, `/game/:id` and `/profile` need a session and
+  otherwise redirect to `/login`, returning to the requested page after
+  sign-in (this is what makes a table invite link work for a signed-out
+  friend). `/login` and `/register` redirect to the lobby when signed in.
+- **Expired tokens**: a 401 on an authenticated call triggers one shared call
+  to `/api/auth/refresh` and a retry. If the refresh is refused the session is
+  cleared and the guards return the visitor to `/login` with an explanation.
+- **Header**: shows the display name and bankroll (`/api/wallet`), refreshed on
+  start, on page changes and when the tab regains focus. Anything that stores
+  the user (`auth_service::store_user`) updates it immediately.
+- **Profile**: username and email can be changed (`PUT /api/players/me`
+  stores exactly those two fields). Display name, bio and the public/private
+  flag are stored by the profile service (`GET`/`PUT /api/profiles/me`; the
+  display name follows the username rule, the bio is at most 500 characters).
+  On a backend without `/api/profiles/me` the display name falls back to a
+  per-browser setting. Statistics come from `/api/players/:id/statistics`
+  (404 `STATS_NOT_FOUND` is shown as "no statistics yet").
+- **Wallet**: the bankroll is read from `/api/wallet` (both the older
+  `{balance}` and the current `{wallet:{balance}}` shape are understood) and
+  the history from `/api/wallet/transactions`. The profile page adds and
+  removes play chips with `POST /api/wallet/deposit` and `/withdraw`
+  (`{amount, method: "bank", idempotencyKey}`).
+- **Server unreachable**: any failed request raises a banner under the header;
+  the client retries every 5 seconds and clears it when the server answers.
 
 ## 🎨 Visual Design & Branding
 
@@ -161,54 +131,6 @@ The application features a professional casino-quality visual theme:
 - **Casino Theme**: Poker-themed colors and premium aesthetics
 - **Consistency**: Unified visual language across all components
 
-## 🎯 Current Status
-
-**✅ Completed:**
-- Project setup and configuration
-- Dependency management
-- Component structure framework
-- **Authentication system (Phase 1) - COMPLETE**
-  - Full LoginPage and RegisterPage components
-  - Form validation and error handling
-  - Session management and persistence
-  - Authentication-aware navigation
-- **Lobby interface (Phase 2) - COMPLETE**
-  - Room list display and filtering
-  - Create room functionality
-  - Mock real-time updates
-  - Authentication protection
-- **Supporting Components (Phase 3) - COMPLETE**
-  - Comprehensive UI component library with 8 button variants
-  - Badge, Card, Modal, and Toast notification systems
-  - Enhanced form components with validation
-  - Loading states (spinner and skeleton)
-  - Accessibility features (WCAG 2.1 compliance)
-  - Dark mode and responsive design support
-  - Component demo system at `/demo` route
-- **Visual Enhancement & Branding (Phase 3.5) - COMPLETE ✅**
-  - Professional logo suite with SVG assets and fallback text logo
-  - Poker-themed color palette and premium design system
-  - Enhanced CSS with glass morphism, gradients, and animations
-  - Asset infrastructure for graphics, textures, and backgrounds
-  - Google Fonts integration (Playfair Display, Inter, JetBrains Mono)
-  - Professional header with golden gradient branding
-  - Premium home page with hero section and feature cards
-  - Responsive design with mobile-friendly layouts
-  - Casino-quality visual theme throughout
-- WebAssembly compilation and build system
-
-**🚧 Next Phase:**
-- **Phase 4: Game Interface Components**
-  - Interactive poker table visualization with felt textures
-  - Card display and animation system
-  - Player action components and game controls
-  - Advanced UI effects and transitions
-
-**📋 Upcoming:**
-- Phase 5: Backend integration and WebSocket implementation
-- Phase 6: Advanced game features and tournament support
-- Phase 7: Performance optimization and PWA features
-
 ## 🤝 Contributing
 
 1. Fork the repository
@@ -219,14 +141,7 @@ The application features a professional casino-quality visual theme:
 
 ## 📄 License
 
-This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.
-
-## 🐛 Known Issues
-
-- ~~Trunk build tool integration pending~~ ✅ **RESOLVED**
-- ~~Some placeholder components need implementation~~ ✅ **RESOLVED**
-- WebSocket service requires backend integration (mock implementation working)
-- Component library needs expansion for Phase 3
+MIT, as declared in `Cargo.toml`.
 
 ## 📞 Support
 
@@ -241,7 +156,9 @@ Built with ❤️ using Rust and WebAssembly
 The client talks to the Primo Poker serverless backend (Cloudflare Workers,
 `AlabamaMike/primoPokerServerlessCF`):
 
-- REST: `/api/auth/*`, `/api/players/me`, `/api/wallet`, `/api/tables/*`
+- REST: `/api/auth/*`, `/api/players/me`, `/api/players/:id/statistics`,
+  `/api/profiles/*`, `/api/wallet/*`, `/api/lobby/tables`, `/api/tables/*`,
+  `/api/friends/*`
 - WebSocket: `wss://<host>/ws?token=<access JWT>&tableId=<table id>`, one
   socket per table, opened after taking a seat with `POST /api/tables/:id/join`
 
@@ -251,5 +168,22 @@ The API base URL is resolved in this order (see `src/config.rs`):
 2. `PRIMO_API_URL` at build time, e.g. `PRIMO_API_URL=http://127.0.0.1:8787 trunk serve`
 3. `https://primo-poker-server.alabamamike.workers.dev`
 
-The deployed backend has no table listing yet, so the lobby shows tables this
-browser has created or joined and offers "Join by ID" for everything else.
+What the deployed backend does, as the client relies on it:
+
+- Public tables are listed in the lobby (`/api/lobby/tables`); private tables
+  are reached by invite link or "Join by ID".
+- A hand is dealt automatically once two players are seated, and the next one
+  follows after each hand. `hand_complete` names the winners and the pot is
+  added to their stacks.
+- Friends (`/api/friends/*`) and public profiles (`/api/profiles/:id`) are
+  available from the lobby.
+- Access tokens last an hour and are renewed with `/api/auth/refresh`.
+
+Known backend gaps (December 2026): `POST /api/tables/:id/join` and `/leave`
+do not move chips between the wallet and the table, so the bankroll is
+unchanged by play; `/api/leaderboards` answers 500; deposits fail with a
+generic 500 once roughly 50,000 chips have been added in a day.
+
+The client also runs against older builds of the backend that lack the lobby
+listing, friends and profiles: the lobby then shows the tables this browser
+has created or joined, and the display name is kept in the browser.

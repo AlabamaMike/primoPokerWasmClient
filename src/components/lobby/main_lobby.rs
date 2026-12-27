@@ -1,86 +1,119 @@
+use gloo_timers::callback::Interval;
 use yew::prelude::*;
 use yew_router::prelude::*;
-use web_sys::HtmlInputElement;
-use chrono::Utc;
-use uuid::Uuid;
 
+use super::controls::{focused_element, input_value};
+use super::lobby_data::{
+    self, error_text, format_chips, initial, LobbySnapshot, LobbyTable, QuickJoin, RoomSort,
+    SocialAction, SocialSnapshot, SocialView, StaleTable,
+};
+use super::{
+    CreateRoomModal, PlayerProfile, PlayerProfileModal, PlayerSidebar, PrivateJoinModal, RoomCard,
+    RoomFilters, StaleTables,
+};
 use crate::services::{auth_service, table_service};
-use crate::types::{User, GameRoom, RoomConfig, RoomFilter, GameType, AppRoute, PlayerStats, PlayerStatus, PokerError};
-use super::{RoomFilters, RoomCard, PlayerSidebar, PlayerProfileModal};
+use crate::types::{AppRoute, GameRoom, PokerError, RoomFilter, User};
 
-#[derive(Clone, Default)]
-pub struct CreateRoomForm {
-    pub name: String,
-    pub game_type: GameType,
-    pub max_players: u8,
-    pub small_blind: i64,
-    pub big_blind: i64,
-    pub min_buy_in: i64,
-    pub max_buy_in: i64,
-    pub is_private: bool,
-    pub password: String,
+/// How often the table list is reloaded while the lobby is open.
+const REFRESH_INTERVAL_MS: u32 = 10_000;
+/// Friends and requests are reloaded on every this-many-th list refresh.
+const SOCIAL_EVERY_N_TICKS: u32 = 3;
+
+/// The bankroll to hold buy-ins against. When the wallet could not be read
+/// the amount is unknown, and nothing is ruled out on its account: the server
+/// decides when the player sits down.
+fn spendable(user: &User) -> i64 {
+    if user.wallet_known {
+        user.chips
+    } else {
+        i64::MAX
+    }
+}
+
+#[derive(Clone, PartialEq)]
+enum NoticeKind {
+    Info,
+    Success,
+    Error,
+}
+
+#[derive(Clone, PartialEq)]
+struct Notice {
+    kind: NoticeKind,
+    text: String,
 }
 
 pub struct LobbyPage {
     user: Option<User>,
-    available_rooms: Vec<GameRoom>,
-    filtered_rooms: Vec<GameRoom>,
-    loading: bool,
-    websocket_connected: bool,
-    filter_criteria: RoomFilter,
+    /// Tables in the list, most recently visited first.
+    tables: Vec<LobbyTable>,
+    stale: Vec<StaleTable>,
+    /// The server's public table listing answered on the last load.
+    public_listing: bool,
+    /// The list has been loaded at least once.
+    loaded: bool,
+    /// A list request is in flight.
+    refreshing: bool,
+    /// Why the last list request failed, if it did.
+    load_error: Option<String>,
+    last_updated: Option<String>,
+    /// `None` until the first answer (or failure) from the server.
+    server_online: Option<bool>,
+    filter: RoomFilter,
+    sort: RoomSort,
     show_create_room_modal: bool,
-    error_message: Option<String>,
-    create_room_form: CreateRoomForm,
-    sidebar_collapsed: bool,
-    // Player Profile Modal state
-    show_player_profile: bool,
-    selected_player: Option<User>,
-    selected_player_stats: Option<PlayerStats>,
-    is_selected_player_friend: bool,
-    // Backend state
-    rooms_loading: bool,
-    creating_room: bool,
+    notice: Option<Notice>,
     join_table_id: String,
+    join_error: Option<String>,
+    join_checking: bool,
+    leaving: Option<String>,
+    /// Friends, requests and (old backend) browser-only favourites.
+    social: SocialView,
+    ticks: u32,
+    selected_player: Option<String>,
+    /// Private table being joined from the lobby, with a known password when
+    /// the player has just created it.
+    private_join: Option<(GameRoom, String)>,
+    /// What had focus before a dialog opened, and whether to give it back.
+    dialog_opener: Option<web_sys::HtmlElement>,
+    restore_focus: bool,
+    _refresh_timer: Option<Interval>,
 }
 
 pub enum LobbyMsg {
-    LoadUserData,
     UserDataLoaded(User),
-    RoomsUpdated(Vec<GameRoom>),
-    RoomsLoadFailed(String),
-    RoomCreated(GameRoom),
-    RoomCreateFailed(String),
     UserRefreshed(User),
     SessionExpired,
-    UpdateJoinTableId(String),
-    JoinById,
-    WebSocketConnected,
-    WebSocketDisconnected,
+    /// `manual` is true when the player pressed Refresh.
+    RefreshRooms { manual: bool },
+    Tick,
+    LobbyLoaded(LobbySnapshot),
+    LobbyLoadFailed(String),
     UpdateFilter(RoomFilter),
+    UpdateSort(RoomSort),
     ResetFilters,
-    UpdateFilterGameType(GameType),
-    UpdateFilterStakes(Option<i64>, Option<i64>),
-    UpdateFilterPlayers(Option<u8>),
-    ToggleEmptyRooms,
-    ToggleFullRooms,
-    JoinRoom(String),
     ShowCreateRoomModal,
     HideCreateRoomModal,
-    UpdateCreateRoomForm(String, String), // field_name, value
-    CreateRoom,
-    RefreshRooms,
+    RoomCreated((GameRoom, Option<String>)),
+    UpdateJoinTableId(String),
+    JoinById,
+    JoinByIdChecked(String, Result<Option<LobbyTable>, String>),
+    JoinRoom(String),
     QuickJoin,
-    Error(String),
-    ClearError,
-    ToggleSidebar,
+    LeaveTable(String),
+    LeftTable(String, Result<(), String>),
+    RemoveTable(String),
+    RemoveMissingTables,
+    CopyInvite(String),
     SelectPlayer(String),
-    // Player Profile Modal messages
-    ShowPlayerProfile(String), // player_id
     HidePlayerProfile,
-    AddFriend(String),
-    RemoveFriend(String),
-    SendMessage(String),
-    InviteToGame(String),
+    SocialLoaded(Result<Option<SocialSnapshot>, String>),
+    Social(SocialAction),
+    SocialDone(SocialAction, Result<(), String>),
+    ClosePrivateJoin,
+    /// Seated from the lobby (private table); carries the table id.
+    Joined(String),
+    DismissNotice,
 }
 
 impl Component for LobbyPage {
@@ -89,7 +122,7 @@ impl Component for LobbyPage {
 
     fn create(ctx: &Context<Self>) -> Self {
         let link = ctx.link().clone();
-        
+
         // The lobby needs a signed-in user; anything else goes to the login page.
         match auth_service::stored_user() {
             Some(user) if auth_service::is_signed_in() => {
@@ -98,111 +131,57 @@ impl Component for LobbyPage {
             _ => link.send_message(LobbyMsg::SessionExpired),
         }
 
+        // Dropped (and so cancelled) together with the component.
+        let refresh_timer = {
+            let link = link.clone();
+            Interval::new(REFRESH_INTERVAL_MS, move || link.send_message(LobbyMsg::Tick))
+        };
+
         Self {
             user: None,
-            available_rooms: Vec::new(),
-            filtered_rooms: Vec::new(),
-            loading: true,
-            websocket_connected: false,
-            filter_criteria: RoomFilter {
-                min_stakes: None,
-                max_stakes: None,
-                max_players_filter: None,
-                game_types: vec![GameType::TexasHoldem], // Default filter
-                show_full_rooms: true,
-                show_empty_rooms: true,
-            },
+            tables: Vec::new(),
+            stale: Vec::new(),
+            public_listing: false,
+            loaded: false,
+            refreshing: false,
+            load_error: None,
+            last_updated: None,
+            server_online: None,
+            filter: lobby_data::saved_filter(),
+            sort: lobby_data::saved_sort(),
             show_create_room_modal: false,
-            error_message: None,
-            create_room_form: CreateRoomForm {
-                name: String::new(),
-                game_type: GameType::TexasHoldem,
-                max_players: 6,
-                small_blind: 10,
-                big_blind: 20,
-                min_buy_in: 1000,
-                max_buy_in: 10000,
-                is_private: false,
-                password: String::new(),
-            },
-            sidebar_collapsed: false,
-            // Player Profile Modal state
-            show_player_profile: false,
-            selected_player: None,
-            selected_player_stats: None,
-            is_selected_player_friend: false,
-            rooms_loading: false,
-            creating_room: false,
+            notice: None,
             join_table_id: String::new(),
+            join_error: None,
+            join_checking: false,
+            leaving: None,
+            social: SocialView {
+                favourites: lobby_data::favourites(),
+                ..SocialView::default()
+            },
+            ticks: 0,
+            selected_player: None,
+            private_join: None,
+            dialog_opener: None,
+            restore_focus: false,
+            _refresh_timer: Some(refresh_timer),
         }
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         match msg {
-            LobbyMsg::LoadUserData => {
-                if let Some(user) = auth_service::stored_user() {
-                    ctx.link().send_message(LobbyMsg::UserDataLoaded(user));
-                }
-                false
-            }
             LobbyMsg::UserDataLoaded(user) => {
+                self.social.sent = lobby_data::sent_requests(&user.id.to_string());
                 self.user = Some(user);
-                self.loading = false;
-                
-                self.fetch_rooms(ctx);
-
-                // Confirm the session with the backend and pick up the
-                // current bankroll; an expired session returns to login.
-                let link = ctx.link().clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    match auth_service::refresh_stored_user().await {
-                        Ok(user) => link.send_message(LobbyMsg::UserRefreshed(user)),
-                        Err(PokerError::AuthenticationError(_)) => {
-                            link.send_message(LobbyMsg::SessionExpired)
-                        }
-                        Err(_) => {}
-                    }
-                });
-
-                // The backend has no lobby socket; the indicator reflects
-                // whether the API answers its health check.
-                let link = ctx.link().clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    if table_service::server_reachable().await {
-                        link.send_message(LobbyMsg::WebSocketConnected);
-                    } else {
-                        link.send_message(LobbyMsg::WebSocketDisconnected);
-                    }
-                });
-                true
-            }
-            LobbyMsg::RoomsUpdated(rooms) => {
-                self.rooms_loading = false;
-                self.available_rooms = rooms;
-                self.apply_filters();
-                true
-            }
-            LobbyMsg::RoomsLoadFailed(error) => {
-                self.rooms_loading = false;
-                self.error_message = Some(format!("Could not load tables: {}", error));
-                true
-            }
-            LobbyMsg::RoomCreated(room) => {
-                self.creating_room = false;
-                self.show_create_room_modal = false;
-                self.reset_create_room_form();
-                let navigator = ctx.link().navigator().unwrap();
-                navigator.push(&AppRoute::Game { room_id: room.id });
-                true
-            }
-            LobbyMsg::RoomCreateFailed(error) => {
-                self.creating_room = false;
-                self.error_message = Some(format!("Could not create room: {}", error));
+                self.fetch_lobby(ctx);
+                self.fetch_social(ctx);
+                self.refresh_user(ctx);
                 true
             }
             LobbyMsg::UserRefreshed(user) => {
+                let changed = self.user.as_ref() != Some(&user);
                 self.user = Some(user);
-                true
+                changed
             }
             LobbyMsg::SessionExpired => {
                 crate::services::api::clear_session();
@@ -211,283 +190,373 @@ impl Component for LobbyPage {
                 }
                 false
             }
-            LobbyMsg::UpdateJoinTableId(value) => {
-                self.join_table_id = value;
+            LobbyMsg::RefreshRooms { manual } => {
+                if self.refreshing {
+                    return false;
+                }
+                if manual {
+                    self.refresh_user(ctx);
+                    self.fetch_social(ctx);
+                }
+                self.fetch_lobby(ctx);
                 true
             }
-            LobbyMsg::JoinById => {
-                // Accept a bare table id or a pasted /game/<id> link.
-                let table_id = self
-                    .join_table_id
-                    .trim()
-                    .trim_end_matches('/')
-                    .rsplit('/')
-                    .next()
-                    .unwrap_or_default()
-                    .to_string();
-                if table_id.is_empty() {
-                    self.error_message = Some("Enter a table ID to join".to_string());
+            LobbyMsg::Tick => {
+                // No point polling from a background tab or behind a dialog
+                // the player is typing in.
+                if self.user.is_some()
+                    && !self.refreshing
+                    && !lobby_data::page_hidden()
+                    && !self.show_create_room_modal
+                    && self.private_join.is_none()
+                {
+                    self.ticks += 1;
+                    if self.ticks % SOCIAL_EVERY_N_TICKS == 0 && self.social.server != Some(false) {
+                        self.fetch_social(ctx);
+                    }
+                    self.fetch_lobby(ctx);
                     return true;
                 }
-                ctx.link().send_message(LobbyMsg::JoinRoom(table_id));
                 false
             }
-            LobbyMsg::WebSocketConnected => {
-                self.websocket_connected = true;
-                self.error_message = None;
+            LobbyMsg::LobbyLoaded(snapshot) => {
+                self.refreshing = false;
+                self.loaded = true;
+                self.load_error = None;
+                self.server_online = Some(true);
+                self.last_updated = Some(lobby_data::clock_time());
+                self.tables = snapshot.tables;
+                self.stale = snapshot.stale;
+                self.public_listing = snapshot.public_listing;
                 true
             }
-            LobbyMsg::WebSocketDisconnected => {
-                self.websocket_connected = false;
-                self.error_message = Some("Connection lost. Attempting to reconnect...".to_string());
+            LobbyMsg::LobbyLoadFailed(error) => {
+                self.refreshing = false;
+                self.loaded = true;
+                self.server_online = Some(false);
+                self.load_error = Some(error);
                 true
             }
-            LobbyMsg::UpdateFilter(new_filter) => {
-                self.filter_criteria = new_filter;
-                self.apply_filters();
+            LobbyMsg::UpdateFilter(filter) => {
+                lobby_data::save_filter(&filter);
+                self.filter = filter;
+                true
+            }
+            LobbyMsg::UpdateSort(sort) => {
+                lobby_data::save_sort(sort);
+                self.sort = sort;
                 true
             }
             LobbyMsg::ResetFilters => {
-                self.filter_criteria = RoomFilter {
-                    min_stakes: None,
-                    max_stakes: None,
-                    max_players_filter: None,
-                    game_types: vec![GameType::TexasHoldem],
-                    show_full_rooms: true,
-                    show_empty_rooms: true,
-                };
-                self.apply_filters();
+                self.filter = lobby_data::default_filter();
+                lobby_data::save_filter(&self.filter);
                 true
-            }
-            LobbyMsg::UpdateFilterGameType(game_type) => {
-                self.filter_criteria.game_types = vec![game_type];
-                self.apply_filters();
-                true
-            }
-            LobbyMsg::UpdateFilterStakes(min_stakes, max_stakes) => {
-                self.filter_criteria.min_stakes = min_stakes;
-                self.filter_criteria.max_stakes = max_stakes;
-                self.apply_filters();
-                true
-            }
-            LobbyMsg::UpdateFilterPlayers(max_players) => {
-                self.filter_criteria.max_players_filter = max_players;
-                self.apply_filters();
-                true
-            }
-            LobbyMsg::ToggleEmptyRooms => {
-                self.filter_criteria.show_empty_rooms = !self.filter_criteria.show_empty_rooms;
-                self.apply_filters();
-                true
-            }
-            LobbyMsg::ToggleFullRooms => {
-                self.filter_criteria.show_full_rooms = !self.filter_criteria.show_full_rooms;
-                self.apply_filters();
-                true
-            }
-            LobbyMsg::JoinRoom(room_id) => {
-                // The game page handles buy-in and seating.
-                table_service::remember_table(&room_id);
-                let navigator = ctx.link().navigator().unwrap();
-                navigator.push(&AppRoute::Game { room_id });
-                false
             }
             LobbyMsg::ShowCreateRoomModal => {
+                self.dialog_opener = focused_element();
                 self.show_create_room_modal = true;
                 true
             }
             LobbyMsg::HideCreateRoomModal => {
                 self.show_create_room_modal = false;
-                // Reset form when closing
-                self.create_room_form = CreateRoomForm::default();
-                self.create_room_form.game_type = GameType::TexasHoldem;
-                self.create_room_form.max_players = 6;
-                self.create_room_form.small_blind = 10;
-                self.create_room_form.big_blind = 20;
-                self.create_room_form.min_buy_in = 1000;
-                self.create_room_form.max_buy_in = 10000;
+                self.restore_focus = true;
                 true
             }
-            LobbyMsg::UpdateCreateRoomForm(field, value) => {
-                match field.as_str() {
-                    "name" => self.create_room_form.name = value,
-                    "game_type" => {
-                        self.create_room_form.game_type = match value.as_str() {
-                            "texas_holdem" => GameType::TexasHoldem,
-                            "omaha" => GameType::Omaha,
-                            "seven_card_stud" => GameType::SevenCardStud,
-                            _ => GameType::TexasHoldem,
-                        };
+            LobbyMsg::RoomCreated((room, password)) => {
+                self.show_create_room_modal = false;
+                match password {
+                    // The current backend asks for a private table's password
+                    // on join, which the table page cannot send: seat the
+                    // creator from here.
+                    Some(password) if self.public_listing => {
+                        self.private_join = Some((room, password));
+                        self.fetch_lobby(ctx);
                     }
-                    "max_players" => {
-                        if let Ok(players) = value.parse::<u8>() {
-                            self.create_room_form.max_players = players;
+                    // Otherwise the game page takes it from here.
+                    _ => {
+                        if let Some(navigator) = ctx.link().navigator() {
+                            navigator.push(&AppRoute::Game { room_id: room.id });
                         }
                     }
-                    "small_blind" => {
-                        if let Ok(blind) = value.parse::<i64>() {
-                            self.create_room_form.small_blind = blind;
-                        }
-                    }
-                    "big_blind" => {
-                        if let Ok(blind) = value.parse::<i64>() {
-                            self.create_room_form.big_blind = blind;
-                        }
-                    }
-                    "min_buy_in" => {
-                        if let Ok(buy_in) = value.parse::<i64>() {
-                            self.create_room_form.min_buy_in = buy_in;
-                        }
-                    }
-                    "max_buy_in" => {
-                        if let Ok(buy_in) = value.parse::<i64>() {
-                            self.create_room_form.max_buy_in = buy_in;
-                        }
-                    }
-                    "is_private" => {
-                        self.create_room_form.is_private = value == "true";
-                    }
-                    "password" => self.create_room_form.password = value,
-                    _ => {}
                 }
                 true
             }
-            LobbyMsg::CreateRoom => {
-                // Validate form
-                if self.create_room_form.name.trim().is_empty() {
-                    self.error_message = Some("Room name is required".to_string());
-                    return true;
-                }
-                if self.create_room_form.small_blind >= self.create_room_form.big_blind {
-                    self.error_message = Some("Big blind must be larger than small blind".to_string());
-                    return true;
-                }
-                if self.create_room_form.min_buy_in >= self.create_room_form.max_buy_in {
-                    self.error_message = Some("Max buy-in must be larger than min buy-in".to_string());
-                    return true;
-                }
-
-                if self.creating_room {
+            LobbyMsg::UpdateJoinTableId(value) => {
+                self.join_table_id = value;
+                self.join_error = None;
+                true
+            }
+            LobbyMsg::JoinById => {
+                if self.join_checking {
                     return false;
                 }
-                self.creating_room = true;
-                self.error_message = None;
-
-                let form = &self.create_room_form;
-                let config = RoomConfig {
-                    name: form.name.clone(),
-                    game_type: form.game_type.clone(),
-                    max_players: form.max_players,
-                    small_blind: form.small_blind,
-                    big_blind: form.big_blind,
-                    min_buy_in: form.min_buy_in,
-                    max_buy_in: form.max_buy_in,
-                    is_private: form.is_private,
-                    password: Some(form.password.clone()),
+                if self.join_table_id.trim().is_empty() {
+                    self.join_error = Some("Paste a table ID or an invite link first.".to_string());
+                    return true;
+                }
+                let Some(table_id) = lobby_data::parse_table_reference(&self.join_table_id) else {
+                    self.join_error = Some(
+                        "That is not a table ID. It looks like 123e4567-e89b-12d3-a456-426614174000, on its own or at the end of an invite link."
+                            .to_string(),
+                    );
+                    return true;
                 };
+                // Check that the table exists before leaving the lobby.
+                self.join_checking = true;
+                self.join_error = None;
                 let link = ctx.link().clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    match table_service::create_room(&config).await {
-                        Ok(room) => link.send_message(LobbyMsg::RoomCreated(room)),
-                        Err(error) => link.send_message(LobbyMsg::RoomCreateFailed(error_text(error))),
-                    }
+                    let result = lobby_data::fetch_table(&table_id).await.map_err(error_text);
+                    link.send_message(LobbyMsg::JoinByIdChecked(table_id, result));
                 });
                 true
             }
-            LobbyMsg::RefreshRooms => {
-                self.fetch_rooms(ctx);
-                true
-            }
-            LobbyMsg::QuickJoin => {
-                // Find first available room
-                if let Some(room) = self.filtered_rooms.iter().find(|r| r.current_players < r.max_players) {
-                    ctx.link().send_message(LobbyMsg::JoinRoom(room.id.clone()));
-                } else {
-                    self.error_message = Some("No available rooms for quick join".to_string());
+            LobbyMsg::JoinByIdChecked(table_id, result) => {
+                self.join_checking = false;
+                match result {
+                    Ok(Some(table)) => {
+                        self.join_table_id.clear();
+                        // Keep what was learned, so a private table is recognised.
+                        if !self.tables.iter().any(|known| known.room.id == table_id) {
+                            self.tables.push(table);
+                        }
+                        ctx.link().send_message(LobbyMsg::JoinRoom(table_id));
+                    }
+                    Ok(None) => {
+                        self.join_error = Some(
+                            "There is no table with that ID on this server. Check the ID with the player who shared it."
+                                .to_string(),
+                        );
+                    }
+                    Err(error) => {
+                        self.join_error = Some(format!("Could not look the table up: {}", error));
+                    }
                 }
                 true
             }
-            LobbyMsg::Error(error) => {
-                self.error_message = Some(error);
+            LobbyMsg::JoinRoom(room_id) => {
+                let my_id = self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default();
+                let table = self.tables.iter().find(|table| table.room.id == room_id);
+                // A private table on the current backend needs its password,
+                // which only the lobby can send.
+                let needs_password = self.public_listing
+                    && table.is_some_and(|table| {
+                        table.room.is_private && table.seat_of(&my_id).is_none() && !table.is_full()
+                    });
+                if needs_password {
+                    self.selected_player = None;
+                    self.private_join = table.map(|table| (table.room.clone(), String::new()));
+                    return true;
+                }
+                // The game page handles buy-in and seating.
+                table_service::remember_table(&room_id);
+                if let Some(navigator) = ctx.link().navigator() {
+                    navigator.push(&AppRoute::Game { room_id });
+                }
+                false
+            }
+            LobbyMsg::Joined(room_id) => {
+                self.private_join = None;
+                if let Some(navigator) = ctx.link().navigator() {
+                    navigator.push(&AppRoute::Game { room_id });
+                }
+                false
+            }
+            LobbyMsg::ClosePrivateJoin => {
+                self.private_join = None;
                 true
             }
-            LobbyMsg::ClearError => {
-                self.error_message = None;
+            LobbyMsg::QuickJoin => {
+                let (my_id, bankroll) = self
+                    .user
+                    .as_ref()
+                    .map(|user| (user.id.to_string(), spendable(user)))
+                    .unwrap_or_default();
+                if !self.loaded {
+                    self.notify(NoticeKind::Info, "The table list is still loading. Try again in a moment.");
+                    return true;
+                }
+                let visible = lobby_data::visible_tables(&self.tables, &self.filter, self.sort);
+                match lobby_data::pick_quick_join(&self.tables, &visible, &my_id, bankroll) {
+                    QuickJoin::Table(table_id) => {
+                        ctx.link().send_message(LobbyMsg::JoinRoom(table_id));
+                        false
+                    }
+                    QuickJoin::Unavailable(reason) => {
+                        self.notify(NoticeKind::Info, &format!("Quick Join found no table. {}", reason));
+                        true
+                    }
+                }
+            }
+            LobbyMsg::LeaveTable(table_id) => {
+                if self.leaving.is_some() {
+                    return false;
+                }
+                self.leaving = Some(table_id.clone());
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let result = table_service::leave_table(&table_id).await.map_err(error_text);
+                    link.send_message(LobbyMsg::LeftTable(table_id, result));
+                });
                 true
             }
-            LobbyMsg::ToggleSidebar => {
-                self.sidebar_collapsed = !self.sidebar_collapsed;
+            LobbyMsg::LeftTable(table_id, result) => {
+                self.leaving = None;
+                let name = self.table_name(&table_id);
+                match result {
+                    Ok(()) => {
+                        self.notify(NoticeKind::Success, &format!("You left your seat at {}.", name));
+                        self.refresh_user(ctx);
+                    }
+                    Err(error) => {
+                        self.notify(NoticeKind::Error, &format!("Could not leave {}: {}", name, error));
+                    }
+                }
+                self.fetch_lobby(ctx);
+                true
+            }
+            LobbyMsg::RemoveTable(table_id) => {
+                table_service::forget_table(&table_id);
+                // A table the server lists publicly stays visible either way.
+                if self.public_listing {
+                    for table in self.tables.iter_mut().filter(|table| table.room.id == table_id) {
+                        table.remembered = false;
+                    }
+                } else {
+                    self.tables.retain(|table| table.room.id != table_id);
+                }
+                self.stale.retain(|table| table.id != table_id);
+                true
+            }
+            LobbyMsg::RemoveMissingTables => {
+                for table in self.stale.iter().filter(|table| table.gone) {
+                    table_service::forget_table(&table.id);
+                }
+                self.stale.retain(|table| !table.gone);
+                true
+            }
+            LobbyMsg::CopyInvite(table_id) => {
+                let link = lobby_data::invite_link(&table_id);
+                if lobby_data::copy_to_clipboard(&link) {
+                    self.notify(
+                        NoticeKind::Success,
+                        &format!("Invite link for {} copied. Other players can open it, or paste it into Join by ID.", self.table_name(&table_id)),
+                    );
+                } else {
+                    self.notify(NoticeKind::Info, &format!("Copy this invite link: {}", link));
+                }
                 true
             }
             LobbyMsg::SelectPlayer(player_id) => {
-                // Show player profile instead of just logging
-                ctx.link().send_message(LobbyMsg::ShowPlayerProfile(player_id));
-                false
-            }
-            LobbyMsg::ShowPlayerProfile(player_id) => {
-                // Create mock player data - in real app this would be an API call
-                let mock_player = User {
-                    id: Uuid::new_v4(), // Generate a proper UUID
-                    username: format!("player_{}", &player_id[..6]),
-                    display_name: format!("Player {}", &player_id[..6].to_uppercase()),
-                    email: format!("{}@example.com", &player_id[..6]),
-                    chips: 10000,
-                    balance: 15000,
-                    level: 5,
-                    experience: 2500,
-                    avatar_url: None,
-                    created_at: Utc::now() - chrono::Duration::days(180),
-                    last_active: Utc::now() - chrono::Duration::hours(2),
-                    status: Some(PlayerStatus::Online),
-                };
-
-                let mock_stats = PlayerStats {
-                    games_played: 243,
-                    games_won: 145,
-                    games_lost: 98,
-                    total_winnings: 12500,
-                    biggest_win: 2500,
-                    win_rate: 59.7,
-                    avg_session_length: 120,
-                    average_pot_size: 450.0,
-                    bluff_frequency: 23.5,
-                    fold_percentage: 45.2,
-                    all_in_frequency: 8.7,
-                };
-
-                self.selected_player = Some(mock_player);
-                self.selected_player_stats = Some(mock_stats);
-                self.is_selected_player_friend = false; // TODO: Check actual friend status
-                self.show_player_profile = true;
+                if self.selected_player.is_none() {
+                    self.dialog_opener = focused_element();
+                }
+                self.selected_player = Some(player_id);
                 true
             }
             LobbyMsg::HidePlayerProfile => {
-                self.show_player_profile = false;
                 self.selected_player = None;
-                self.selected_player_stats = None;
+                self.restore_focus = true;
                 true
             }
-            LobbyMsg::AddFriend(player_id) => {
-                // TODO: API call to add friend
-                web_sys::console::log_1(&format!("Adding friend: {}", player_id).into());
-                self.is_selected_player_friend = true;
+            LobbyMsg::SocialLoaded(result) => {
+                match result {
+                    Ok(Some(snapshot)) => {
+                        let my_id = self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default();
+                        self.social.sent = lobby_data::prune_sent_requests(&my_id, &snapshot);
+                        self.social.server = Some(true);
+                        self.social.friends = snapshot.friends;
+                        self.social.incoming = snapshot.incoming;
+                    }
+                    // No friends API: browser-only favourites stand in.
+                    Ok(None) => self.social.server = Some(false),
+                    // Keep what is shown; the next refresh tries again.
+                    Err(_) => {}
+                }
                 true
             }
-            LobbyMsg::RemoveFriend(player_id) => {
-                // TODO: API call to remove friend
-                web_sys::console::log_1(&format!("Removing friend: {}", player_id).into());
-                self.is_selected_player_friend = false;
+            LobbyMsg::Social(action) => {
+                if let SocialAction::SetFavourite { user_id, username, on } = &action {
+                    self.social.favourites = if *on {
+                        lobby_data::add_favourite(user_id, username)
+                    } else {
+                        lobby_data::remove_favourite(user_id)
+                    };
+                    return true;
+                }
+                if self.social.busy.is_some() {
+                    return false;
+                }
+                self.social.busy = Some(action.user_id().to_string());
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let result = match &action {
+                        SocialAction::SendRequest { user_id, .. } => {
+                            lobby_data::send_friend_request(user_id).await
+                        }
+                        SocialAction::Accept { friendship_id, .. } => {
+                            lobby_data::accept_friend_request(*friendship_id).await
+                        }
+                        SocialAction::Decline { friendship_id, .. } => {
+                            lobby_data::reject_friend_request(*friendship_id).await
+                        }
+                        SocialAction::RemoveFriend { user_id, .. } => {
+                            lobby_data::remove_friend(user_id).await
+                        }
+                        SocialAction::SetFavourite { .. } => Ok(()),
+                    };
+                    link.send_message(LobbyMsg::SocialDone(action, result));
+                });
                 true
             }
-            LobbyMsg::SendMessage(player_id) => {
-                // TODO: Open chat/message interface
-                web_sys::console::log_1(&format!("Sending message to: {}", player_id).into());
-                false
+            LobbyMsg::SocialDone(action, result) => {
+                self.social.busy = None;
+                let my_id = self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default();
+                match (&action, result) {
+                    (_, Err(error)) => {
+                        let what = match &action {
+                            SocialAction::SendRequest { username, .. } => format!("send {} a friend request", username),
+                            SocialAction::Accept { username, .. } => format!("accept {}'s request", username),
+                            SocialAction::Decline { username, .. } => format!("decline {}'s request", username),
+                            SocialAction::RemoveFriend { username, .. } => format!("remove {}", username),
+                            SocialAction::SetFavourite { username, .. } => format!("update {}", username),
+                        };
+                        self.notify(NoticeKind::Error, &format!("Could not {}: {}", what, error));
+                    }
+                    (SocialAction::SendRequest { user_id, username }, Ok(())) => {
+                        self.social.sent = lobby_data::remember_sent_request(&my_id, user_id, username);
+                        self.notify(NoticeKind::Success, &format!("Friend request sent to {}.", username));
+                    }
+                    (SocialAction::Accept { username, .. }, Ok(())) => {
+                        self.notify(NoticeKind::Success, &format!("You and {} are now friends.", username));
+                    }
+                    (SocialAction::Decline { username, .. }, Ok(())) => {
+                        self.notify(NoticeKind::Info, &format!("Declined {}'s friend request.", username));
+                    }
+                    (SocialAction::RemoveFriend { user_id, username, .. }, Ok(())) => {
+                        self.social.sent = lobby_data::forget_sent_request(&my_id, user_id);
+                        self.notify(NoticeKind::Info, &format!("{} is no longer in your friends.", username));
+                    }
+                    (SocialAction::SetFavourite { .. }, Ok(())) => {}
+                }
+                self.fetch_social(ctx);
+                true
             }
-            LobbyMsg::InviteToGame(player_id) => {
-                // TODO: Send game invitation
-                web_sys::console::log_1(&format!("Inviting player to game: {}", player_id).into());
-                false
+            LobbyMsg::DismissNotice => {
+                self.notice = None;
+                true
+            }
+        }
+    }
+
+    fn rendered(&mut self, _ctx: &Context<Self>, _first_render: bool) {
+        // A dialog just closed: put focus back where the player was.
+        if self.restore_focus {
+            self.restore_focus = false;
+            if let Some(opener) = self.dialog_opener.take() {
+                if opener.is_connected() {
+                    let _ = opener.focus();
+                }
             }
         }
     }
@@ -495,346 +564,316 @@ impl Component for LobbyPage {
     fn view(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
 
-        if self.loading {
+        let Some(user) = &self.user else {
             return html! {
-                <div class="lobby-loading">
-                    <div class="loading-spinner"></div>
-                    <p>{"Loading lobby..."}</p>
+                <div class="lobby-page lobby-loading" role="status">
+                    <div class="lobby-spinner" aria-hidden="true"></div>
+                    <p>{"Loading lobby…"}</p>
                 </div>
             };
-        }
-
-        let user = match &self.user {
-            Some(user) => user,
-            None => return html! { <div>{"Error: User not found"}</div> }
         };
+        let my_id = user.id.to_string();
 
-        let on_join_room = link.callback(|room_id: String| LobbyMsg::JoinRoom(room_id));
-        let on_show_create_modal = link.callback(|_| LobbyMsg::ShowCreateRoomModal);
-        let on_hide_create_modal = link.callback(|_| LobbyMsg::HideCreateRoomModal);
-        let on_clear_error = link.callback(|_| LobbyMsg::ClearError);
-        let on_refresh_rooms = link.callback(|_| LobbyMsg::RefreshRooms);
-        let on_quick_join = link.callback(|_| LobbyMsg::QuickJoin);
-        let on_join_by_id = link.callback(|e: SubmitEvent| {
-            e.prevent_default();
+        let visible = lobby_data::visible_tables(&self.tables, &self.filter, self.sort);
+        let players = lobby_data::players_at_tables(&self.tables);
+        let seated_count = self
+            .tables
+            .iter()
+            .filter(|table| table.seat_of(&my_id).is_some())
+            .count();
+
+        let on_show_create_modal = link.callback(|_: MouseEvent| LobbyMsg::ShowCreateRoomModal);
+        let on_join_by_id = link.callback(|event: SubmitEvent| {
+            event.prevent_default();
             LobbyMsg::JoinById
         });
-        let on_join_id_input = link.callback(|e: InputEvent| {
-            let input: HtmlInputElement = e.target_unchecked_into();
-            LobbyMsg::UpdateJoinTableId(input.value())
-        });
-        let on_create_room = link.callback(|_| LobbyMsg::CreateRoom);
-        
-        // Filter callbacks
-        let on_game_type_change = link.callback(|e: Event| {
-            let select: HtmlInputElement = e.target_unchecked_into();
-            let game_type = match select.value().as_str() {
-                "texas_holdem" => GameType::TexasHoldem,
-                "omaha" => GameType::Omaha,
-                "seven_card_stud" => GameType::SevenCardStud,
-                _ => GameType::TexasHoldem,
-            };
-            LobbyMsg::UpdateFilterGameType(game_type)
-        });
-        
-        let on_toggle_empty = link.callback(|_: MouseEvent| LobbyMsg::ToggleEmptyRooms);
-        let on_toggle_full = link.callback(|_: MouseEvent| LobbyMsg::ToggleFullRooms);
-        
-        // Create room form callbacks
-        let on_form_input = link.callback(|(field, value): (String, String)| {
-            LobbyMsg::UpdateCreateRoomForm(field, value)
-        });
+        let on_join_id_input =
+            link.callback(|event: InputEvent| LobbyMsg::UpdateJoinTableId(input_value(&event)));
+
+        let (status_class, status_text) = match self.server_online {
+            Some(true) => ("connected", "Server online"),
+            Some(false) => ("disconnected", "Server unreachable"),
+            None => ("pending", "Connecting…"),
+        };
+
+        // The tables the player is seated at come first, whatever the filters say.
+        let my_seats: Vec<LobbyTable> = self
+            .tables
+            .iter()
+            .filter(|table| table.seat_of(&my_id).is_some())
+            .cloned()
+            .collect();
+        let other_tables: Vec<&LobbyTable> = visible
+            .iter()
+            .filter(|table| table.seat_of(&my_id).is_none())
+            .collect();
+        let render_card = |table: &LobbyTable| {
+            html! {
+                <RoomCard
+                    key={table.room.id.clone()}
+                    table={table.clone()}
+                    my_id={my_id.clone()}
+                    bankroll={spendable(user)}
+                    leaving={self.leaving.as_deref() == Some(table.room.id.as_str())}
+                    on_join={link.callback(LobbyMsg::JoinRoom)}
+                    on_leave={link.callback(LobbyMsg::LeaveTable)}
+                    on_remove={link.callback(LobbyMsg::RemoveTable)}
+                    on_copy_link={link.callback(LobbyMsg::CopyInvite)}
+                    on_player_select={link.callback(LobbyMsg::SelectPlayer)}
+                />
+            }
+        };
 
         html! {
-            <div class="lobby-container">
-                // Header Section
-                <div class="lobby-header">
-                    <div class="user-info">
-                        <div class="user-avatar">
-                            if let Some(ref avatar_url) = user.avatar_url {
-                                <img src={avatar_url.clone()} alt="Avatar" />
-                            } else {
-                                <div class="default-avatar">{user.display_name.chars().next().unwrap_or('?')}</div>
-                            }
-                        </div>
-                        <div class="user-details">
-                            <h2 class="welcome-message">{format!("Welcome back, {}!", user.display_name)}</h2>
-                            <div class="user-stats">
-                                <span class="chip-count">{"💰 "}{user.chips}{" chips"}</span>
-                                <span class="level">{"⭐ Level "}{user.level}</span>
-                            </div>
+            <div class="lobby-page">
+                <header class="lobby-header">
+                    <div class="lobby-user">
+                        <div class="lobby-avatar" aria-hidden="true">{initial(&user.display_name)}</div>
+                        <div class="lobby-user-text">
+                            <h2 class="lobby-welcome">{format!("Welcome back, {}", user.display_name)}</h2>
+                            <p class="lobby-bankroll">
+                                if user.wallet_known {
+                                    <span class="lobby-bankroll-value">{format_chips(user.chips)}</span>
+                                    {" chips in your bankroll"}
+                                } else {
+                                    <span title="The server did not let this page read your wallet">{"Bankroll not available"}</span>
+                                }
+                                if seated_count > 0 {
+                                    <span class="lobby-seated-count">
+                                        {format!(" · seated at {} table{}", seated_count, if seated_count == 1 { "" } else { "s" })}
+                                    </span>
+                                }
+                            </p>
                         </div>
                     </div>
-                    
-                    <div class="header-actions">
-                        <div class="connection-status">
-                            if self.websocket_connected {
-                                <span class="status-indicator connected">{"🟢 Connected"}</span>
-                            } else {
-                                <span class="status-indicator disconnected">{"🔴 Disconnected"}</span>
-                            }
+                    <div class="lobby-header-actions">
+                        <div class="connection-status" role="status">
+                            <span class={classes!("status-indicator", status_class)}>
+                                <span class="status-dot" aria-hidden="true"></span>
+                                {status_text}
+                            </span>
                         </div>
-                        <Link<AppRoute> to={AppRoute::Profile} classes="profile-button">
+                        <Link<AppRoute> to={AppRoute::Profile} classes="lobby-btn ghost profile-button">
                             {"Profile"}
                         </Link<AppRoute>>
                     </div>
-                </div>
+                </header>
 
-                // Error notification
-                if let Some(ref error) = self.error_message {
-                    <div class="error-notification">
-                        <span class="error-text">{error}</span>
-                        <button onclick={on_clear_error} class="close-btn">{"×"}</button>
+                if let Some(notice) = &self.notice {
+                    <div
+                        class={classes!("lobby-notice", match notice.kind {
+                            NoticeKind::Info => "info",
+                            NoticeKind::Success => "success",
+                            NoticeKind::Error => "error",
+                        })}
+                        role={ if notice.kind == NoticeKind::Error { "alert" } else { "status" } }
+                    >
+                        <span class="lobby-notice-text">{&notice.text}</span>
+                        <button type="button" class="lobby-notice-close" aria-label="Dismiss"
+                            onclick={link.callback(|_: MouseEvent| LobbyMsg::DismissNotice)}>{"×"}</button>
                     </div>
                 }
 
-                // Main Content
-                <div class="lobby-main-container">
-                    <div class="lobby-content">
-                        // Enhanced Filters Section
-                        <RoomFilters 
-                            current_filter={self.filter_criteria.clone()}
-                            on_filter_change={link.callback(LobbyMsg::UpdateFilter)}
-                            on_reset_filters={link.callback(|_| LobbyMsg::ResetFilters)}
-                        />
-
-                        // Action Buttons
-                        <div class="action-buttons">
-                            <button 
-                                class="create-room-btn primary"
-                                onclick={on_show_create_modal.clone()}
-                            >
-                                {"🏠 Create Room"}
-                            </button>
-                            <button class="quick-join-btn secondary" onclick={on_quick_join}>
-                                {"⚡ Quick Join"}
-                            </button>
-                            <form class="join-by-id" onsubmit={on_join_by_id}
-                                style="display: flex; gap: 0.5rem; flex: 1; min-width: 260px;">
-                                <input
-                                    type="text"
-                                    class="join-by-id-input"
-                                    placeholder="Table ID or invite link"
-                                    aria-label="Table ID or invite link"
-                                    value={self.join_table_id.clone()}
-                                    oninput={on_join_id_input}
-                                    style="flex: 1; padding: 0.6rem 0.8rem; border-radius: 8px; border: 1px solid #475569; background: #0f172a; color: #f1f5f9;"
-                                />
-                                <button type="submit" class="quick-join-btn secondary">{"Join by ID"}</button>
-                            </form>
-                        </div>
-
-                        // Room List
-                        <div class="rooms-section">
-                            <div class="rooms-header">
-                                <h3>{format!("Available Games ({})", self.filtered_rooms.len())}</h3>
-                                <button class="refresh-btn" onclick={on_refresh_rooms}>{"🔄 Refresh"}</button>
+                <div class="lobby-layout">
+                    <main class="lobby-main">
+                        <section class="lobby-actions action-buttons" aria-label="Start playing">
+                            <div class="lobby-actions-buttons">
+                                <button type="button" class="lobby-btn primary create-room-btn" onclick={on_show_create_modal.clone()}>
+                                    {"Create table"}
+                                </button>
+                                <button
+                                    type="button"
+                                    class="lobby-btn secondary quick-join-btn"
+                                    title="Sit at the busiest open table your bankroll covers"
+                                    onclick={link.callback(|_: MouseEvent| LobbyMsg::QuickJoin)}
+                                >
+                                    {"Quick join"}
+                                </button>
                             </div>
-                            
-                            if self.rooms_loading && self.filtered_rooms.is_empty() {
-                                <div class="no-rooms">
-                                    <div class="empty-state">
-                                        <h4>{"Loading tables..."}</h4>
-                                    </div>
+                            <form class="join-by-id" onsubmit={on_join_by_id} novalidate=true>
+                                <label class="join-by-id-label" for="join-by-id-input">{"Have an invite?"}</label>
+                                <div class="join-by-id-row">
+                                    <input
+                                        id="join-by-id-input"
+                                        type="text"
+                                        class={classes!("lobby-input", "join-by-id-input", self.join_error.is_some().then_some("invalid"))}
+                                        placeholder="Table ID or invite link"
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                        value={self.join_table_id.clone()}
+                                        aria-invalid={self.join_error.is_some().to_string()}
+                                        aria-describedby={self.join_error.is_some().then_some("join-by-id-error")}
+                                        oninput={on_join_id_input}
+                                    />
+                                    <button type="submit" class="lobby-btn secondary join-by-id-btn" disabled={self.join_checking}>
+                                        { if self.join_checking { "Checking…" } else { "Join by ID" } }
+                                    </button>
                                 </div>
-                            } else if self.filtered_rooms.is_empty() {
-                                <div class="no-rooms">
-                                    <div class="empty-state">
-                                        if self.available_rooms.is_empty() {
-                                            <h4>{"No tables yet"}</h4>
-                                            <p>{"Create a room, or join a friend's table with its ID or invite link"}</p>
+                                if let Some(error) = &self.join_error {
+                                    <p class="lobby-field-error" id="join-by-id-error" role="alert">{error}</p>
+                                }
+                            </form>
+                        </section>
+
+                        <section class="rooms-section" aria-label="Tables">
+                            <div class="rooms-header">
+                                <h3>{format!("{} ({})", if self.public_listing { "Tables" } else { "Your tables" }, my_seats.len() + other_tables.len())}</h3>
+                                <div class="rooms-header-tools">
+                                    <span class="rooms-updated" aria-live="off">
+                                        { if self.refreshing {
+                                            "Updating…".to_string()
+                                        } else if let Some(time) = &self.last_updated {
+                                            format!("Updated {}", time)
                                         } else {
-                                            <h4>{"No games match your filters"}</h4>
-                                            <p>{"Try adjusting your filter criteria or create a new room"}</p>
-                                        }
-                                        <button 
-                                            class="create-room-btn primary"
-                                            onclick={on_show_create_modal}
-                                        >
-                                            {"Create New Room"}
-                                        </button>
-                                    </div>
+                                            String::new()
+                                        } }
+                                    </span>
+                                    <button
+                                        type="button"
+                                        class="lobby-btn ghost small refresh-btn"
+                                        disabled={self.refreshing}
+                                        onclick={link.callback(|_: MouseEvent| LobbyMsg::RefreshRooms { manual: true })}
+                                    >
+                                        {"Refresh"}
+                                    </button>
                                 </div>
-                            } else {
-                                <div class="rooms-grid">
-                                    { for self.filtered_rooms.iter().map(|room| {
-                                        html! {
-                                            <RoomCard 
-                                                room={room.clone()}
-                                                on_join={on_join_room.clone()}
-                                            />
+                            </div>
+
+                            if !self.tables.is_empty() {
+                                <RoomFilters
+                                    current_filter={self.filter.clone()}
+                                    sort={self.sort}
+                                    shown={my_seats.len() + other_tables.len()}
+                                    total={self.tables.len()}
+                                    on_filter_change={link.callback(LobbyMsg::UpdateFilter)}
+                                    on_sort_change={link.callback(LobbyMsg::UpdateSort)}
+                                    on_reset_filters={link.callback(|_| LobbyMsg::ResetFilters)}
+                                />
+                            }
+
+                            if let Some(error) = &self.load_error {
+                                <div class="lobby-notice error inline" role="alert">
+                                    <span class="lobby-notice-text">
+                                        <strong>{"Could not load tables. "}</strong>
+                                        {error}
+                                        if !self.tables.is_empty() {
+                                            {" Showing the last list that loaded."}
                                         }
-                                    }) }
+                                        {format!(" Trying again every {} seconds.", REFRESH_INTERVAL_MS / 1000)}
+                                    </span>
+                                    <button type="button" class="lobby-btn ghost small" disabled={self.refreshing}
+                                        onclick={link.callback(|_: MouseEvent| LobbyMsg::RefreshRooms { manual: true })}>
+                                        {"Retry now"}
+                                    </button>
                                 </div>
                             }
-                        </div>
-                    </div>
 
-                    // Player Sidebar
-                    <PlayerSidebar 
-                        current_user={user.clone()}
-                        is_collapsed={self.sidebar_collapsed}
-                        on_toggle_collapse={link.callback(|_| LobbyMsg::ToggleSidebar)}
+                            if !self.loaded {
+                                <div class="rooms-grid" aria-busy="true" aria-label="Loading tables">
+                                    { for (0..3).map(|_| html! { <div class="room-card skeleton" aria-hidden="true"></div> }) }
+                                </div>
+                            } else if self.tables.is_empty() {
+                                if self.load_error.is_none() {
+                                    <div class="rooms-empty">
+                                        if self.public_listing {
+                                            <h4>{"No tables are open right now"}</h4>
+                                            <p>{"Create a table and other players will be able to find it, or paste a table ID or invite link above."}</p>
+                                        } else {
+                                            <h4>{"No tables in your list yet"}</h4>
+                                            <p>
+                                                {"Tables you create or join are kept here. The server has no public table list, so to play with someone, create a table and send them its invite link, or paste the ID they sent you above."}
+                                            </p>
+                                        }
+                                        <button type="button" class="lobby-btn primary" onclick={on_show_create_modal.clone()}>
+                                            {"Create your first table"}
+                                        </button>
+                                    </div>
+                                }
+                            } else if visible.is_empty() && my_seats.is_empty() {
+                                <div class="rooms-empty">
+                                    <h4>{"No tables match your filters"}</h4>
+                                    <p>{format!("{} table{} {} hidden by the filters above.",
+                                        self.tables.len(),
+                                        if self.tables.len() == 1 { "" } else { "s" },
+                                        if self.tables.len() == 1 { "is" } else { "are" })}</p>
+                                    <button type="button" class="lobby-btn secondary"
+                                        onclick={link.callback(|_: MouseEvent| LobbyMsg::ResetFilters)}>
+                                        {"Reset filters"}
+                                    </button>
+                                </div>
+                            } else {
+                                if !my_seats.is_empty() {
+                                    <h4 class="rooms-group-title">{format!("Your seats ({})", my_seats.len())}</h4>
+                                    <div class="rooms-grid your-seats">
+                                        { for my_seats.iter().map(&render_card) }
+                                    </div>
+                                    <h4 class="rooms-group-title">
+                                        {format!("{} ({})", if self.public_listing { "Other public tables" } else { "Other tables in your list" }, other_tables.len())}
+                                    </h4>
+                                }
+                                if other_tables.is_empty() {
+                                    <p class="rooms-group-empty">
+                                        { if self.tables.len() > my_seats.len() {
+                                            "No other table matches your filters."
+                                        } else if self.public_listing {
+                                            "There are no other public tables right now."
+                                        } else {
+                                            "There are no other tables in your list."
+                                        } }
+                                    </p>
+                                } else {
+                                    <div class="rooms-grid">
+                                        { for other_tables.iter().map(|table| render_card(table)) }
+                                    </div>
+                                }
+                            }
+
+                            <StaleTables
+                                tables={self.stale.clone()}
+                                on_remove={link.callback(LobbyMsg::RemoveTable)}
+                                on_remove_all={link.callback(|_| LobbyMsg::RemoveMissingTables)}
+                            />
+                        </section>
+                    </main>
+
+                    <PlayerSidebar
+                        players={players.clone()}
+                        social={self.social.clone()}
+                        my_id={my_id.clone()}
+                        loaded={self.loaded}
+                        public_listing={self.public_listing}
                         on_player_select={link.callback(LobbyMsg::SelectPlayer)}
+                        on_action={link.callback(LobbyMsg::Social)}
                     />
                 </div>
 
-                // Create Room Modal
                 if self.show_create_room_modal {
-                    <div class="modal-overlay" onclick={on_hide_create_modal.clone()}>
-                        <div class="modal-content" onclick={|e: MouseEvent| e.stop_propagation()}>
-                            <div class="modal-header">
-                                <h3>{"Create New Room"}</h3>
-                                <button class="close-btn" onclick={on_hide_create_modal.clone()}>{"×"}</button>
-                            </div>
-                            <div class="modal-body">
-                                <div class="form-group">
-                                    <label>{"Room Name"}</label>
-                                    <input 
-                                        type="text" 
-                                        placeholder="Enter room name"
-                                        value={self.create_room_form.name.clone()}
-                                        onchange={
-                                            let on_form_input = on_form_input.clone();
-                                            Callback::from(move |e: Event| {
-                                                let input: HtmlInputElement = e.target_unchecked_into();
-                                                on_form_input.emit(("name".to_string(), input.value()))
-                                            })
-                                        }
-                                    />
-                                </div>
-                                <div class="form-group">
-                                    <label>{"Game Type"}</label>
-                                    <select 
-                                        onchange={
-                                            let on_form_input = on_form_input.clone();
-                                            Callback::from(move |e: Event| {
-                                                let select: HtmlInputElement = e.target_unchecked_into();
-                                                on_form_input.emit(("game_type".to_string(), select.value()))
-                                            })
-                                        }
-                                    >
-                                        <option value="texas_holdem" selected={matches!(self.create_room_form.game_type, GameType::TexasHoldem)}>
-                                            {"Texas Hold'em"}
-                                        </option>
-                                        <option value="omaha" selected={matches!(self.create_room_form.game_type, GameType::Omaha)}>
-                                            {"Omaha"}
-                                        </option>
-                                    </select>
-                                </div>
-                                <div class="form-group">
-                                    <label>{"Max Players"}</label>
-                                    <select 
-                                        onchange={
-                                            let on_form_input = on_form_input.clone();
-                                            Callback::from(move |e: Event| {
-                                                let select: HtmlInputElement = e.target_unchecked_into();
-                                                on_form_input.emit(("max_players".to_string(), select.value()))
-                                            })
-                                        }
-                                    >
-                                        <option value="2" selected={self.create_room_form.max_players == 2}>{"2 Players"}</option>
-                                        <option value="6" selected={self.create_room_form.max_players == 6}>{"6 Players"}</option>
-                                        <option value="9" selected={self.create_room_form.max_players == 9}>{"9 Players"}</option>
-                                    </select>
-                                </div>
-                                <div class="form-row">
-                                    <div class="form-group">
-                                        <label>{"Small Blind"}</label>
-                                        <input 
-                                            type="number" 
-                                            value={self.create_room_form.small_blind.to_string()}
-                                            onchange={
-                                                let on_form_input = on_form_input.clone();
-                                                Callback::from(move |e: Event| {
-                                                    let input: HtmlInputElement = e.target_unchecked_into();
-                                                    on_form_input.emit(("small_blind".to_string(), input.value()))
-                                                })
-                                            }
-                                        />
-                                    </div>
-                                    <div class="form-group">
-                                        <label>{"Big Blind"}</label>
-                                        <input 
-                                            type="number" 
-                                            value={self.create_room_form.big_blind.to_string()}
-                                            onchange={
-                                                let on_form_input = on_form_input.clone();
-                                                Callback::from(move |e: Event| {
-                                                    let input: HtmlInputElement = e.target_unchecked_into();
-                                                    on_form_input.emit(("big_blind".to_string(), input.value()))
-                                                })
-                                            }
-                                        />
-                                    </div>
-                                </div>
-                                <div class="form-row">
-                                    <div class="form-group">
-                                        <label>{"Min Buy-in"}</label>
-                                        <input 
-                                            type="number" 
-                                            value={self.create_room_form.min_buy_in.to_string()}
-                                            onchange={
-                                                let on_form_input = on_form_input.clone();
-                                                Callback::from(move |e: Event| {
-                                                    let input: HtmlInputElement = e.target_unchecked_into();
-                                                    on_form_input.emit(("min_buy_in".to_string(), input.value()))
-                                                })
-                                            }
-                                        />
-                                    </div>
-                                    <div class="form-group">
-                                        <label>{"Max Buy-in"}</label>
-                                        <input 
-                                            type="number" 
-                                            value={self.create_room_form.max_buy_in.to_string()}
-                                            onchange={
-                                                let on_form_input = on_form_input.clone();
-                                                Callback::from(move |e: Event| {
-                                                    let input: HtmlInputElement = e.target_unchecked_into();
-                                                    on_form_input.emit(("max_buy_in".to_string(), input.value()))
-                                                })
-                                            }
-                                        />
-                                    </div>
-                                </div>
-                                <div class="form-group">
-                                    <label class="checkbox-label">
-                                        <input 
-                                            type="checkbox" 
-                                            checked={self.create_room_form.is_private}
-                                            onchange={
-                                                let on_form_input = on_form_input.clone();
-                                                Callback::from(move |e: Event| {
-                                                    let input: HtmlInputElement = e.target_unchecked_into();
-                                                    on_form_input.emit(("is_private".to_string(), input.checked().to_string()))
-                                                })
-                                            }
-                                        />
-                                        <span>{"Private Room (requires password)"}</span>
-                                    </label>
-                                </div>
-                            </div>
-                            <div class="modal-footer">
-                                <button class="cancel-btn" onclick={on_hide_create_modal}>{"Cancel"}</button>
-                                <button class="create-btn primary" onclick={on_create_room}>{"Create Room"}</button>
-                            </div>
-                        </div>
-                    </div>
+                    <CreateRoomModal
+                        bankroll={spendable(user)}
+                        public_listing={self.public_listing}
+                        on_close={link.callback(|_| LobbyMsg::HideCreateRoomModal)}
+                        on_created={link.callback(LobbyMsg::RoomCreated)}
+                    />
                 }
 
-                // Player Profile Modal
-                if let (Some(player), Some(stats)) = (&self.selected_player, &self.selected_player_stats) {
-                    <PlayerProfileModal 
-                        player={player.clone()}
-                        stats={stats.clone()}
-                        is_friend={self.is_selected_player_friend}
-                        show={self.show_player_profile}
+                if let Some(profile) = self.selected_profile(&players, &my_id) {
+                    <PlayerProfileModal
+                        player={profile}
+                        profiles_available={self.social.server == Some(true)}
                         on_close={link.callback(|_| LobbyMsg::HidePlayerProfile)}
-                        on_add_friend={link.callback(LobbyMsg::AddFriend)}
-                        on_remove_friend={link.callback(LobbyMsg::RemoveFriend)}
-                        on_send_message={link.callback(LobbyMsg::SendMessage)}
-                        on_invite_to_game={link.callback(LobbyMsg::InviteToGame)}
+                        on_action={link.callback(LobbyMsg::Social)}
+                        on_go_to_table={link.callback(LobbyMsg::JoinRoom)}
+                    />
+                }
+
+                if let Some((room, password)) = &self.private_join {
+                    <PrivateJoinModal
+                        key={room.id.clone()}
+                        room={room.clone()}
+                        bankroll={spendable(user)}
+                        password={password.clone()}
+                        on_close={link.callback(|_| LobbyMsg::ClosePrivateJoin)}
+                        on_joined={link.callback(LobbyMsg::Joined)}
                     />
                 }
             </div>
@@ -843,84 +882,101 @@ impl Component for LobbyPage {
 }
 
 impl LobbyPage {
-    fn apply_filters(&mut self) {
-        self.filtered_rooms = self.available_rooms
-            .iter()
-            .filter(|room| {
-                // Game type filter
-                if !self.filter_criteria.game_types.is_empty() 
-                    && !self.filter_criteria.game_types.contains(&room.game_type) {
-                    return false;
-                }
-
-                // Stakes filter
-                if let Some(min_stakes) = self.filter_criteria.min_stakes {
-                    if room.big_blind < min_stakes {
-                        return false;
-                    }
-                }
-                if let Some(max_stakes) = self.filter_criteria.max_stakes {
-                    if room.big_blind > max_stakes {
-                        return false;
-                    }
-                }
-
-                // Player count filter
-                if let Some(max_players) = self.filter_criteria.max_players_filter {
-                    if room.max_players != max_players {
-                        return false;
-                    }
-                }
-
-                // Empty/Full room filters
-                if room.current_players == 0 && !self.filter_criteria.show_empty_rooms {
-                    return false;
-                }
-                if room.current_players == room.max_players && !self.filter_criteria.show_full_rooms {
-                    return false;
-                }
-
-                true
-            })
-            .cloned()
-            .collect();
+    fn notify(&mut self, kind: NoticeKind, text: &str) {
+        self.notice = Some(Notice {
+            kind,
+            text: text.to_string(),
+        });
     }
-}
 
-impl LobbyPage {
-    /// Load the room list from the backend.
-    fn fetch_rooms(&mut self, ctx: &Context<Self>) {
-        self.rooms_loading = true;
+    fn table_name(&self, table_id: &str) -> String {
+        self.tables
+            .iter()
+            .find(|table| table.room.id == table_id)
+            .map(|table| table.room.name.clone())
+            .unwrap_or_else(|| "the table".to_string())
+    }
+
+    /// Reload the table list from the backend.
+    fn fetch_lobby(&mut self, ctx: &Context<Self>) {
+        self.refreshing = true;
         let link = ctx.link().clone();
         wasm_bindgen_futures::spawn_local(async move {
-            match table_service::list_rooms().await {
-                Ok(rooms) => link.send_message(LobbyMsg::RoomsUpdated(rooms)),
-                Err(error) => link.send_message(LobbyMsg::RoomsLoadFailed(error_text(error))),
+            match lobby_data::load_lobby().await {
+                Ok(snapshot) => link.send_message(LobbyMsg::LobbyLoaded(snapshot)),
+                Err(error) => link.send_message(LobbyMsg::LobbyLoadFailed(error_text(error))),
             }
         });
     }
 
-    fn reset_create_room_form(&mut self) {
-        self.create_room_form = CreateRoomForm {
-            name: String::new(),
-            game_type: GameType::TexasHoldem,
-            max_players: 6,
-            small_blind: 10,
-            big_blind: 20,
-            min_buy_in: 1000,
-            max_buy_in: 10000,
-            is_private: false,
-            password: String::new(),
-        };
+    /// Confirm the session with the backend and pick up the current bankroll;
+    /// an expired session returns to login.
+    fn refresh_user(&self, ctx: &Context<Self>) {
+        let link = ctx.link().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            match auth_service::refresh_stored_user().await {
+                Ok(user) => link.send_message(LobbyMsg::UserRefreshed(user)),
+                Err(PokerError::AuthenticationError(_)) => link.send_message(LobbyMsg::SessionExpired),
+                Err(_) => {}
+            }
+        });
     }
-}
 
-/// The message inside a backend error, without the error-kind prefix.
-fn error_text(error: PokerError) -> String {
-    match error {
-        PokerError::GameError(message)
-        | PokerError::AuthenticationError(message)
-        | PokerError::NetworkError(message) => message,
-        other => other.to_string(),
+    /// Reload friends and incoming requests.
+    fn fetch_social(&self, ctx: &Context<Self>) {
+        let link = ctx.link().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = lobby_data::load_social().await.map_err(error_text);
+            link.send_message(LobbyMsg::SocialLoaded(result));
+        });
+    }
+
+    /// What is known about the player whose profile is open.
+    fn selected_profile(
+        &self,
+        players: &[lobby_data::SeenPlayer],
+        my_id: &str,
+    ) -> Option<PlayerProfile> {
+        let id = self.selected_player.as_ref()?;
+        let seen = players.iter().find(|player| &player.id == id);
+        let social = &self.social;
+        let username = seen
+            .map(|player| player.username.clone())
+            .or_else(|| {
+                social
+                    .friends
+                    .iter()
+                    .chain(social.incoming.iter())
+                    .find(|friend| &friend.user_id == id)
+                    .map(|friend| friend.username.clone())
+            })
+            .or_else(|| {
+                social
+                    .sent
+                    .iter()
+                    .find(|request| &request.user_id == id)
+                    .map(|request| request.username.clone())
+            })
+            .or_else(|| {
+                social
+                    .favourites
+                    .iter()
+                    .find(|favourite| &favourite.id == id)
+                    .map(|favourite| favourite.username.clone())
+            })
+            .or_else(|| {
+                // The signed-in player, opened from somewhere they are not seated.
+                self.user
+                    .as_ref()
+                    .filter(|user| user.id.to_string() == *id)
+                    .map(|user| user.username.clone())
+            })?;
+        Some(PlayerProfile {
+            id: id.clone(),
+            username,
+            seats: seen.map(|player| player.seats.clone()).unwrap_or_default(),
+            relation: social.relation(id, my_id),
+            busy: social.is_busy(id),
+        })
     }
 }

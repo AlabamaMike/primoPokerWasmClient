@@ -92,6 +92,35 @@ impl CardDto {
     pub fn is_red(&self) -> bool {
         matches!(self.suit.as_str(), "hearts" | "diamonds")
     }
+
+    /// Rank as a number, 2..=14 (ace high). 0 when the rank is not recognised.
+    pub fn rank_value(&self) -> u8 {
+        match self.rank.as_str() {
+            "A" => 14,
+            "K" => 13,
+            "Q" => 12,
+            "J" => 11,
+            "T" => 10,
+            other => other.parse::<u8>().ok().filter(|n| (2..=10).contains(n)).unwrap_or(0),
+        }
+    }
+
+    /// Spoken name, e.g. "King of spades".
+    pub fn spoken(&self) -> String {
+        let rank = match self.rank.as_str() {
+            "A" => "Ace",
+            "K" => "King",
+            "Q" => "Queen",
+            "J" => "Jack",
+            other => other,
+        };
+        format!("{} of {}", rank, self.suit)
+    }
+
+    /// Compact text form, e.g. "K♠".
+    pub fn short(&self) -> String {
+        format!("{}{}", self.rank, self.suit_symbol())
+    }
 }
 
 /// A seated player as broadcast in `table_state_update`.
@@ -111,6 +140,8 @@ pub struct PlayerDto {
     pub current_bet: i64,
     #[serde(default)]
     pub is_folded: bool,
+    #[serde(default)]
+    pub has_acted: bool,
     #[serde(default)]
     pub is_all_in: bool,
     #[serde(default)]
@@ -138,6 +169,14 @@ pub struct GameStateDto {
     pub small_blind_id: Option<String>,
     #[serde(default)]
     pub big_blind_id: Option<String>,
+}
+
+impl PlayerDto {
+    /// The backend marks a player whose socket closed as "disconnected" and
+    /// rejects their actions until the status is restored.
+    pub fn is_active(&self) -> bool {
+        self.status == "active"
+    }
 }
 
 impl GameStateDto {
@@ -174,12 +213,161 @@ pub struct TableSnapshot {
     pub is_active: bool,
 }
 
+/// One winner named by a hand-result message.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct WinnerDto {
+    pub player_id: String,
+    pub username: String,
+    pub amount: Option<i64>,
+    /// The winning hand in words, when the server describes it.
+    pub hand: Option<String>,
+}
+
+/// The outcome of a hand as announced by the server.
+///
+/// The backend this client was written against announces nothing (its
+/// showdown is a stub), so there is no fixed format to follow. This is read
+/// leniently from any message whose type looks like a hand result; see
+/// `HandResultDto::from_payload` for the shapes that are understood.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct HandResultDto {
+    pub winners: Vec<WinnerDto>,
+    /// Hole cards shown at showdown: (player id, cards).
+    pub revealed: Vec<(String, Vec<CardDto>)>,
+    pub pot: Option<i64>,
+    pub message: Option<String>,
+}
+
+fn first_str(value: &Value, keys: &[&str]) -> Option<String> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_str))
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+}
+
+fn first_number(value: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter()
+        .find_map(|key| value.get(*key).and_then(Value::as_f64))
+        .map(|n| n as i64)
+}
+
+fn first_array<'a>(value: &'a Value, keys: &[&str]) -> Option<&'a Vec<Value>> {
+    keys.iter().find_map(|key| value.get(*key).and_then(Value::as_array))
+}
+
+const ID_KEYS: &[&str] = &["playerId", "id", "player_id", "userId"];
+const NAME_KEYS: &[&str] = &["username", "name", "playerName"];
+
+impl HandResultDto {
+    /// True for message types that plausibly carry the outcome of a hand.
+    pub fn is_result_type(kind: &str) -> bool {
+        ["winner", "showdown", "hand_complete", "hand_result", "hand_end", "pot_award", "hand_finished"]
+            .iter()
+            .any(|needle| kind.contains(needle))
+    }
+
+    /// Understood, all optional:
+    /// - `winners: [..]` or `winner: ..`, each a player id string or an
+    ///   object with an id (`playerId`/`id`), `username`/`name`, an amount
+    ///   (`amount`/`winAmount`/`winnings`/`amountWon`/`potAmount`/`share`)
+    ///   and a hand (`hand`/`handRank`/`handDescription`/`handName`/
+    ///   `description`, a string or an object with `description`/`name`).
+    /// - shown cards in `players`/`hands`/`showdownHands`/`playerHands`:
+    ///   objects with an id and `holeCards`/`cards`/`hand` as a card array;
+    ///   winners that carry cards count too.
+    /// - `pot`/`totalPot`/`potAmount`, and `message`/`description`.
+    /// The same fields are also looked for one level down, under `result`.
+    pub fn from_payload(payload: &Value) -> HandResultDto {
+        let mut result = HandResultDto::default();
+        let nested = payload.get("result").filter(|value| value.is_object());
+        for source in std::iter::once(payload).chain(nested) {
+            let mut winners: Vec<&Value> = first_array(source, &["winners", "potWinners", "handWinners"])
+                .map(|list| list.iter().collect())
+                .unwrap_or_default();
+            if let Some(single) = source.get("winner").filter(|value| !value.is_null()) {
+                winners.push(single);
+            }
+            for winner in winners {
+                let parsed = match winner {
+                    Value::String(id) => WinnerDto { player_id: id.clone(), ..WinnerDto::default() },
+                    Value::Object(_) => WinnerDto {
+                        player_id: first_str(winner, ID_KEYS).unwrap_or_default(),
+                        username: first_str(winner, NAME_KEYS).unwrap_or_default(),
+                        amount: first_number(
+                            winner,
+                            &["amount", "winAmount", "winnings", "amountWon", "potAmount", "share", "chipsWon"],
+                        ),
+                        hand: ["hand", "handRank", "handDescription", "handName", "description"]
+                            .iter()
+                            .find_map(|key| match winner.get(*key) {
+                                Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+                                Some(object @ Value::Object(_)) => {
+                                    first_str(object, &["description", "name", "rank", "type"])
+                                }
+                                _ => None,
+                            }),
+                    },
+                    _ => continue,
+                };
+                if (!parsed.player_id.is_empty() || !parsed.username.is_empty())
+                    && !result.winners.contains(&parsed)
+                {
+                    result.winners.push(parsed);
+                }
+                result.reveal_from(winner);
+            }
+            for list in ["players", "hands", "showdownHands", "playerHands", "revealedHands"] {
+                for entry in source.get(list).and_then(Value::as_array).into_iter().flatten() {
+                    result.reveal_from(entry);
+                }
+            }
+            result.pot = result.pot.or_else(|| first_number(source, &["pot", "totalPot", "potAmount"]));
+            result.message = result.message.take().or_else(|| first_str(source, &["message", "description"]));
+        }
+        result
+    }
+
+    fn reveal_from(&mut self, entry: &Value) {
+        let Some(id) = first_str(entry, ID_KEYS) else { return };
+        let cards: Vec<CardDto> = ["holeCards", "cards", "hand"]
+            .iter()
+            .find_map(|key| entry.get(*key).filter(|value| value.is_array()))
+            .and_then(|cards| serde_json::from_value(cards.clone()).ok())
+            .unwrap_or_default();
+        if !cards.is_empty() && !self.revealed.iter().any(|(known, _)| *known == id) {
+            self.revealed.push((id, cards));
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.winners.is_empty() && self.revealed.is_empty() && self.message.is_none()
+    }
+}
+
+/// Message types the table sends that the table page has no use for.
+const IGNORED_TYPES: &[&str] = &[
+    "heartbeat_ack",
+    "seat_availability_update",
+    "seat_availability_bulk",
+    "spectator_count_update",
+    "wallet_balance_update",
+    "player_stood_up",
+    "leave_table_success",
+    "state_sync_response",
+];
+
 /// Messages pushed by the table over the WebSocket.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableEvent {
     /// The socket is open and the table accepted us.
     Connected,
     TableState {
+        players: Vec<PlayerDto>,
+        game: Option<GameStateDto>,
+    },
+    /// Reply to `request_state_sync`: the same data as `TableState`, but without the
+    /// dealer and blind ids.
+    Synced {
         players: Vec<PlayerDto>,
         game: Option<GameStateDto>,
     },
@@ -201,7 +389,14 @@ pub enum TableEvent {
         seat_index: Option<i64>,
     },
     Seated,
+    /// A player's connection or seat changed (`player_state_transition`).
+    /// The server does not always follow this with a table state.
+    RosterChanged,
+    /// Our own action was accepted.
+    ActionAccepted,
     GameEnded(String),
+    /// The server announced how a hand ended (see `HandResultDto`).
+    HandResult(HandResultDto),
     Error(String),
     /// The socket closed (code, reason).
     Closed(u16, String),
@@ -234,6 +429,23 @@ impl TableEvent {
                     .cloned()
                     .and_then(|game| serde_json::from_value(game).ok()),
             },
+            "state_sync_response" => {
+                // Two different replies share this type; only the one that
+                // carries `tableState` is useful to the table page.
+                let Some(table) = payload.get("tableState") else {
+                    return Some(TableEvent::Other(kind));
+                };
+                TableEvent::Synced {
+                    players: serde_json::from_value(
+                        table.get("players").cloned().unwrap_or(Value::Null),
+                    )
+                    .unwrap_or_default(),
+                    game: table
+                        .get("gameState")
+                        .cloned()
+                        .and_then(|game| serde_json::from_value(game).ok()),
+                }
+            }
             "game_started" => TableEvent::GameStarted,
             "hole_cards" => TableEvent::HoleCards(
                 serde_json::from_value(payload.get("cards").cloned().unwrap_or(Value::Null))
@@ -254,11 +466,35 @@ impl TableEvent {
                 seat_index: number_field("seatIndex"),
             },
             "join_table_success" => TableEvent::Seated,
+            "action_success" => TableEvent::ActionAccepted,
+            "player_state_transition" => TableEvent::RosterChanged,
             "game_ended" => TableEvent::GameEnded(text_field("message")),
             "error" => TableEvent::Error(text_field("error")),
-            _ => TableEvent::Other(kind),
+            _ if HandResultDto::is_result_type(&kind) => {
+                let result = HandResultDto::from_payload(&payload);
+                if result.is_empty() {
+                    log_unhandled(&kind, &payload);
+                    TableEvent::Other(kind)
+                } else {
+                    TableEvent::HandResult(result)
+                }
+            }
+            _ => {
+                if !IGNORED_TYPES.contains(&kind.as_str()) {
+                    log_unhandled(&kind, &payload);
+                }
+                TableEvent::Other(kind)
+            }
         })
     }
+}
+
+/// Note a message type this client does not understand in the browser console
+/// (debug level), so new server messages are easy to spot.
+fn log_unhandled(kind: &str, payload: &Value) {
+    web_sys::console::debug_1(
+        &format!("[table] unhandled message type \"{}\": {}", kind, payload).into(),
+    );
 }
 
 /// Build an outgoing WebSocket frame.

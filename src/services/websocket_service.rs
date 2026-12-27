@@ -102,6 +102,39 @@ impl TableSocket {
     }
 }
 
+/// Restore our "active" status after a reconnect.
+///
+/// When a player's socket closes the backend marks the player "disconnected"
+/// and from then on rejects their actions ("Player not active in game").
+/// Opening a new socket does not undo that: the status is only restored when
+/// a frame naming the player arrives while their registered connection is
+/// flagged as closed. Opening a second, short-lived socket and closing it
+/// again puts the registration in exactly that state without touching the
+/// main socket, so the next `request_state_sync` sent on the main socket restores the
+/// status. `on_done` fires once the short-lived socket has been closed.
+pub fn bounce_presence(table_id: &str, on_done: Callback<()>) {
+    let Some(token) = api::access_token() else {
+        on_done.emit(());
+        return;
+    };
+    let url = format!(
+        "{}/ws?token={}&tableId={}",
+        config::ws_base(),
+        token,
+        table_id
+    );
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(socket) = WebSocket::open(&url) {
+            let (mut sink, mut stream) = socket.split();
+            // The first frame (`connection_established`) proves the table
+            // has registered this socket; then close it again.
+            let _ = stream.next().await;
+            let _ = sink.close().await;
+        }
+        on_done.emit(());
+    });
+}
+
 impl Drop for TableSocket {
     fn drop(&mut self) {
         self.reader.abort();
