@@ -27,6 +27,23 @@ pub enum AppRoute {
     Hand { game_id: String },
     #[at("/profile")]
     Profile,
+    /// The signed-in player's support cases.
+    #[at("/support")]
+    Support,
+    /// New case form. Query: `kind=support|report|appeal`, `player=<uuid>`,
+    /// `name=<username>`, `game=<uuid>` (all optional).
+    #[at("/support/new")]
+    SupportNew,
+    /// One case with its thread.
+    #[at("/support/:id")]
+    SupportCase { id: String },
+    /// Appeal without signing in, for a suspended or banned player.
+    #[at("/appeal")]
+    Appeal,
+    #[at("/forgot-password")]
+    ForgotPassword,
+    #[at("/reset-password")]
+    ResetPassword,
     #[at("/rules")]
     Rules,
     #[at("/help")]

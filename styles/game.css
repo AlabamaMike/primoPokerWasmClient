@@ -953,3 +953,25 @@
 }
 .pp-game-page .pp-line.link a { color: #93c5fd; font-size: 0.82rem; }
 .pp-game-page .pp-line.link a:hover { color: #bfdbfe; }
+
+/* ---- Recovery notes, report links ---- */
+.pp-game-page .pp-action-note {
+    margin: 0.4rem 0 0;
+    padding: 0.45rem 0.6rem;
+    font-size: 0.85rem;
+    color: #fde68a;
+    background: rgba(251, 191, 36, 0.12);
+    border-left: 3px solid #fbbf24;
+    border-radius: 6px;
+}
+.pp-game-page .pp-line.link a.pp-report { margin-left: 0.9rem; color: #9ca3af; }
+.pp-game-page .pp-seat-report {
+    display: block;
+    font-size: 0.62rem;
+    line-height: 1.1;
+    color: #9ca3af;
+    text-decoration: underline;
+    opacity: 0.75;
+}
+.pp-game-page .pp-seat-report:hover,
+.pp-game-page .pp-seat-report:focus { color: #fde68a; opacity: 1; }

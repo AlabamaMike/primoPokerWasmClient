@@ -35,7 +35,29 @@ use crate::services::tournament_service::Tournament;
 use crate::services::{api, auth_service, table_service, tournament_service};
 use crate::types::{AppRoute, PokerError, User};
 
-const MAX_RECONNECTS: u32 = 5;
+/// Reconnection attempts before giving up: with the backoff below that is
+/// a little over the 30 seconds a cash seat is held for.
+const MAX_RECONNECTS: u32 = 8;
+const RECONNECT_FIRST_MS: f64 = 500.0;
+const RECONNECT_CAP_MS: f64 = 8_000.0;
+/// The table closes a socket that sends more than 10 state requests in 10
+/// seconds; stay well under it.
+const MAX_SYNCS_PER_WINDOW: usize = 6;
+/// The table blocks a sixth chat message within 10 seconds.
+const MAX_CHATS_PER_WINDOW: usize = 5;
+const RATE_WINDOW_MS: f64 = 10_500.0;
+/// How long a state request sent on returning to the tab may go unanswered
+/// before the connection is taken for dead.
+const RESUME_PROBE_MS: f64 = 4_000.0;
+pub(crate) const STALE_ACTION_TEXT: &str = "The table changed before your action arrived; please choose again.";
+pub(crate) const ACTION_IN_DOUBT_TEXT: &str =
+    "Your last action may or may not have been received. This is the table as it is now: if it is still your turn, choose again.";
+pub(crate) const CHAT_BLOCKED_TEXT: &str =
+    "Message not sent: the table's chat filter blocked it. Links and abusive language are not allowed, and no more than five messages in ten seconds.";
+pub(crate) const CHAT_TOO_FAST_TEXT: &str =
+    "The table allows five chat messages in ten seconds. Wait a moment, then send this one.";
+const TOO_MANY_SOCKETS_TEXT: &str =
+    "The table is not accepting a connection from this browser. A table allows four connections per player: if this table is open in other tabs or on other devices, close one of them.";
 const MAX_RESEAT_ATTEMPTS: u8 = 3;
 const MAX_REPAIR_ATTEMPTS: u8 = 3;
 /// Presence repairs allowed over the whole life of the page.
@@ -243,6 +265,41 @@ pub struct GamePage {
     action_sent_at: Option<f64>,
     /// The server refused our chat message with "Chat muted".
     chat_muted: bool,
+    /// Why the last chat message was not sent ("Chat blocked", or our own
+    /// rate limit). The blocked text itself is not shown again anywhere.
+    chat_blocked: Option<&'static str>,
+    /// When we sent our recent chat messages (see `MAX_CHATS_PER_WINDOW`).
+    chat_times: Vec<f64>,
+    /// The table's revision on the last frame of this connection.
+    state_version: Option<u64>,
+    /// The revision of the last full state reply on this connection: what
+    /// a compact state request may name as `knownVersion`.
+    synced_version: Option<u64>,
+    /// When we sent our recent state requests on this connection.
+    sync_times: Vec<f64>,
+    /// An action was sent and the connection dropped (or the answer never
+    /// came) before the table showed its effect. It is never sent again.
+    action_in_doubt: bool,
+    /// Something for the player about their own action, from this page
+    /// (not the server's words), and when it was set.
+    action_note: Option<(&'static str, f64)>,
+    /// This connection got as far as `connection_established`.
+    opened: bool,
+    /// Connections in a row that were refused before opening.
+    failed_opens: u32,
+    /// Credential rechecks after `4003` closes since the last state reply.
+    session_rechecks: u32,
+    /// When the table last closed the connection for sending too much.
+    rate_closed_at: Option<f64>,
+    /// Reconnecting by itself has been given up (see the error shown).
+    halted: bool,
+    /// The tab is hidden.
+    hidden: bool,
+    /// When a state request was sent on returning to the tab.
+    resume_probe_at: Option<f64>,
+    /// When the table last sent anything on this connection.
+    last_frame_at: f64,
+    _visibility: EventListener,
     /// The chat message last sent, to put back if it was refused.
     chat_unsent: String,
     /// The last hand result shown (`gameId`), to ignore a repeat.
@@ -365,6 +422,11 @@ pub enum GameMsg {
     NamesLearned,
     /// Open or close the final standings.
     Standings(bool),
+    /// The tab became visible (true) or hidden.
+    Visible(bool),
+    /// After a `4003` close: the session still works (`Some(true)`), is
+    /// gone (`Some(false)`), or the server could not be asked.
+    CredentialsChecked(Option<bool>),
 }
 
 fn error_text(error: PokerError) -> String {
@@ -460,6 +522,15 @@ impl Component for GamePage {
                 EventListener::new(&window, "online", move |_| online.emit(())),
             ]
         };
+        let visibility = {
+            let document = web_sys::window()
+                .and_then(|window| window.document())
+                .expect("the page runs in a browser document");
+            let link = ctx.link().clone();
+            EventListener::new(&document, "visibilitychange", move |_| {
+                link.send_message(GameMsg::Visible(!websocket_service::tab_hidden()));
+            })
+        };
         let mut page = Self {
             user,
             stage: Stage::Loading,
@@ -498,6 +569,22 @@ impl Component for GamePage {
             action_pending: false,
             action_sent_at: None,
             chat_muted: false,
+            chat_blocked: None,
+            chat_times: Vec::new(),
+            state_version: None,
+            synced_version: None,
+            sync_times: Vec::new(),
+            action_in_doubt: false,
+            action_note: None,
+            opened: false,
+            failed_opens: 0,
+            session_rechecks: 0,
+            rate_closed_at: None,
+            halted: false,
+            hidden: websocket_service::tab_hidden(),
+            resume_probe_at: None,
+            last_frame_at: 0.0,
+            _visibility: visibility,
             chat_unsent: String::new(),
             last_result: None,
             last_state_at: 0.0,
@@ -699,17 +786,64 @@ impl Component for GamePage {
                     self.socket = None;
                     self.connected = false;
                     self.retry = None;
-                    self.action_pending = false;
+                    self.drop_pending_action();
                     self.system("You are offline. The table will reconnect when the network is back.");
                 }
                 true
             }
             GameMsg::Network(false) => {
                 self.offline = false;
-                if self.stage == Stage::Live && !self.leaving && !self.replaced && self.socket.is_none() {
+                if self.stage == Stage::Live && !self.leaving && !self.replaced && self.socket.is_none() && !self.halted {
                     self.reconnects = 0;
                     self.error = None;
                     self.schedule_reconnect(ctx);
+                }
+                true
+            }
+            GameMsg::Visible(visible) => {
+                self.hidden = !visible;
+                if !visible || self.stage != Stage::Live || self.leaving || self.replaced || self.halted {
+                    return false;
+                }
+                if self.connected {
+                    // Back in the tab: ask once for the table as it is now.
+                    // Timers were throttled meanwhile, so judge the
+                    // connection by this request, not by old heartbeats.
+                    if self.last_ack.is_some() {
+                        self.last_ack = Some(now());
+                    }
+                    if self.request_sync() {
+                        self.resume_probe_at = Some(now());
+                    }
+                } else if self.socket.is_none() && self.retry.is_none() && !self.offline && self.sat_out.is_none() {
+                    self.reconnects = 0;
+                    self.error = None;
+                    self.schedule_reconnect(ctx);
+                }
+                true
+            }
+            GameMsg::CredentialsChecked(result) => {
+                match result {
+                    Some(true) => {
+                        self.system("Your sign-in is still valid; reconnecting to the table");
+                        self.schedule_reconnect(ctx);
+                    }
+                    // The session is gone; the request that found out has
+                    // already signed us out and left a note for the login page.
+                    Some(false) => {
+                        self.retry = None;
+                        self.halted = true;
+                        if auth_service::is_signed_in() {
+                            // (Not reached in practice: the refused request
+                            // signs out.) Ends the session as a revoked
+                            // one, not as a suspension or ban.
+                            api::socket_refused("Session expired");
+                        }
+                        if let Some(navigator) = ctx.link().navigator() {
+                            navigator.push(&AppRoute::Login);
+                        }
+                    }
+                    None => self.schedule_reconnect(ctx),
                 }
                 true
             }
@@ -780,6 +914,7 @@ impl Component for GamePage {
                 true
             }
             GameMsg::SetChat(value) => {
+                self.chat_blocked = None;
                 self.chat_input = value.chars().take(CHAT_MAX_LEN).collect();
                 true
             }
@@ -788,6 +923,15 @@ impl Component for GamePage {
                 if message.is_empty() || self.socket.is_none() {
                     return false;
                 }
+                let at = now();
+                self.chat_times.retain(|sent| at - sent < RATE_WINDOW_MS);
+                if self.chat_times.len() >= MAX_CHATS_PER_WINDOW {
+                    // The server would answer "Chat blocked" and drop it.
+                    self.chat_blocked = Some(CHAT_TOO_FAST_TEXT);
+                    return true;
+                }
+                self.chat_times.push(at);
+                self.chat_blocked = None;
                 if let (Some(socket), Some(user)) = (&self.socket, &self.user) {
                     socket.send(
                         "chat_message",
@@ -947,9 +1091,7 @@ impl Component for GamePage {
             GameMsg::Resync => {
                 self.repair_timer = None;
                 self.repairing = false;
-                if let Some(socket) = &self.socket {
-                    socket.send("request_state_sync", json!({ "playerId": self.my_id() }));
-                }
+                self.request_sync();
                 true
             }
         }
@@ -1279,6 +1421,11 @@ impl GamePage {
         self.connected = false;
         self.socket = None;
         self.synced_at = None;
+        self.state_version = None;
+        self.synced_version = None;
+        self.sync_times.clear();
+        self.opened = false;
+        self.resume_probe_at = None;
         self.last_ack = None;
         self.repairing = false;
         self.repair_timer = None;
@@ -1298,18 +1445,83 @@ impl GamePage {
             return;
         }
         self.reconnects += 1;
+        // Jittered backoff: about 0.5 s, 1 s, 2 s, 4 s, then 8 s at most.
+        let base = (RECONNECT_FIRST_MS * 2f64.powi(self.reconnects as i32 - 1)).min(RECONNECT_CAP_MS);
+        let delay = (base * (0.75 + 0.5 * js_sys::Math::random())).min(RECONNECT_CAP_MS) as u32;
+        self.reconnect_in(ctx, delay);
+    }
+
+    fn reconnect_in(&mut self, ctx: &Context<Self>, delay: u32) {
         let link = ctx.link().clone();
-        let delay = 1_000 * self.reconnects.min(4);
         self.retry = Some(Timeout::new(delay, move || link.send_message(GameMsg::Reconnect)));
     }
 
-    fn send_action(&mut self, action: &str, amount: Option<i64>) {
-        if let Some(socket) = &self.socket {
-            socket.send("player_action", json!({ "action": action, "amount": amount }));
-            self.action_pending = true;
-            self.action_sent_at = Some(now());
-            self.action_error = None;
+    /// Ask the table for its state, once. Compact, and naming the revision
+    /// we hold when this connection has had a full reply (the table then
+    /// answers "unchanged" if that is still current). Kept under the
+    /// table's limit on state requests; a request over it is put off (see
+    /// `tick`). True when a request was sent.
+    fn request_sync(&mut self) -> bool {
+        if self.socket.is_none() {
+            return false;
         }
+        let at = now();
+        self.sync_times.retain(|sent| at - sent < RATE_WINDOW_MS);
+        if self.sync_times.len() >= MAX_SYNCS_PER_WINDOW {
+            self.resync_wanted = true;
+            return false;
+        }
+        self.sync_times.push(at);
+        let mut payload = json!({ "playerId": self.my_id(), "compact": true });
+        // Only a state we still hold may be named as known.
+        if let Some(version) = self.synced_version.filter(|_| self.connected && !self.players.is_empty()) {
+            payload["knownVersion"] = json!(version);
+        }
+        if let Some(socket) = &self.socket {
+            socket.send("request_state_sync", payload);
+        }
+        true
+    }
+
+    /// The connection is going away: an action still unanswered may or may
+    /// not have reached the table. It is never sent again; the player is
+    /// told once the fresh state is here (`settle_doubt`).
+    fn drop_pending_action(&mut self) {
+        if self.action_sent_at.take().is_some() {
+            self.action_in_doubt = true;
+        }
+        self.action_pending = false;
+    }
+
+    /// The fresh state has arrived after an action went unanswered.
+    fn settle_doubt(&mut self) {
+        if std::mem::take(&mut self.action_in_doubt) {
+            self.action_note = Some((ACTION_IN_DOUBT_TEXT, now()));
+            self.announce = ACTION_IN_DOUBT_TEXT.to_string();
+            self.system("Your last action may or may not have been received; the table is shown as it is now");
+        }
+    }
+
+    fn send_action(&mut self, action: &str, amount: Option<i64>) {
+        if self.socket.is_none() {
+            return;
+        }
+        // The hand and revision the player was looking at: the table
+        // refuses the action (RESYNC_REQUIRED) if either has moved on.
+        let mut payload = json!({ "action": action, "amount": amount });
+        if let Some(game_id) = self.game.as_ref().and_then(|game| game.game_id.clone()) {
+            payload["expectedGameId"] = json!(game_id);
+        }
+        if let Some(version) = self.state_version {
+            payload["expectedVersion"] = json!(version);
+        }
+        if let Some(socket) = &self.socket {
+            socket.send("player_action", payload);
+        }
+        self.action_pending = true;
+        self.action_sent_at = Some(now());
+        self.action_error = None;
+        self.action_note = None;
     }
 
     fn request_stand(&mut self, reason: StandReason) {
@@ -1396,9 +1608,14 @@ impl GamePage {
     }
 
     fn handle_event(&mut self, ctx: &Context<Self>, event: TableEvent) -> bool {
+        if !matches!(event, TableEvent::Closed(..)) {
+            self.last_frame_at = now();
+        }
         match event {
             TableEvent::Connected => {
                 let reconnected = self.reconnects > 0 || self.hand_open;
+                self.opened = true;
+                self.failed_opens = 0;
                 self.connected = true;
                 self.reconnects = 0;
                 self.error = None;
@@ -1413,9 +1630,33 @@ impl GamePage {
                 // Ask for a full sync: it is the only way to get our hole cards when
                 // the hand was dealt before this socket was open. (`sync_state`
                 // is a different request that does not include them.)
-                if let Some(socket) = &self.socket {
-                    socket.send("request_state_sync", json!({ "playerId": self.my_id() }));
+                self.request_sync();
+            }
+            TableEvent::Version(version) => {
+                self.state_version = Some(version);
+                return false;
+            }
+            TableEvent::SyncUnchanged => {
+                self.synced_at = Some(now());
+                self.session_rechecks = 0;
+                if self.players.is_empty() {
+                    // Nothing to keep after all: ask for the full state.
+                    self.synced_version = None;
+                    self.resync_wanted = true;
                 }
+                self.settle_doubt();
+            }
+            TableEvent::ResyncRequired => {
+                // Not applied, and not to be sent again: show the table as
+                // it is and let the player decide afresh.
+                self.action_pending = false;
+                self.action_sent_at = None;
+                self.action_in_doubt = false;
+                self.action_error = None;
+                self.action_note = Some((STALE_ACTION_TEXT, now()));
+                self.announce = STALE_ACTION_TEXT.to_string();
+                self.system("The table changed before your action arrived; it was not played");
+                self.request_sync();
             }
             TableEvent::TableState { players, game, numbered, tourney } => {
                 self.modern |= numbered;
@@ -1459,6 +1700,9 @@ impl GamePage {
                 return false;
             }
             TableEvent::Synced { players, mut game, tourney } => {
+                self.synced_version = self.state_version;
+                self.session_rechecks = 0;
+                self.settle_doubt();
                 if !self.take_tournament_state(ctx, tourney, &players) {
                     return true;
                 }
@@ -1512,6 +1756,7 @@ impl GamePage {
                 let mine = self.user.as_ref().map_or(false, |u| u.username == username);
                 if mine {
                     // Our message went through: any mute has ended.
+                    self.chat_blocked = None;
                     self.chat_muted = false;
                     self.chat_unsent.clear();
                 }
@@ -1592,6 +1837,14 @@ impl GamePage {
                 }
                 self.announce = "Your chat is muted. The message was not sent.".to_string();
             }
+            TableEvent::Error(error) if error.eq_ignore_ascii_case("chat blocked") => {
+                // The filter (links, abuse) or the rate limit refused it.
+                // The text is dropped: it is not put in the transcript and
+                // not put back in the box.
+                self.chat_unsent.clear();
+                self.chat_blocked = Some(CHAT_BLOCKED_TEXT);
+                self.announce = CHAT_BLOCKED_TEXT.to_string();
+            }
             TableEvent::Error(error) => {
                 self.action_pending = false;
                 self.action_sent_at = None;
@@ -1622,12 +1875,90 @@ impl GamePage {
                 self.action_error_at = now();
             }
             TableEvent::Closed(code, reason) => {
+                let opened = std::mem::take(&mut self.opened);
                 self.connected = false;
                 self.socket = None;
-                self.action_pending = false;
+                self.drop_pending_action();
                 self.stand = None;
+                self.resume_probe_at = None;
                 if self.leaving {
                     return false;
+                }
+                if code == api::RESTRICTED_CLOSE_CODE && !reason.eq_ignore_ascii_case("account restricted") {
+                    // "Session expired": the session this socket was opened
+                    // with has run out or been revoked. Ask the server once
+                    // (that also renews the tokens when it can) and stop if
+                    // the sign-in is really gone.
+                    self.retry = None;
+                    self.session_rechecks += 1;
+                    if self.session_rechecks > 2 {
+                        self.halted = true;
+                        self.error = Some("The server keeps ending this table connection as \"Session expired\". Sign out and in again to continue.".to_string());
+                        return true;
+                    }
+                    self.system("The server ended this connection (session expired); checking your sign-in");
+                    let link = ctx.link().clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let result = match auth_service::refresh_stored_user().await {
+                            Ok(_) => Some(true),
+                            Err(PokerError::AuthenticationError(_)) => Some(false),
+                            Err(_) if !auth_service::is_signed_in() => Some(false),
+                            Err(_) => None,
+                        };
+                        link.send_message(GameMsg::CredentialsChecked(result));
+                    });
+                    return true;
+                }
+                if code == 1009 {
+                    // A message of ours was too large or not text. Sending
+                    // it again would only close the next connection too.
+                    self.retry = None;
+                    self.halted = true;
+                    self.error = Some(format!(
+                        "The table closed the connection because a message from this page was too large ({}). It will not reconnect by itself: reload the page to continue.",
+                        if reason.is_empty() { "code 1009" } else { reason.as_str() }
+                    ));
+                    return true;
+                }
+                if code == 1008 && reason.to_ascii_lowercase().contains("rate") {
+                    // More than 60 messages or 10 state requests in 10
+                    // seconds on one socket. Wait out the window; if it
+                    // happens again soon, stop rather than hammer.
+                    self.retry = None;
+                    let again = self.rate_closed_at.map_or(false, |at| now() - at < 60_000.0);
+                    self.rate_closed_at = Some(now());
+                    if again {
+                        self.halted = true;
+                        self.error = Some(format!(
+                            "The table closed the connection twice for sending too many messages (\"{}\"). Reload the page to reconnect.",
+                            reason
+                        ));
+                    } else {
+                        self.system(format!(
+                            "The table closed the connection: this page sent too many messages (\"{}\"). Reconnecting in about 10 seconds.",
+                            reason
+                        ));
+                        self.reconnect_in(ctx, 10_500 + (js_sys::Math::random() * 1_500.0) as u32);
+                    }
+                    return true;
+                }
+                if code == 1008 && self.sat_out.is_none() {
+                    self.system(if reason.is_empty() {
+                        "The table closed the connection (code 1008)".to_string()
+                    } else if reason.eq_ignore_ascii_case("seat expired") {
+                        "Your seat at this table has expired".to_string()
+                    } else {
+                        format!("The table closed the connection: {}", reason)
+                    });
+                }
+                if !opened && !self.offline {
+                    // Refused before it opened. The browser does not say
+                    // why; a fifth connection for one player is refused
+                    // this way (HTTP 429 "Too many connections for this seat").
+                    self.failed_opens += 1;
+                    if self.failed_opens >= 2 {
+                        self.error = Some(TOO_MANY_SOCKETS_TEXT.to_string());
+                    }
                 }
                 if code == api::RESTRICTED_CLOSE_CODE || reason.eq_ignore_ascii_case("account restricted") {
                     // Suspended or banned by the staff: the server has ended
@@ -1638,7 +1969,7 @@ impl GamePage {
                     self.confirm_leave = false;
                     // Signs out and leaves the reason for the login page,
                     // which the app shell then shows.
-                    api::account_restricted();
+                    api::socket_refused(&reason);
                     if let Some(navigator) = ctx.link().navigator() {
                         navigator.push(&AppRoute::Login);
                     }
@@ -2289,9 +2620,31 @@ impl GamePage {
         self.tournament_tick(ctx);
         let now = now();
         if self.action_sent_at.map_or(false, |at| now - at >= 3_000.0) {
-            // The table never answered our action; let the player try again.
-            self.action_sent_at = None;
-            self.action_pending = false;
+            // The table never answered our action. It may still have been
+            // played, so it is not sent again: fetch the table as it is
+            // and let the player decide.
+            self.drop_pending_action();
+            self.request_sync();
+        }
+        if self.action_note.map_or(false, |(_, since)| now - since > 8_000.0 && !self.is_my_turn()) {
+            self.action_note = None;
+        }
+        if let Some(at) = self.resume_probe_at {
+            if self.last_frame_at > at {
+                self.resume_probe_at = None;
+            } else if now - at > RESUME_PROBE_MS && self.connected && !self.leaving {
+                // Nothing came back after returning to the tab: the
+                // connection died while the page was in the background.
+                self.resume_probe_at = None;
+                self.socket = None;
+                self.connected = false;
+                self.drop_pending_action();
+                self.stand = None;
+                self.system("Connection to the table lost while the page was in the background; reconnecting");
+                self.reconnects = 0;
+                self.schedule_reconnect(ctx);
+                return true;
+            }
         }
         if self.sat_out.is_some() && self.socket.is_none() && !self.rest_joining && !self.leaving && !self.replaced {
             // Watching without a seat: the table socket is closed to us, so
@@ -2301,12 +2654,12 @@ impl GamePage {
                 self.load_table(ctx);
             }
         }
-        if self.connected && !self.leaving && self.last_ack.map_or(false, |at| now - at > HEARTBEAT_DEAD_MS) {
+        if self.connected && !self.leaving && !self.hidden && self.last_ack.map_or(false, |at| now - at > HEARTBEAT_DEAD_MS) {
             // The table used to answer our heartbeats and has stopped:
             // the connection is dead although the browser has not said so.
             self.socket = None;
             self.connected = false;
-            self.action_pending = false;
+            self.drop_pending_action();
             self.stand = None;
             self.system("Connection to the table lost; reconnecting");
             self.schedule_reconnect(ctx);
@@ -2325,9 +2678,7 @@ impl GamePage {
             // The server announces that a player connected, disconnected or
             // was removed, but does not always send the table state that
             // goes with it (a seat given up after 30 seconds, for one).
-            if let Some(socket) = &self.socket {
-                socket.send("request_state_sync", json!({ "playerId": self.my_id() }));
-            }
+            self.request_sync();
         }
         if !self.connected || self.leaving || self.stand.is_some() || self.sat_out.is_some() || self.repairing {
             return redraw;
@@ -2364,7 +2715,10 @@ impl GamePage {
     /// all-in players never makes it our turn with an empty stack, so this
     /// never runs there.
     fn workaround_check_all_in(&mut self, me: &PlayerDto) -> bool {
-        if !self.is_my_turn()
+        // (The newer backend runs an all-in hand out by itself, and nothing
+        // is ever sent there that the player did not choose.)
+        if self.modern
+            || !self.is_my_turn()
             || me.chips > 0
             || self.to_call() > 0
             || self.hole_cards.is_empty()

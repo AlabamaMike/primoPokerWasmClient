@@ -90,12 +90,41 @@ assets/                    # logos and textures
 - **Expired tokens**: a 401 on an authenticated call triggers one shared call
   to `/api/auth/refresh` and a retry. If the refresh is refused the session is
   cleared and the guards return the visitor to `/login` with an explanation.
+- **Support cases** (`/support`, `/support/new`, `/support/:id`): `GET`/`POST
+  /api/cases` and `/api/cases/{id}`. The list is a bare array without a
+  "has more" marker, so one row more than a page is requested. A reply or
+  reopen sends the case's current `revision`; on 409 the case is reloaded
+  and the draft kept. The daily cap (ten new cases) is a 429 without a
+  cooldown and is explained as such. Other pages link to
+  `/support/new?kind=support|report|appeal&player=<uuid>&name=<username>&game=<uuid>`;
+  ids are checked to be UUIDs, the name is only displayed, and the query
+  survives the sign-in redirect.
+- **Signed-out appeal** (`/appeal`): `POST /api/account/appeal` with the
+  username (not the email), the password, and a subject and message, an
+  `id` to read, or `id`, `revision` and `message` to reply. No session is
+  created. The password stays in the open page's memory; only the username
+  and the appeal id are kept, in sessionStorage.
+- **Account security** (profile, `#account-security`): sessions from
+  `GET /api/account/sessions` with revoke one / others / all
+  (`POST /api/account/revoke`; ending this browser's session signs it out
+  locally without another server call), the offline recovery key
+  (`POST /api/account/recovery-key`, shown once, never stored), email
+  verification (`/verify`, `/confirm`, 60 s resend countdown) and the two
+  optional emails (`GET`/`POST /api/account/notifications`, 409 until the
+  address is verified). `services::support_service` holds all of these.
+- **Password recovery** (`/forgot-password`, `/reset-password`): the same
+  confirmation whatever the address; a reset takes the 48-character emailed
+  code or recovery key and a password of 8-128 characters with upper case,
+  lower case, a digit and one of `!@#$%^&*(),.?":{}|<>`. Registration still
+  accepts any password of six characters or more, as the server does.
 - **Staff restrictions**: suspending or banning a player deletes their
   sessions on the server. Every call and the refresh then answer
   `401 Session expired`, sign-in answers `401 Invalid username or password`,
   and table sockets close with code 4003 "Account restricted". The client
   treats a refused refresh whose refresh token has not run out, and a 4003
-  close (`api::account_restricted()`), as "ended by the server": the session
+  close (`api::socket_refused(reason)`: "Account restricted", or "Session
+  expired" for a session revoked from the security settings or by a password
+  reset), as "ended by the server": the session
   is cleared once (no retry loop) and the login page explains it, including
   when the following sign-in is refused. The server reports neither the kind
   of restriction nor an end time, so the client cannot show them.

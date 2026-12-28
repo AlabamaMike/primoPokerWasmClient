@@ -389,6 +389,11 @@ pub fn login_page() -> Html {
                     {"New to Primo Poker? "}
                     <Link<AppRoute> to={AppRoute::Register} classes="auth-link">{"Create an account"}</Link<AppRoute>>
                 </p>
+                <p class="auth-footer-text auth-help-links">
+                    <Link<AppRoute> to={AppRoute::ForgotPassword} classes="auth-link">{"Forgot your password?"}</Link<AppRoute>>
+                    {" · "}
+                    <Link<AppRoute> to={AppRoute::Appeal} classes="auth-link">{"Suspended or banned? Send an appeal"}</Link<AppRoute>>
+                </p>
             </div>
         </div>
     }

@@ -154,6 +154,9 @@ pub struct PlayerDto {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GameStateDto {
+    /// The hand's id; sent back as `expectedGameId` with each action.
+    #[serde(default)]
+    pub game_id: Option<String>,
     pub phase: String,
     #[serde(default, deserialize_with = "lenient_i64")]
     pub pot: i64,
@@ -550,8 +553,18 @@ pub enum TableEvent {
         /// Tournament table the seat was at; these reach every table.
         table_number: Option<u32>,
     },
-    /// The table answered a heartbeat.
+    /// The table answered a heartbeat (or the literal `ping` of a hidden
+    /// tab, with the literal `pong`).
     HeartbeatAck,
+    /// The table's revision as stamped on the frame that follows
+    /// (`stateVersion`, or `currentVersion` on a sync reply).
+    Version(u64),
+    /// Reply to a compact `request_state_sync` naming the revision we hold:
+    /// nothing changed since the last full reply on this socket.
+    SyncUnchanged,
+    /// Our action named an older revision or hand than the table's
+    /// (`error` with code `RESYNC_REQUIRED`); it was not applied.
+    ResyncRequired,
     Seated,
     /// A player's connection or seat changed (`player_state_transition`).
     /// The server does not always follow this with a table state.
@@ -568,8 +581,24 @@ pub enum TableEvent {
 }
 
 impl TableEvent {
-    pub fn parse(text: &str) -> Option<TableEvent> {
-        let frame: Value = serde_json::from_str(text).ok()?;
+    /// A text frame from the table: the revision stamped on it, if any, and
+    /// the event. The keep-alive answer `pong` is not JSON and is handled
+    /// before any parsing.
+    pub fn parse_frame(text: &str) -> (Option<u64>, Option<TableEvent>) {
+        if text == "pong" {
+            return (None, Some(TableEvent::HeartbeatAck));
+        }
+        let Ok(frame) = serde_json::from_str::<Value>(text) else { return (None, None) };
+        let version = frame.get("payload").and_then(|payload| {
+            payload
+                .get("currentVersion")
+                .or_else(|| payload.get("stateVersion"))
+                .and_then(Value::as_u64)
+        });
+        (version, Self::parse_value(frame))
+    }
+
+    fn parse_value(frame: Value) -> Option<TableEvent> {
         let kind = frame.get("type")?.as_str()?.to_string();
         let payload = frame.get("payload").cloned().unwrap_or(Value::Null);
         let text_field = |key: &str| {
@@ -599,7 +628,8 @@ impl TableEvent {
                 // Two different replies share this type; only the one that
                 // carries `tableState` is useful to the table page.
                 let Some(table) = payload.get("tableState") else {
-                    return Some(TableEvent::Other(kind));
+                    let unchanged = payload.pointer("/syncResult/type").and_then(Value::as_str) == Some("unchanged");
+                    return Some(if unchanged { TableEvent::SyncUnchanged } else { TableEvent::Other(kind) });
                 };
                 TableEvent::Synced {
                     tourney: TourneyInfo::from_state(table),
@@ -651,6 +681,9 @@ impl TableEvent {
             "action_success" => TableEvent::ActionAccepted(number_field("newChipCount")),
             "player_state_transition" => TableEvent::RosterChanged,
             "game_ended" => TableEvent::GameEnded(text_field("message")),
+            "error" if payload.get("code").and_then(Value::as_str) == Some("RESYNC_REQUIRED") => {
+                TableEvent::ResyncRequired
+            }
             "error" => TableEvent::Error(text_field("error")),
             _ if HandResultDto::is_result_type(&kind) => {
                 let result = HandResultDto::from_payload(&payload);

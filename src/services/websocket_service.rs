@@ -18,6 +18,15 @@ use crate::services::protocol::{frame, TableEvent};
 use crate::types::PokerError;
 
 pub const HEARTBEAT_INTERVAL_MS: u32 = 10_000;
+/// Literal text frame for an inactive tab; answered with the literal `pong`.
+pub const KEEP_ALIVE_PING: &str = "ping";
+
+/// The page is in a background tab or the screen is off.
+pub fn tab_hidden() -> bool {
+    web_sys::window()
+        .and_then(|window| window.document())
+        .map_or(false, |document| document.hidden())
+}
 
 /// Handle to an open table socket. Dropping it closes the connection.
 pub struct TableSocket {
@@ -61,7 +70,11 @@ impl TableSocket {
             while let Some(message) = stream.next().await {
                 match message {
                     Ok(Message::Text(text)) => {
-                        if let Some(event) = TableEvent::parse(&text) {
+                        let (version, event) = TableEvent::parse_frame(&text);
+                        if let Some(version) = version {
+                            on_event.emit(TableEvent::Version(version));
+                        }
+                        if let Some(event) = event {
                             on_event.emit(event);
                         }
                     }
@@ -86,7 +99,17 @@ impl TableSocket {
             let outgoing = outgoing.clone();
             let player_id = player_id.to_string();
             Interval::new(HEARTBEAT_INTERVAL_MS, move || {
-                let _ = outgoing.unbounded_send(frame("heartbeat", json!({ "playerId": player_id })));
+                // A hidden tab sends the literal `ping`: the server answers
+                // `pong` without waking the table, and it does not count
+                // towards the socket's message limit. A visible tab keeps
+                // the JSON heartbeat, which also proves the table itself
+                // is answering.
+                let text = if tab_hidden() {
+                    KEEP_ALIVE_PING.to_string()
+                } else {
+                    frame("heartbeat", json!({ "playerId": player_id }))
+                };
+                let _ = outgoing.unbounded_send(text);
             })
         };
 

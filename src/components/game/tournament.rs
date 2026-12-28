@@ -375,7 +375,10 @@ impl GamePage {
         // Between rounds, before the start and without a connection, look
         // the event up: assignments change after each round.
         let quiet = status != TournamentStatus::Running || !self.connected || self.betting_game().is_none();
-        if (quiet || self.tourney.watch.is_some()) && self.tourney.ticks % EVENT_POLL_TICKS == 0 {
+        // (With a live connection the table states carry the event, so the
+        // lookup is only a slow safety net there.)
+        let every = if self.connected && self.tourney.watch.is_none() { EVENT_POLL_TICKS * 4 } else { EVENT_POLL_TICKS };
+        if (quiet || self.tourney.watch.is_some()) && self.tourney.ticks % every == 0 {
             self.poll_event(ctx);
         }
         if let Some(number) = self.tourney.watch {

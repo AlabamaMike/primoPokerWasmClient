@@ -3,10 +3,12 @@ use yew::prelude::*;
 use yew_router::prelude::*;
 
 use super::util::{chips_text, countdown, local_time, now_ms, ordinal, payout_summary, time_ago};
-use crate::components::lobby::lobby_data::page_hidden;
+use crate::components::lobby::lobby_data::{
+    note_rate_limit, polls_paused, rate_limit_pause_text, rate_limit_wait_ms, SupportQuery,
+};
 use crate::services::auth_service;
 use crate::services::tournament_service::{
-    self as tournaments, display_name, error_text, Tournament, TournamentStatus,
+    self as tournaments, display_name, error_text, EmailPreferences, Tournament, TournamentStatus,
     UNSTARTED_EXPIRY_MINUTES,
 };
 use crate::types::{AppRoute, User};
@@ -54,6 +56,9 @@ pub enum Msg {
     Loaded(Result<Tournament, String>),
     NamesFound,
     Bankroll(Option<(i64, i64)>),
+    RemindersLoaded(Result<EmailPreferences, String>),
+    SetReminder(bool),
+    ReminderSaved(Result<EmailPreferences, String>),
     Do(Action),
     Done(Action, Result<(), String>),
     SetConsent(bool),
@@ -72,7 +77,15 @@ pub struct TournamentPage {
     /// The action in flight.
     busy: Option<Action>,
     /// `(from the organiser panel, message)` for the last failed action.
-    action_error: Option<(bool, String)>,
+    /// The third field: the refusal is not one the player can act on, so
+    /// the support form is offered.
+    action_error: Option<(bool, String, bool)>,
+    /// Email opt-ins, read once the player is registered for a scheduled event.
+    reminders: Option<EmailPreferences>,
+    reminders_asked: bool,
+    reminder_busy: bool,
+    /// `(the email address must be verified first, message)`.
+    reminder_error: Option<(bool, String)>,
     /// What the last successful action did, for a status line.
     action_note: Option<String>,
     waitlist_consent: bool,
@@ -84,7 +97,8 @@ pub struct TournamentPage {
 }
 
 /// A backend refusal in the player's terms.
-fn friendly(action: &Action, message: String) -> String {
+/// The second value is false for a refusal this page has no advice for.
+fn friendly(action: &Action, message: String) -> (String, bool) {
     let text = match (action, message.as_str()) {
         (Action::Register, "Already seated") => "You are already registered for this tournament.",
         (Action::JoinWaitlist, "Already seated") => "You are already registered or on the waiting list.",
@@ -101,9 +115,9 @@ fn friendly(action: &Action, message: String) -> String {
         (Action::Register, text) if text.to_lowercase().contains("insufficient") => {
             "Your bankroll does not cover the buy-in."
         }
-        _ => return message,
+        _ => return (message, false),
     };
-    text.to_string()
+    (text.to_string(), true)
 }
 
 /// Chips per place if `entrants` players pay the buy-in: each share rounded
@@ -188,6 +202,10 @@ impl Component for TournamentPage {
             loading: false,
             busy: None,
             action_error: None,
+            reminders: None,
+            reminders_asked: false,
+            reminder_busy: false,
+            reminder_error: None,
             action_note: None,
             waitlist_consent: false,
             confirm_cancel: false,
@@ -217,7 +235,7 @@ impl Component for TournamentPage {
             Msg::Tick => {
                 let settled = self.not_found
                     || self.tournament.as_ref().is_some_and(|t| t.status.is_over());
-                if !settled && !page_hidden() && self.busy.is_none() {
+                if !settled && !polls_paused() && self.busy.is_none() {
                     self.load(ctx);
                 }
                 false
@@ -225,9 +243,11 @@ impl Component for TournamentPage {
             Msg::Second => {
                 self.now = now_ms();
                 // Countdowns only run before the start.
-                self.tournament
-                    .as_ref()
-                    .is_some_and(|t| t.status == TournamentStatus::Registering)
+                self.load_error.is_some()
+                    || self
+                        .tournament
+                        .as_ref()
+                        .is_some_and(|t| t.status == TournamentStatus::Registering)
             }
             Msg::Loaded(result) => {
                 self.loading = false;
@@ -252,12 +272,28 @@ impl Component for TournamentPage {
                                 link.send_message(Msg::NamesFound);
                             }
                         });
+                        // The reminder control appears for a registered
+                        // entrant of a scheduled event: read the opt-in once.
+                        if !self.reminders_asked
+                            && tournament.is_scheduled()
+                            && tournament.registered_me
+                            && tournament.status == TournamentStatus::Registering
+                        {
+                            self.reminders_asked = true;
+                            let link = ctx.link().clone();
+                            wasm_bindgen_futures::spawn_local(async move {
+                                let result = tournaments::notification_preferences().await.map_err(error_text);
+                                link.send_message(Msg::RemindersLoaded(result));
+                            });
+                        }
                         self.tournament = Some(tournament);
                     }
                     Err(error) => {
                         if error.to_lowercase().contains("not found") {
                             self.not_found = true;
                         } else {
+                            // A 429 pauses the poll for the server's Retry-After.
+                            note_rate_limit(&error);
                             self.load_error = Some(error);
                         }
                     }
@@ -265,6 +301,36 @@ impl Component for TournamentPage {
                 true
             }
             Msg::NamesFound => true,
+            Msg::RemindersLoaded(result) => {
+                // Unreadable preferences simply leave the control out.
+                self.reminders = result.ok();
+                true
+            }
+            Msg::SetReminder(on) => {
+                let Some(current) = self.reminders else { return false };
+                if self.reminder_busy {
+                    return false;
+                }
+                self.reminder_busy = true;
+                self.reminder_error = None;
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let result = tournaments::set_tournament_reminders(current, on).await.map_err(error_text);
+                    link.send_message(Msg::ReminderSaved(result));
+                });
+                true
+            }
+            Msg::ReminderSaved(result) => {
+                self.reminder_busy = false;
+                match result {
+                    Ok(saved) => self.reminders = Some(saved),
+                    Err(error) => {
+                        let unverified = error.to_lowercase().contains("verify your email");
+                        self.reminder_error = Some((unverified, error));
+                    }
+                }
+                true
+            }
             Msg::Bankroll(bankroll) => {
                 if bankroll.is_some() {
                     self.bankroll = bankroll;
@@ -326,7 +392,9 @@ impl Component for TournamentPage {
                         }
                     }
                     Err(error) => {
-                        self.action_error = Some((action.by_creator(), friendly(&action, error)));
+                        let limited = rate_limit_wait_ms(&error).is_some();
+                        let (text, known) = friendly(&action, error);
+                        self.action_error = Some((action.by_creator(), text, !known && !limited));
                     }
                 }
                 // Either way the event may have changed under us.
@@ -365,7 +433,7 @@ impl Component for TournamentPage {
                         </div>
                     } else if let Some(error) = &self.load_error {
                         <div class="lobby-notice error inline" role="alert">
-                            <span class="lobby-notice-text"><strong>{"Could not load the tournament. "}</strong>{error}{" Trying again every few seconds."}</span>
+                            <span class="lobby-notice-text"><strong>{"Could not load the tournament. "}</strong>{ rate_limit_pause_text().map(|pause| format!("Too many requests. {}", pause)).unwrap_or_else(|| format!("{} Trying again every few seconds.", error)) }</span>
                         </div>
                     } else {
                         <p class="tournament-list-state" role="status" aria-busy="true">{"Loading tournament…"}</p>
@@ -390,8 +458,20 @@ impl Component for TournamentPage {
         let error_in = |creator_panel: bool| {
             self.action_error
                 .as_ref()
-                .filter(|(from_creator, _)| *from_creator == creator_panel)
-                .map(|(_, message)| html! { <div class="lobby-notice error inline tournament-action-error" role="alert">{message}</div> })
+                .filter(|(from_creator, _, _)| *from_creator == creator_panel)
+                .map(|(_, message, support)| html! {
+                    <div class="lobby-notice error inline tournament-action-error" role="alert">
+                        <span class="lobby-notice-text">
+                            {message}
+                            if *support {
+                                {" If this keeps happening, "}
+                                <Link<AppRoute, SupportQuery> to={AppRoute::SupportNew} query={Some(SupportQuery::help())}
+                                    classes="lobby-notice-link contact-support">{"contact support"}</Link<AppRoute, SupportQuery>>
+                                {"."}
+                            }
+                        </span>
+                    </div>
+                })
                 .unwrap_or_default()
         };
 
@@ -422,6 +502,33 @@ impl Component for TournamentPage {
                                     { if doing(&Action::Unregister) { "Withdrawing…" } else { "Unregister" } }
                                 </button>
                             </div>
+                            if let (true, Some(reminders)) = (t.is_scheduled(), self.reminders) {
+                                <div class="tournament-reminder">
+                                    <label class="filter-check">
+                                        <input type="checkbox" id="tournament-reminder" checked={reminders.tournaments}
+                                            disabled={self.reminder_busy} aria-describedby="tournament-reminder-hint"
+                                            onchange={link.callback(|event: Event| {
+                                                let input: web_sys::HtmlInputElement = event.target_unchecked_into();
+                                                Msg::SetReminder(input.checked())
+                                            })} />
+                                        <span>{ if self.reminder_busy { "Saving…" } else { "Email me a reminder before my scheduled tournaments start" } }</span>
+                                    </label>
+                                    <p class="lobby-hint" id="tournament-reminder-hint">
+                                        {"One email to your verified address about 15 minutes before the start, for every scheduled tournament you are registered in (not while its registration is paused). Delivery is not guaranteed, so keep an eye on the start time here."}
+                                    </p>
+                                    if let Some((unverified, error)) = &self.reminder_error {
+                                        <p class="lobby-field-error tournament-reminder-error" role="alert">
+                                            if *unverified {
+                                                {"Reminders need a verified email address. "}
+                                                <a href="/profile#email-verification" class="lobby-notice-link verify-email-link">{"Verify your email on your account page"}</a>
+                                                {", then tick this again."}
+                                            } else {
+                                                {format!("Could not save the reminder setting: {}", error)}
+                                            }
+                                        </p>
+                                    }
+                                </div>
+                            }
                         </>
                     }
                 } else if t.waitlist_position > 0 {
@@ -793,7 +900,7 @@ impl Component for TournamentPage {
 
                 if let Some(error) = &self.load_error {
                     <div class="lobby-notice error inline" role="alert">
-                        <span class="lobby-notice-text"><strong>{"Could not refresh. "}</strong>{error}{" Showing the last state that loaded."}</span>
+                        <span class="lobby-notice-text"><strong>{"Could not refresh. "}</strong>{ rate_limit_pause_text().map(|pause| format!("Too many requests. {}", pause)).unwrap_or_else(|| error.clone()) }{" Showing the last state that loaded."}</span>
                     </div>
                 }
                 if let Some(note) = &self.action_note {

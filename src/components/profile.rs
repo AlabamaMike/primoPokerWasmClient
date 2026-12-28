@@ -211,6 +211,8 @@ pub fn profile_page() -> Html {
 
                 <StatisticsCard reload={*reload} />
 
+                <crate::components::security::SecurityCard email={current.email.clone()} reload={*reload} />
+
                 <section class="profile-card profile-card-wide" aria-labelledby="transactions-title">
                     <h2 id="transactions-title">{"Transactions"}</h2>
                     { match &*transactions {

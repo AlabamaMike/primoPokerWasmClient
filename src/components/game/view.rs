@@ -63,6 +63,20 @@ fn seat_position(offset: i64, count: i64) -> (f64, f64, f64, f64) {
     (50.0 + 45.5 * cos, 50.0 + 42.0 * sin, 50.0 + 39.5 * cos, 50.0 + 44.0 * sin)
 }
 
+/// The new-case form of the support pages, prefilled for a report about a
+/// hand and/or a player: `/support/new?kind=report&game=..&player=..&name=..`.
+fn report_href(game_id: Option<&str>, player: Option<(&str, &str)>) -> String {
+    let encode = |text: &str| String::from(js_sys::encode_uri_component(text));
+    let mut href = "/support/new?kind=report".to_string();
+    if let Some((id, name)) = player {
+        href.push_str(&format!("&player={}&name={}", encode(id), encode(name)));
+    }
+    if let Some(game_id) = game_id {
+        href.push_str(&format!("&game={}", encode(game_id)));
+    }
+    href
+}
+
 impl GamePage {
     pub(super) fn view_page(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
@@ -407,6 +421,12 @@ impl GamePage {
                     if betting && in_hand && player.chips <= 0 { <span class="pp-badge allin">{"All in"}</span> }
                 </div>
                 <div class="pp-seat-name" title={player.username.clone()}>{&player.username}</div>
+                if !is_me && self.user.is_some() {
+                    <a class="pp-seat-report" target="_blank" rel="opener"
+                        href={report_href(self.game.as_ref().and_then(|game| game.game_id.as_deref()), Some((&player.id, &player.username)))}
+                        title={format!("Report {} to the support team (opens in a new tab)", player.username)}
+                        aria-label={format!("Report {}", player.username)}>{"Report"}</a>
+                }
                 <div class="pp-seat-chips">{money(player.chips)}</div>
                 if is_me && !self.hole_cards.is_empty() {
                     <div class={classes!("pp-seat-cards", (self.hole_cards.len() > 2).then_some("many"))}>
@@ -910,6 +930,9 @@ impl GamePage {
             <section class="pp-panel pp-controls" aria-label="Your actions">
                 { self.view_my_hand() }
                 { body }
+                if let Some((note, _)) = self.action_note {
+                    <div class="pp-action-note" role="alert">{note}</div>
+                }
                 if let Some(error) = &self.action_error {
                     <div class="pp-action-error" role="alert">
                         <span class="pp-action-error-label">{"The table said: "}</span>{error}
@@ -961,6 +984,8 @@ impl GamePage {
                             <div class="pp-line link">
                                 <a href={format!("/hands/{}", line.text)} target="_blank" rel="opener"
                                     title="Opens the record of this hand in a new tab">{"View this hand"}</a>
+                                <a class="pp-report" href={report_href(Some(&line.text), None)} target="_blank" rel="opener"
+                                    title="Opens a report to the support team about this hand, in a new tab">{"Report"}</a>
                             </div>
                         },
                         LogKind::System => html! { <div class="pp-line system">{&line.text}</div> },
@@ -1011,6 +1036,9 @@ impl GamePage {
                         </button>
                     }
                 </div>
+                if let Some(note) = self.chat_blocked {
+                    <p class="pp-chat-muted pp-chat-blocked" role="status"><strong>{"Chat blocked."}</strong>{" "}{note}</p>
+                }
                 if self.chat_muted {
                     <p class="pp-chat-muted" role="status">
                         <strong>{"You are muted."}</strong>

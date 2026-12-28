@@ -424,6 +424,27 @@ pub async fn bankroll(fresh: bool) -> Option<(i64, i64)> {
 }
 
 // ---------------------------------------------------------------------------
+// Email preferences (`/api/account/notifications`)
+// ---------------------------------------------------------------------------
+
+pub use crate::services::support_service::EmailPreferences;
+
+/// `GET /api/account/notifications`.
+pub async fn notification_preferences() -> Result<EmailPreferences, PokerError> {
+    crate::services::support_service::email_preferences().await
+}
+
+/// `POST /api/account/notifications`, changing only the tournament reminder.
+/// The server wants both booleans, so `current` supplies the other one.
+/// 409 "Verify your email first" when the address is not verified.
+pub async fn set_tournament_reminders(
+    current: EmailPreferences,
+    on: bool,
+) -> Result<EmailPreferences, PokerError> {
+    crate::services::support_service::save_email_preferences(EmailPreferences { tournaments: on, ..current }).await
+}
+
+// ---------------------------------------------------------------------------
 // Player names
 // ---------------------------------------------------------------------------
 

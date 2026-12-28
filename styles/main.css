@@ -13,6 +13,7 @@
 @import url('./lobby/player-profile-modal.css');
 @import url('./tournaments/tournaments.css');
 @import url('./history.css');
+@import url('./support.css');
 /* Import visual enhancements last to ensure they override base styles */
 @import url('./visual-enhancements.css');
 /* CSS Reset and Base Styles */
