@@ -293,6 +293,8 @@ pub struct GamePage {
     rate_closed_at: Option<f64>,
     /// Reconnecting by itself has been given up (see the error shown).
     halted: bool,
+    /// The "Invite a friend" dialog is open.
+    invite_open: bool,
     /// The tab is hidden.
     hidden: bool,
     /// When a state request was sent on returning to the tab.
@@ -424,6 +426,8 @@ pub enum GameMsg {
     Standings(bool),
     /// The tab became visible (true) or hidden.
     Visible(bool),
+    /// Open or close the "Invite a friend" dialog.
+    Invite(bool),
     /// After a `4003` close: the session still works (`Some(true)`), is
     /// gone (`Some(false)`), or the server could not be asked.
     CredentialsChecked(Option<bool>),
@@ -581,6 +585,7 @@ impl Component for GamePage {
             session_rechecks: 0,
             rate_closed_at: None,
             halted: false,
+            invite_open: false,
             hidden: websocket_service::tab_hidden(),
             resume_probe_at: None,
             last_frame_at: 0.0,
@@ -639,8 +644,8 @@ impl Component for GamePage {
         };
         if page.user.is_some() {
             page.load_table(ctx);
-        } else if let Some(navigator) = ctx.link().navigator() {
-            navigator.push(&AppRoute::Login);
+        } else {
+            Self::go_to_login(ctx);
         }
         page
     }
@@ -706,6 +711,10 @@ impl Component for GamePage {
                 if self.stage == Stage::Live {
                     // A reload during reconnection failed; keep trying.
                     self.schedule_reconnect(ctx);
+                } else if self.stage != Stage::BuyIn && error.to_ascii_lowercase().contains("table not found") {
+                    // The server answers 404 "Table not found" for a table
+                    // that was never there or has been removed.
+                    self.stage = Stage::NotFound;
                 } else if self.stage != Stage::BuyIn {
                     self.stage = Stage::Failed(error);
                 } else {
@@ -800,6 +809,10 @@ impl Component for GamePage {
                 }
                 true
             }
+            GameMsg::Invite(open) => {
+                self.invite_open = open && self.can_invite();
+                true
+            }
             GameMsg::Visible(visible) => {
                 self.hidden = !visible;
                 if !visible || self.stage != Stage::Live || self.leaving || self.replaced || self.halted {
@@ -839,9 +852,7 @@ impl Component for GamePage {
                             // one, not as a suspension or ban.
                             api::socket_refused("Session expired");
                         }
-                        if let Some(navigator) = ctx.link().navigator() {
-                            navigator.push(&AppRoute::Login);
-                        }
+                        Self::go_to_login(ctx);
                     }
                     None => self.schedule_reconnect(ctx),
                 }
@@ -861,9 +872,7 @@ impl Component for GamePage {
                 // page shows the note the session left behind.
                 self.retry = None;
                 self.socket = None;
-                if let Some(navigator) = ctx.link().navigator() {
-                    navigator.push(&AppRoute::Login);
-                }
+                Self::go_to_login(ctx);
                 false
             }
             GameMsg::Reconnect => {
@@ -1406,6 +1415,31 @@ impl GamePage {
         } else {
             None
         }
+    }
+
+    /// Leave for the sign-in page, unless the app is already there: the
+    /// app-wide notification socket is told about a revoked session or a
+    /// restriction at the same moment and its owner navigates too.
+    fn go_to_login(ctx: &Context<Self>) {
+        if ctx.link().route::<AppRoute>() == Some(AppRoute::Login) {
+            return;
+        }
+        if let Some(navigator) = ctx.link().navigator() {
+            navigator.push(&AppRoute::Login);
+        }
+    }
+
+    /// Friends can be invited from here: a seated player at a public cash
+    /// table with a free seat. (The server only accepts listed public cash
+    /// tables, and an invitation holds no seat.)
+    pub(super) fn can_invite(&self) -> bool {
+        self.stage == Stage::Live
+            && !self.is_tournament()
+            && !self.replaced
+            && self.me().is_some()
+            && self.config.as_ref().map_or(false, |config| {
+                !config.is_private && self.players.len() < config.max_players as usize
+            })
     }
 
     fn load_table(&mut self, ctx: &Context<Self>) {
@@ -1970,9 +2004,7 @@ impl GamePage {
                     // Signs out and leaves the reason for the login page,
                     // which the app shell then shows.
                     api::socket_refused(&reason);
-                    if let Some(navigator) = ctx.link().navigator() {
-                        navigator.push(&AppRoute::Login);
-                    }
+                    Self::go_to_login(ctx);
                     return true;
                 }
                 if self.sat_out.is_some() {

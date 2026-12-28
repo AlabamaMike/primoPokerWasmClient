@@ -112,6 +112,31 @@ assets/                    # logos and textures
   verification (`/verify`, `/confirm`, 60 s resend countdown) and the two
   optional emails (`GET`/`POST /api/account/notifications`, 409 until the
   address is verified). `services::support_service` holds all of these.
+- **Notifications** (`services::notification_service`, `components/notifications.rs`,
+  `/notifications`): one socket for the whole app at
+  `wss://<api>/api/notifications/socket`, opened with the subprotocols
+  `["primo.notifications.v1", <access token>]` (the token is never in the URL
+  or a log). It opens when a player is signed in, stays across pages, and is
+  closed with all inbox state cleared when the session ends or the account
+  changes. `notification_sync` frames replace the latest page and are
+  reconciled by id (only ids above the highest seen raise a toast, never on
+  the first load, during quiet time, for a disabled kind or on the inbox
+  page). Reconnects use jittered backoff from 500 ms to 8 s; a `4003` close
+  gets one token refresh (a second `4003` straight after signs out as a
+  restricted account); `1008` and repeatedly refused handshakes (most likely
+  the eight-connection limit, which a browser cannot tell from other
+  refusals) wait a minute. The literal `sync` is sent only when the tab
+  becomes visible or quiet time ends, at most six times a minute. REST:
+  `GET /api/notifications?limit=20[&before=]`, `POST /api/notifications/read`
+  (`{ids}` or `{through}`), `GET`/`POST /api/notifications/preferences`
+  (always the complete `{inApp:{six categories}, quietUntil}`; the form is on
+  the profile at `#notification-preferences`). Window events for other parts
+  of the app: `primo-presence` (CustomEvent, detail `{playerId, online}`),
+  `primo-notify-reconnect` (each connect: re-read `/api/friends`),
+  `primo-notify-social` (a friend item arrived or left the list) and
+  `primo-inbox` (the module's own UI). Items link to `/lobby?panel=friends`,
+  `/game/:id` (after looking at the table again), `/tournaments/:id`,
+  `/support/:id` and `/profile#account-security`.
 - **Password recovery** (`/forgot-password`, `/reset-password`): the same
   confirmation whatever the address; a reset takes the 48-character emailed
   code or recovery key and a password of 8-128 characters with upper case,

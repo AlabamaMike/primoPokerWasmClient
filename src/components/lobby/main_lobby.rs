@@ -5,10 +5,10 @@ use yew_router::prelude::*;
 use super::controls::{focused_element, input_value};
 use super::lobby_data::{
     self, error_text, format_chips, initial, LobbySnapshot, LobbyTable, QuickJoin, RoomSort,
-    SocialAction, SocialSnapshot, SocialView, StaleTable,
+    SocialAction, SocialSnapshot, SocialView, StaleTable, WatchAnswer,
 };
 use super::{
-    CreateRoomModal, PlayerProfile, PlayerProfileModal, PlayerSidebar, PrivateJoinModal, RoomCard,
+    CreateRoomModal, InviteFriendsDialog, InviteTable, InviteToTableDialog, PlayerProfile, PlayerProfileModal, PlayerSidebar, PrivateJoinModal, RoomCard,
     RoomFilters, StaleTables,
 };
 use crate::services::{auth_service, table_service};
@@ -17,7 +17,9 @@ use crate::types::{AppRoute, GameRoom, PokerError, RoomFilter, User};
 /// How often the table list is reloaded while the lobby is open.
 const REFRESH_INTERVAL_MS: u32 = 10_000;
 /// Friends and requests are reloaded on every this-many-th list refresh.
-const SOCIAL_EVERY_N_TICKS: u32 = 3;
+/// Sent by the app's notification socket when a friend request arrives, is
+/// answered or is withdrawn. Friends are no longer polled.
+const SOCIAL_EVENT: &str = "primo-notify-social";
 /// Shortest gap between the lobby's own profile-and-wallet refreshes. The
 /// server allows about five wallet reads a minute per player.
 const USER_REFRESH_GAP_MS: f64 = 30_000.0;
@@ -89,6 +91,36 @@ pub struct LobbyPage {
     dialog_opener: Option<web_sys::HtmlElement>,
     restore_focus: bool,
     _refresh_timer: Option<Interval>,
+    /// The invitation dialog that is open, if any.
+    inviting: Option<Inviting>,
+    /// Seat watches this browser set: table id -> when the watch ends (ms).
+    watches: std::collections::HashMap<String, f64>,
+    /// Table whose watch request is in flight.
+    watch_busy: Option<String>,
+    /// Window listeners for presence and notification-socket events.
+    _listeners: Vec<gloo_events::EventListener>,
+    _location: Option<LocationHandle>,
+}
+
+/// Which way round the invitation dialog was opened.
+#[derive(Clone, PartialEq)]
+enum Inviting {
+    /// Friends for this table: `(id, name)`.
+    Table(String, String),
+    /// A table for this friend: `(id, name)`.
+    Friend(String, String),
+}
+
+/// The lobby was opened from a friend notification (`/lobby?panel=friends`
+/// or `/lobby#friends`): the friends panel should be in view.
+fn wants_friends_panel() -> bool {
+    web_sys::window()
+        .map(|window| window.location())
+        .map(|location| {
+            location.hash().unwrap_or_default().trim_start_matches('#') == "friends"
+                || location.search().unwrap_or_default().contains("panel=friends")
+        })
+        .unwrap_or(false)
 }
 
 pub enum LobbyMsg {
@@ -128,6 +160,17 @@ pub enum LobbyMsg {
     /// Seated from the lobby (private table); carries the table id.
     Joined(String),
     DismissNotice,
+    /// A friend came online or went offline (live, from the notification socket).
+    Presence(String, bool),
+    /// Friends or requests changed, or presence may have been missed.
+    SocialChanged,
+    InviteToTable(String),
+    InviteFriend((String, String)),
+    CloseInvite,
+    Watch((String, bool)),
+    WatchDone(String, bool, Result<WatchAnswer, String>),
+    /// The address changed while the lobby stayed open.
+    Arrived,
 }
 
 impl Component for LobbyPage {
@@ -151,7 +194,44 @@ impl Component for LobbyPage {
             Interval::new(REFRESH_INTERVAL_MS, move || link.send_message(LobbyMsg::Tick))
         };
 
+        let listeners = web_sys::window()
+            .map(|window| {
+                let presence = {
+                    let link = link.clone();
+                    gloo_events::EventListener::new(&window, lobby_data::PRESENCE_EVENT, move |event| {
+                        let read = |key: &str| {
+                            js_sys::Reflect::get(event, &"detail".into())
+                                .ok()
+                                .and_then(|detail| js_sys::Reflect::get(&detail, &key.into()).ok())
+                        };
+                        if let (Some(id), Some(online)) = (
+                            read("playerId").and_then(|value| value.as_string()),
+                            read("online").and_then(|value| value.as_bool()),
+                        ) {
+                            link.send_message(LobbyMsg::Presence(id, online));
+                        }
+                    })
+                };
+                let refetch = |name: &'static str| {
+                    let link = link.clone();
+                    gloo_events::EventListener::new(&window, name, move |_| {
+                        link.send_message(LobbyMsg::SocialChanged)
+                    })
+                };
+                vec![presence, refetch(lobby_data::NOTIFY_RECONNECT_EVENT), refetch(SOCIAL_EVENT)]
+            })
+            .unwrap_or_default();
+        let location = link.add_location_listener(link.callback(|_| LobbyMsg::Arrived));
+        if wants_friends_panel() {
+            link.send_message(LobbyMsg::ShowRequests);
+        }
+
         Self {
+            inviting: None,
+            watches: std::collections::HashMap::new(),
+            watch_busy: None,
+            _listeners: listeners,
+            _location: location,
             user: None,
             tables: Vec::new(),
             stale: Vec::new(),
@@ -189,6 +269,7 @@ impl Component for LobbyPage {
         match msg {
             LobbyMsg::UserDataLoaded(user) => {
                 self.social.sent = lobby_data::sent_requests(&user.id.to_string());
+                self.watches = lobby_data::watched_tables(&user.id.to_string());
                 self.user = Some(user);
                 self.fetch_lobby(ctx);
                 self.fetch_social(ctx);
@@ -229,9 +310,6 @@ impl Component for LobbyPage {
                     && self.private_join.is_none()
                 {
                     self.ticks += 1;
-                    if self.ticks % SOCIAL_EVERY_N_TICKS == 0 && self.social.server != Some(false) {
-                        self.fetch_social(ctx);
-                    }
                     self.fetch_lobby(ctx);
                     return true;
                 }
@@ -244,6 +322,22 @@ impl Component for LobbyPage {
                 self.server_online = Some(true);
                 self.last_updated = Some(lobby_data::clock_time());
                 self.tables = snapshot.tables;
+                // A watch ends when a seat opens (the server sends the
+                // notification and forgets it) or after 24 hours.
+                if !self.watches.is_empty() {
+                    let my_id = self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default();
+                    let ended: Vec<String> = self
+                        .tables
+                        .iter()
+                        .filter(|table| self.watches.contains_key(&table.room.id) && !table.is_full())
+                        .map(|table| table.room.id.clone())
+                        .collect();
+                    for table_id in ended {
+                        self.watches = lobby_data::remember_watch(&my_id, &table_id, false);
+                    }
+                    let now = js_sys::Date::now();
+                    self.watches.retain(|_, until| *until > now);
+                }
                 self.stale = snapshot.stale;
                 self.public_listing = snapshot.public_listing;
                 true
@@ -621,6 +715,99 @@ impl Component for LobbyPage {
                 self.notice = None;
                 true
             }
+            LobbyMsg::Presence(player_id, online) => {
+                match self.social.friends.iter_mut().find(|friend| friend.user_id == player_id) {
+                    Some(friend) if friend.is_online != online => {
+                        friend.is_online = online;
+                        self.social
+                            .friends
+                            .sort_by_key(|friend| (!friend.is_online, friend.display_name.to_lowercase()));
+                        true
+                    }
+                    _ => false,
+                }
+            }
+            LobbyMsg::SocialChanged => {
+                if self.user.is_some() && self.social.server != Some(false) {
+                    self.fetch_social(ctx);
+                }
+                false
+            }
+            LobbyMsg::Arrived => {
+                if wants_friends_panel() {
+                    self.fetch_social(ctx);
+                    ctx.link().send_message(LobbyMsg::ShowRequests);
+                }
+                false
+            }
+            LobbyMsg::InviteToTable(table_id) => {
+                self.dialog_opener = focused_element();
+                self.inviting = Some(Inviting::Table(table_id.clone(), self.table_name(&table_id)));
+                true
+            }
+            LobbyMsg::InviteFriend((friend_id, name)) => {
+                // From the profile dialog: one dialog at a time.
+                if self.selected_player.take().is_none() {
+                    self.dialog_opener = focused_element();
+                }
+                self.inviting = Some(Inviting::Friend(friend_id, name));
+                true
+            }
+            LobbyMsg::CloseInvite => {
+                self.inviting = None;
+                self.restore_focus = true;
+                true
+            }
+            LobbyMsg::Watch((table_id, on)) => {
+                if self.watch_busy.is_some() {
+                    return false;
+                }
+                self.watch_busy = Some(table_id.clone());
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let result = lobby_data::watch_table(&table_id, on).await;
+                    link.send_message(LobbyMsg::WatchDone(table_id, on, result));
+                });
+                true
+            }
+            LobbyMsg::WatchDone(table_id, on, result) => {
+                self.watch_busy = None;
+                let my_id = self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default();
+                let name = self.table_name(&table_id);
+                match result {
+                    Ok(WatchAnswer::Watching) => {
+                        self.watches = lobby_data::remember_watch(&my_id, &table_id, true);
+                        self.notify(
+                            NoticeKind::Success,
+                            &format!(
+                                "You will get a notification when a seat opens at {}. The watch ends after {} hours and does not hold a seat; you can watch up to {} tables.",
+                                name, lobby_data::WATCH_HOURS, lobby_data::WATCH_MAX_TABLES
+                            ),
+                        );
+                    }
+                    Ok(WatchAnswer::SeatFree) => {
+                        self.watches = lobby_data::remember_watch(&my_id, &table_id, false);
+                        self.notify(
+                            NoticeKind::Success,
+                            &format!("A seat is free at {} right now, so there is nothing to wait for: join from its card.", name),
+                        );
+                        self.fetch_lobby(ctx);
+                    }
+                    Ok(WatchAnswer::NotWatching) => {
+                        self.watches = lobby_data::remember_watch(&my_id, &table_id, false);
+                        if !on {
+                            self.notify(NoticeKind::Info, &format!("You are no longer watching {}.", name));
+                        }
+                    }
+                    Err(error) => {
+                        self.notify(
+                            NoticeKind::Error,
+                            &format!("{}: {}", if on { format!("Could not watch {}", name) } else { format!("Could not stop watching {}", name) }, error),
+                        );
+                    }
+                }
+                true
+            }
         }
     }
 
@@ -695,6 +882,11 @@ impl Component for LobbyPage {
                     on_remove={link.callback(LobbyMsg::RemoveTable)}
                     on_copy_link={link.callback(LobbyMsg::CopyInvite)}
                     on_player_select={link.callback(LobbyMsg::SelectPlayer)}
+                    can_invite={!self.social.friends.is_empty()}
+                    on_invite={link.callback(LobbyMsg::InviteToTable)}
+                    watching={self.watches.contains_key(&table.room.id)}
+                    watch_busy={self.watch_busy.as_deref() == Some(table.room.id.as_str())}
+                    on_watch={link.callback(LobbyMsg::Watch)}
                 />
             }
         };
@@ -947,8 +1139,51 @@ impl Component for LobbyPage {
                         on_player_select={link.callback(LobbyMsg::SelectPlayer)}
                         on_named_select={link.callback(LobbyMsg::SelectNamedPlayer)}
                         on_action={link.callback(LobbyMsg::Social)}
+                        on_invite={link.callback(LobbyMsg::InviteFriend)}
                     />
                 </div>
+
+                { match &self.inviting {
+                    Some(Inviting::Table(table_id, name)) => html! {
+                        <InviteFriendsDialog
+                            table_id={table_id.clone()}
+                            table_name={name.clone()}
+                            friends={Some(self.social.friends.clone())}
+                            on_close={link.callback(|_| LobbyMsg::CloseInvite)}
+                        />
+                    },
+                    Some(Inviting::Friend(friend_id, name)) => {
+                        // Only listed public tables can be shared; the
+                        // player's own seats come first.
+                        let mut tables: Vec<InviteTable> = self
+                            .tables
+                            .iter()
+                            .filter(|table| table.listed && !table.room.is_private)
+                            .map(|table| InviteTable {
+                                id: table.room.id.clone(),
+                                name: table.room.name.clone(),
+                                detail: format!(
+                                    "{} · {}/{} seated",
+                                    lobby_data::format_stakes(table.room.small_blind, table.room.big_blind),
+                                    table.room.current_players,
+                                    table.room.max_players
+                                ),
+                                seated: table.seat_of(&my_id).is_some(),
+                            })
+                            .collect();
+                        tables.sort_by_key(|table| !table.seated);
+                        tables.truncate(40);
+                        html! {
+                            <InviteToTableDialog
+                                friend_id={friend_id.clone()}
+                                friend_name={name.clone()}
+                                {tables}
+                                on_close={link.callback(|_| LobbyMsg::CloseInvite)}
+                            />
+                        }
+                    }
+                    None => html! {},
+                } }
 
                 if self.show_create_room_modal {
                     <CreateRoomModal
@@ -967,6 +1202,7 @@ impl Component for LobbyPage {
                         on_close={link.callback(|_| LobbyMsg::HidePlayerProfile)}
                         on_action={link.callback(LobbyMsg::Social)}
                         on_go_to_table={link.callback(LobbyMsg::JoinRoom)}
+                        on_invite={link.callback(LobbyMsg::InviteFriend)}
                     />
                 }
 

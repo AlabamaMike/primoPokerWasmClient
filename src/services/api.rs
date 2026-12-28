@@ -189,6 +189,12 @@ fn expire_session() {
     clear_session();
 }
 
+/// The refresh token was refused for a session that simply ran out, as seen
+/// by something other than a REST request (the notification socket).
+pub fn session_expired() {
+    expire_session();
+}
+
 /// End the session for a reason other than its natural expiry and remember
 /// whose it was, so a refused sign-in can be explained.
 fn end_session_with(notice: &str) {
@@ -236,7 +242,7 @@ pub fn forget_revocation() {
 }
 
 /// Expiry (`exp`, in milliseconds) of a JWT, read without verifying it.
-fn jwt_expiry_ms(token: &str) -> Option<f64> {
+pub(crate) fn jwt_expiry_ms(token: &str) -> Option<f64> {
     let payload = token.split('.').nth(1)?;
     let mut bytes = Vec::with_capacity(payload.len());
     let (mut buffer, mut bits) = (0u32, 0u8);

@@ -517,6 +517,7 @@ pub fn security_card(props: &SecurityProps) -> Html {
                 reload={props.reload + *attempt}
                 email_available={!matches!(&*loaded, Loaded::Ready(security) if !security.email_available)}
             />
+            <crate::components::notifications::NotificationPreferencesForm />
         </section>
     }
 }

@@ -101,6 +101,7 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Tournament { .. }
                     | AppRoute::Hands
                     | AppRoute::Hand { .. }
+                    | AppRoute::Notifications
                     | AppRoute::Support
                     | AppRoute::SupportNew
                     | AppRoute::SupportCase { .. }
@@ -237,6 +238,8 @@ fn shell() -> Html {
             </main>
 
             <Footer />
+            // The app-wide notification socket and its toasts.
+            <crate::components::notifications::NotificationHost />
         </div>
     }
 }
@@ -253,6 +256,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Tournament { .. }
             | AppRoute::Hands
             | AppRoute::Hand { .. }
+            | AppRoute::Notifications
             | AppRoute::Support
             | AppRoute::SupportNew
             | AppRoute::SupportCase { .. }
@@ -278,6 +282,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Hands => html! { <crate::components::history::HandsPage /> },
         AppRoute::Hand { game_id } => html! { <crate::components::history::HandDetailPage {game_id} /> },
         AppRoute::Profile => html! { <crate::components::profile::ProfilePage /> },
+        AppRoute::Notifications => html! { <crate::components::notifications::NotificationsPage /> },
         AppRoute::Support => html! { <crate::components::support::SupportPage /> },
         AppRoute::SupportNew => html! { <crate::components::support::SupportNewPage /> },
         AppRoute::SupportCase { id } => html! { <crate::components::support::SupportCasePage {id} /> },

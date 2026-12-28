@@ -8,6 +8,7 @@ use super::{
     hand_rank, money, now, Away, GameMsg, GamePage, LogKind, Stage, Stand, StandReason, Wager, CHAT_MAX_LEN,
     FINISHED_GRACE_MS, MAX_REPAIR_ATTEMPTS, MAX_RESEAT_ATTEMPTS,
 };
+use crate::components::lobby::InviteFriendsDialog;
 use crate::services::api;
 use crate::services::protocol::{CardDto, PlayerDto};
 use crate::types::AppRoute;
@@ -81,8 +82,19 @@ impl GamePage {
     pub(super) fn view_page(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
         html! {
-            <div class={classes!("pp-game-page", (self.stage == Stage::Live && self.is_my_turn()).then_some("acting"))}>
+            // (`data-tournament` lets app-wide notices see that this event,
+            // and so its result, is already on screen here.)
+            <div class={classes!("pp-game-page", (self.stage == Stage::Live && self.is_my_turn()).then_some("acting"))}
+                data-tournament={self.is_tournament().then(|| ctx.props().room_id.clone())}>
                 { self.view_header(ctx) }
+                if self.invite_open && self.can_invite() {
+                    // The lobby's dialog: it loads the accepted friends,
+                    // sends the invitations and words the refusals.
+                    <InviteFriendsDialog
+                        table_id={ctx.props().room_id.clone()}
+                        table_name={self.config.as_ref().map(|c| c.name.clone()).unwrap_or_default()}
+                        on_close={link.callback(|_| GameMsg::Invite(false))} />
+                }
                 if let Some(error) = &self.error {
                     <div class="pp-error" role="alert">
                         <span>{error}</span>
@@ -95,7 +107,7 @@ impl GamePage {
                         Stage::NotFound => html! {
                             <div class="pp-notice">
                                 <h2>{"Table not found"}</h2>
-                                <p>{"No table exists with this ID. It may have been closed."}</p>
+                                <p>{"There is no table with this ID. If an invitation, a seat alert or a shared link brought you here, the table has been removed since, or the link is incomplete."}</p>
                                 <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn">{"Back to lobby"}</Link<AppRoute>>
                             </div>
                         },
@@ -182,6 +194,11 @@ impl GamePage {
                             } else {
                                 <span>{format!("Blinds {}/{}", money(config.small_blind), money(config.big_blind))}</span>
                                 <span>{format!("{} of {} seats taken", self.players.len(), config.max_players)}</span>
+                                if self.can_invite() {
+                                    <button type="button" class="pp-btn small subtle pp-invite"
+                                        title="Send a friend a notification with a link to this table. It does not hold a seat."
+                                        onclick={link.callback(|_| GameMsg::Invite(true))}>{"Invite a friend"}</button>
+                                }
                             }
                         }
                         if live {
@@ -230,7 +247,7 @@ impl GamePage {
                 <h2>{ if full { "This table is full" } else { "Take a seat" } }</h2>
                 <p>{format!("{} of {} seats taken", self.players.len(), config.max_players)}</p>
                 if full {
-                    <p>{"A seat opens when a player leaves."}</p>
+                    <p>{"A seat opens when a player leaves. If an invitation or a seat alert brought you here, the seat was taken before you arrived: neither holds a seat."}</p>
                     <div class="pp-notice-actions">
                         <button type="button" class="pp-btn" onclick={link.callback(|_| GameMsg::Reconnect)}>{"Check again"}</button>
                         <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle">{"Back to lobby"}</Link<AppRoute>>
@@ -250,6 +267,7 @@ impl GamePage {
                             value={self.buy_in.clone()} disabled={joining}
                             oninput={link.callback(|e: InputEvent| GameMsg::SetBuyIn(input_value(&e)))} />
                         if config.is_private {
+                            <p class="pp-note">{"This table is private: sitting down needs the password its players share."}</p>
                             <label for="pp-password-field">{"Table password"}</label>
                             <input id="pp-password-field" type="password" autocomplete="off"
                                 value={self.password.clone()} disabled={joining}

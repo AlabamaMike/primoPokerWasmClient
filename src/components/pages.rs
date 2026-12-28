@@ -303,6 +303,18 @@ pub fn help_page() -> Html {
             </section>
 
             <section>
+                <h2 id="notifications">{"Notifications"}</h2>
+                <ul>
+                    <li>{"The bell at the top lists what happened while you were looking elsewhere: friend requests and their answers, table invitations, a seat opening at a table you asked to watch, tournament reminders and results, support updates, announcements and security alerts. The number is how many you have not read. Items are kept for 30 days."}</li>
+                    <li>{"New items also pop up briefly in a corner while you are signed in. They never take the keyboard, can be closed with the cross, and are held back while it is your turn to act at a table. Everything that pops up is also in the list."}</li>
+                    <li>{"An invitation or an open seat is not a reservation. The table is looked at again when you follow the item: if it has closed or filled up in the meantime you are told so, and no chips are held for you."}</li>
+                    <li>{"Marking an item read, or everything read, applies to all your tabs and devices at once."}</li>
+                    <li>{"On your profile, under Notifications in the app, choose which kinds are delivered and set quiet time (one hour, eight hours or until tomorrow morning). During quiet time nothing pops up and friends' online status is not pushed to you; items are kept and listed afterwards. Security alerts cannot be turned off. These choices are separate from the optional emails."}</li>
+                    <li>{"An account can keep eight tabs or devices connected for live updates. In a ninth the list still works, but only updates when you open or refresh it."}</li>
+                </ul>
+            </section>
+
+            <section>
                 <h2>{"Current limitations"}</h2>
                 <ul>
                     <li>{"A buy-in is taken out of your bankroll when you sit down and your stack is returned to it when you leave. Older servers keep the two separate."}</li>

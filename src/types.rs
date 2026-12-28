@@ -28,6 +28,8 @@ pub enum AppRoute {
     #[at("/profile")]
     Profile,
     /// The signed-in player's support cases.
+    #[at("/notifications")]
+    Notifications,
     #[at("/support")]
     Support,
     /// New case form. Query: `kind=support|report|appeal`, `player=<uuid>`,
