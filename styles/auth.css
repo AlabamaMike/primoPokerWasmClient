@@ -560,9 +560,35 @@
     }
 
     .transactions-table tbody td.after::before {
-        content: "Balance after: ";
+        content: "Available after: ";
         font-family: var(--font-family);
     }
+
+    .transactions-table td.after .after-main {
+        display: inline;
+    }
+
+    .transactions-table td.after .after-note {
+        display: block;
+    }
+}
+
+@media (min-width: 721px) {
+    .transactions-table td.after .after-main {
+        display: block;
+    }
+}
+
+.transactions-table td.after .after-note {
+    display: block;
+    font-family: var(--font-family);
+    font-size: 0.75rem;
+    color: #94a3b8;
+    white-space: normal;
+}
+
+.transactions-table td.details {
+    overflow-wrap: anywhere;
 }
 
 /* Profile: spendable/reserved chips, statistics filters, profile removal */
@@ -649,4 +675,17 @@
     .stats-filter select.form-input {
         width: 100%;
     }
+}
+
+/* Profile picture from the public profile (falls back to the initial) */
+.profile-avatar.has-picture {
+    overflow: hidden;
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.profile-avatar.has-picture img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
 }

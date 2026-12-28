@@ -33,6 +33,24 @@ pub const NETWORK_EVENT: &str = "primo-network";
 
 pub const SESSION_EXPIRED_NOTICE: &str = "Your session has expired. Please sign in again.";
 
+// Staff restrictions. A suspension or ban deletes the player's sessions on
+// the server, after which every call (and the token refresh) answers
+// `401 Session expired`, signing in answers `401 Invalid username or
+// password`, and table sockets are closed with code 4003 "Account
+// restricted". The server never says which restriction applies or when a
+// suspension ends, so neither can the client.
+
+/// Shown on the login page when the server ended a session that had not run out.
+pub const SESSION_REVOKED_NOTICE: &str = "The server ended your session before it ran out. That is what happens when staff suspend or ban an account. Try signing in again: if the correct password is refused, the account is restricted. A suspension lifts on its own when it ends.";
+/// Shown on the login page after a table socket was closed as restricted.
+pub const ACCOUNT_RESTRICTED_NOTICE: &str = "Your account has been suspended or banned by staff, and you have been signed out. A suspension lifts on its own when it ends; the server does not say when.";
+/// Shown when sign-in is refused right after the server ended the session.
+pub const RESTRICTED_SIGN_IN_MESSAGE: &str = "Sign-in refused. Check the password first. This account was just signed out by the server, which is what a suspension or ban does, and the server answers a restricted account exactly like a wrong password. It does not say when a suspension ends.";
+/// WebSocket close code the table uses for a restricted account.
+pub const RESTRICTED_CLOSE_CODE: u16 = 4003;
+/// Username whose session the server ended (kept for this tab).
+const REVOKED_USER_KEY: &str = "primo_poker_revoked_user";
+
 /// Shown when the server is up but the browser was not allowed to complete
 /// a request to one endpoint (missing or failing CORS headers).
 pub const BROWSER_REFUSED_MESSAGE: &str =
@@ -115,6 +133,7 @@ pub fn access_token() -> Option<String> {
 /// Start a session. `remember` keeps it across browser restarts.
 pub fn begin_session(tokens: &Tokens, remember: bool) {
     SIGNED_OUT_BY_USER.with(|flag| flag.set(false));
+    forget_revocation();
     for key in [TOKEN_KEY, REFRESH_TOKEN_KEY, USER_KEY] {
         SessionStorage::delete(key);
         LocalStorage::delete(key);
@@ -168,6 +187,79 @@ fn expire_session() {
         let _ = SessionStorage::set(NOTICE_KEY, SESSION_EXPIRED_NOTICE);
     }
     clear_session();
+}
+
+/// End the session for a reason other than its natural expiry and remember
+/// whose it was, so a refused sign-in can be explained.
+fn end_session_with(notice: &str) {
+    if access_token().is_none() {
+        return;
+    }
+    let username = session_get::<Value>(USER_KEY)
+        .and_then(|user| user.get("username").and_then(Value::as_str).map(str::to_string));
+    if let Some(username) = username {
+        let _ = SessionStorage::set(REVOKED_USER_KEY, username);
+    }
+    let _ = SessionStorage::set(NOTICE_KEY, notice);
+    clear_session();
+}
+
+/// A table socket was closed with `RESTRICTED_CLOSE_CODE`: the signed-in
+/// player has been suspended or banned. Signs out; the shell then shows the
+/// login page with the reason.
+pub fn account_restricted() {
+    end_session_with(ACCOUNT_RESTRICTED_NOTICE);
+}
+
+/// True when the server ended this user's session in this tab (see
+/// `SESSION_REVOKED_NOTICE`). `login` is the username or email typed.
+pub fn session_was_revoked_for(login: &str) -> bool {
+    let login = login.trim();
+    SessionStorage::get::<String>(REVOKED_USER_KEY)
+        .is_ok_and(|username| login.contains('@') || username.eq_ignore_ascii_case(login))
+}
+
+/// A sign-in worked: the account is not restricted (any more).
+pub fn forget_revocation() {
+    SessionStorage::delete(REVOKED_USER_KEY);
+}
+
+/// Expiry (`exp`, in milliseconds) of a JWT, read without verifying it.
+fn jwt_expiry_ms(token: &str) -> Option<f64> {
+    let payload = token.split('.').nth(1)?;
+    let mut bytes = Vec::with_capacity(payload.len());
+    let (mut buffer, mut bits) = (0u32, 0u8);
+    for character in payload.bytes() {
+        let value = match character {
+            b'A'..=b'Z' => character - b'A',
+            b'a'..=b'z' => character - b'a' + 26,
+            b'0'..=b'9' => character - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => continue,
+            _ => return None,
+        };
+        buffer = (buffer << 6) | u32::from(value);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            bytes.push((buffer >> bits) as u8);
+            buffer &= (1 << bits) - 1;
+        }
+    }
+    let claims: Value = serde_json::from_slice(&bytes).ok()?;
+    Some(claims.get("exp")?.as_f64()? * 1000.0)
+}
+
+/// Whether a refused token refresh means the server ended a session that
+/// should still be alive (staff restriction), rather than one that ran out.
+/// The server answers `401 Session expired` when the session row is gone;
+/// a refresh token past its own lifetime fails differently, and is also
+/// ruled out here by its expiry.
+fn refresh_refusal_is_revocation(status: u16, message: Option<&str>, refresh_token: &str, now_ms: f64) -> bool {
+    status == 401
+        && message.is_some_and(|message| message.eq_ignore_ascii_case("Session expired"))
+        && jwt_expiry_ms(refresh_token).is_none_or(|expiry| expiry > now_ms + 5_000.0)
 }
 
 /// Take the one-shot login notice, if any.
@@ -398,6 +490,12 @@ async fn exchange_refresh_token() -> RefreshOutcome {
         Err(error) => return RefreshOutcome::Unreachable(error.to_string()),
     };
     if !response.ok() {
+        let status = response.status();
+        let body = response.json::<Value>().await.unwrap_or(Value::Null);
+        let message = error_message(&body);
+        if refresh_refusal_is_revocation(status, message.as_deref(), &refresh_token, js_sys::Date::now()) {
+            end_session_with(SESSION_REVOKED_NOTICE);
+        }
         return RefreshOutcome::Rejected;
     }
     let tokens = response
@@ -507,6 +605,23 @@ mod tests {
         assert_eq!(rate_limit_message(Some(42)), "Too many requests. Try again in 42 seconds.");
         assert_eq!(rate_limit_message(Some(600)), "Too many requests. Try again in about 10 minutes.");
         assert!(is_rate_limited(&crate::types::PokerError::GameError(rate_limit_message(None))));
+    }
+
+    #[test]
+    fn tells_a_revoked_session_from_an_expired_one() {
+        use super::{jwt_expiry_ms, refresh_refusal_is_revocation};
+        // {"userId":"u","sessionId":"s","tokenType":"refresh","exp":2000000000}
+        let token = "eyJhbGciOiJIUzI1NiJ9.eyJ1c2VySWQiOiJ1Iiwic2Vzc2lvbklkIjoicyIsInRva2VuVHlwZSI6InJlZnJlc2giLCJleHAiOjIwMDAwMDAwMDB9.sig";
+        assert_eq!(jwt_expiry_ms(token), Some(2_000_000_000_000.0));
+        assert_eq!(jwt_expiry_ms("not a token"), None);
+        let before = 1_900_000_000_000.0;
+        let after = 2_000_000_001_000.0;
+        assert!(refresh_refusal_is_revocation(401, Some("Session expired"), token, before));
+        // The refresh token itself ran out: an ordinary expiry.
+        assert!(!refresh_refusal_is_revocation(401, Some("Session expired"), token, after));
+        assert!(!refresh_refusal_is_revocation(401, Some("\"exp\" claim timestamp check failed"), token, before));
+        assert!(!refresh_refusal_is_revocation(500, Some("Session expired"), token, before));
+        assert!(!refresh_refusal_is_revocation(401, None, token, before));
     }
 
     #[test]

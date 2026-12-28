@@ -90,27 +90,52 @@ assets/                    # logos and textures
 - **Expired tokens**: a 401 on an authenticated call triggers one shared call
   to `/api/auth/refresh` and a retry. If the refresh is refused the session is
   cleared and the guards return the visitor to `/login` with an explanation.
+- **Staff restrictions**: suspending or banning a player deletes their
+  sessions on the server. Every call and the refresh then answer
+  `401 Session expired`, sign-in answers `401 Invalid username or password`,
+  and table sockets close with code 4003 "Account restricted". The client
+  treats a refused refresh whose refresh token has not run out, and a 4003
+  close (`api::account_restricted()`), as "ended by the server": the session
+  is cleared once (no retry loop) and the login page explains it, including
+  when the following sign-in is refused. The server reports neither the kind
+  of restriction nor an end time, so the client cannot show them.
 - **Header**: shows the display name and bankroll (`/api/wallet`), refreshed on
   start, on page changes and when the tab regains focus. Anything that stores
   the user (`auth_service::store_user`) updates it immediately.
 - **Profile**: username and email can be changed (`PUT /api/players/me`
-  stores exactly those two fields). Display name, bio and the public/private
-  flag are stored by the profile service (`GET`/`PUT /api/profiles/me`; the
-  display name follows the username rule, the bio is at most 500 characters).
+  stores exactly those two fields). Display name, bio, country, avatar
+  address and the public/private flag are stored by the profile service
+  (`GET`/`PUT`/`DELETE /api/profiles/me`; the display name is 3-20 letters,
+  digits, spaces, `_` or `-`, the bio is at most 500 characters, the country
+  must be an assigned ISO 3166-1 alpha-2 code, checked against the same
+  249-code list the server uses, and the avatar an http(s) address). An
+  emptied country or avatar is sent as `null`, which removes it. The avatar
+  is rendered only for http(s) addresses, without a referrer, and falls
+  back to the initial when it fails to load. Per-field refusals
+  (`error.fields`) are shown under their fields.
   On a backend without `/api/profiles/me` the display name falls back to a
   per-browser setting. Statistics come from `/api/players/:id/statistics`
   (404 `STATS_NOT_FOUND` is shown as "no statistics yet").
 - **Wallet**: the bankroll is read from `/api/wallet` (both the older
   `{balance}` and the current `{wallet:{balance}}` shape are understood) and
-  the history from `/api/wallet/transactions`. The profile page adds and
+  the history from `/api/wallet/transactions`. A row's `balance` is the
+  spendable amount afterwards when the row has `totalBalance` (then
+  `frozenAmount` and the total are shown too); rows without it are older and
+  their `balance` is a gross total, labelled as such. Rows are named from
+  `tableName` and the `tournament` flag, else from `description`; ids are
+  never shown. The profile page adds and
   removes play chips with `POST /api/wallet/deposit` and `/withdraw`
   (`{amount, method: "bank", idempotencyKey}`).
 - **Hand history** (`/hands`, `/hands/:gameId`): `GET /api/players/me/hands`
   (pages of 20, "Load more" follows `pagination.nextOffset`) and
-  `GET /api/games/{gameId}/history`. Records carry player ids only, so names
-  come from the signed-in user, names learned at tables in this session and
-  public profiles, with a short id as the fallback; table and tournament
-  names come from `GET /api/tables/{tableId}`.
+  `GET /api/games/{gameId}/history` (400 for a malformed id and 404 for an
+  unknown one both show "Hand not available"). Records carry `tableName`,
+  `players[]` in seat order with `username` and `seat`, and `blindPosts[]`
+  with what was actually posted. Older records lack these: their names then
+  come from the signed-in user, names learned in this session, public
+  profiles and `GET /api/tables/{tableId}`, with a short id as the last
+  resort, and their blind amounts are not guessed. The list endpoint has no
+  format filter, so the cash/tournament filter works on the loaded rows.
 - **Statistics**: `GET /api/players/me/statistics?period=&gameType=` with
   selectors on the profile. `winRate` is BB/100, `tournamentPrizes` is shown
   apart from net `winnings`.

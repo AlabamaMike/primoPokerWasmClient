@@ -11,7 +11,7 @@ use yew_router::prelude::*;
 
 use crate::components::auth::{use_focus_request, FormField, NETWORK_DOWN_MESSAGE};
 use crate::services::auth_service::{
-    self, ProfileChange, ServerProfile, Statistics, Wallet, WalletTransaction, STATISTICS_GAME_TYPES,
+    self, BalanceAfter, ProfileChange, ServerProfile, Statistics, Wallet, WalletTransaction, STATISTICS_GAME_TYPES,
     STATISTICS_PERIODS,
 };
 use crate::types::{AppRoute, PokerError, User};
@@ -124,11 +124,16 @@ pub fn profile_page() -> Html {
         .map(|c| c.to_uppercase().to_string())
         .unwrap_or_default();
     let loading_any = *wallet == Remote::Loading || *transactions == Remote::Loading;
+    let (picture, country) = match &*server_profile {
+        Remote::Ready(Some(profile)) => (profile.avatar_url.clone(), profile.country_code.clone()),
+        _ => (None, None),
+    };
+    let country_name = country.as_deref().and_then(validation::country_name);
 
     html! {
         <div class="profile-page">
             <header class="profile-header">
-                <div class="profile-avatar" aria-hidden="true">{initial}</div>
+                <Avatar url={picture} {initial} />
                 <div class="profile-identity">
                     <h1 class="profile-name">{&current.display_name}</h1>
                     <p class="profile-username">{format!("@{}", current.username)}</p>
@@ -136,6 +141,9 @@ pub fn profile_page() -> Html {
                         {&current.email}
                         {" · Member since "}
                         {current.created_at.format("%-d %b %Y").to_string()}
+                        if let Some(country_name) = country_name {
+                            {" · "}<span data-testid="profile-country-name">{country_name}</span>
+                        }
                     </p>
                 </div>
                 <div class="profile-header-actions">
@@ -225,7 +233,7 @@ pub fn profile_page() -> Html {
                                             <th scope="col">{"Type"}</th>
                                             <th scope="col">{"Details"}</th>
                                             <th scope="col" class="amount">{"Amount"}</th>
-                                            <th scope="col" class="amount">{"Balance"}</th>
+                                            <th scope="col" class="amount">{"Available after"}</th>
                                         </tr>
                                     </thead>
                                     <tbody>
@@ -241,25 +249,115 @@ pub fn profile_page() -> Html {
     }
 }
 
+#[derive(Properties, PartialEq)]
+struct AvatarProps {
+    /// The picture's address from the profile, if one is set.
+    url: Option<String>,
+    /// Shown when there is no picture or it cannot be loaded.
+    initial: String,
+}
+
+/// The player's picture. Only http(s) addresses are loaded, without sending
+/// a referrer; anything else, or a picture that fails to load, falls back to
+/// the initial.
+#[function_component(Avatar)]
+fn avatar(props: &AvatarProps) -> Html {
+    let failed = use_state(|| None::<String>);
+    let address = props
+        .url
+        .as_deref()
+        .map(str::trim)
+        .filter(|url| !url.is_empty() && validation::validate_avatar_url(url).is_ok())
+        .filter(|url| failed.as_deref() != Some(*url))
+        .map(str::to_string);
+    match address {
+        Some(address) => {
+            let onerror = {
+                let (failed, address) = (failed.clone(), address.clone());
+                Callback::from(move |_: Event| failed.set(Some(address.clone())))
+            };
+            html! {
+                <div class="profile-avatar has-picture">
+                    <img
+                        src={address}
+                        alt=""
+                        referrerpolicy="no-referrer"
+                        loading="lazy"
+                        decoding="async"
+                        data-testid="profile-picture"
+                        {onerror}
+                    />
+                </div>
+            }
+        }
+        None => html! {
+            <div class="profile-avatar" aria-hidden="true" data-testid="profile-initial">{props.initial.clone()}</div>
+        },
+    }
+}
+
+/// Split the server's per-field refusal ("Invalid profile data (countryCode:
+/// ...; avatarUrl: ...)") into `(form field id, message)` pairs.
+fn profile_field_errors(message: &str) -> Vec<(&'static str, String)> {
+    let Some(details) = message
+        .split_once('(')
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+    else {
+        return Vec::new();
+    };
+    details
+        .split("; ")
+        .filter_map(|part| {
+            let (field, reason) = part.split_once(": ")?;
+            let id = match field.trim() {
+                "displayName" => "profile-display-name",
+                "countryCode" => "profile-country",
+                "avatarUrl" => "profile-avatar",
+                _ => return None,
+            };
+            Some((id, reason.trim().to_string()))
+        })
+        .collect()
+}
+
 fn transaction_row(transaction: &WalletTransaction) -> Html {
     // Newer backends sign the amount; older ones rely on the type.
     let debit = transaction.amount < 0.0 || format::is_debit(&transaction.kind);
     let amount = transaction.amount.abs().round() as i64;
-    let signed = if debit {
+    let signed = if amount == 0 {
+        // For example the settlement of a tournament that paid no prize.
+        format::money(0)
+    } else if debit {
         format!("−{}", format::money(amount))
     } else {
         format!("+{}", format::money(amount))
     };
-    let after = transaction
-        .balance
-        .map(|balance| format::money(balance.round() as i64))
-        .unwrap_or_else(|| "–".to_string());
+    let chips = |count: i64| format::money(count);
+    let after = match transaction.balance_after() {
+        BalanceAfter::Split { spendable, reserved, total } => html! {
+            <>
+                <span class="after-main" data-testid="tx-available">{chips(spendable)}</span>
+                if reserved > 0 || total != spendable {
+                    <span class="after-note" data-testid="tx-split">
+                        {format!("{} reserved · {} total", chips(reserved), chips(total))}
+                    </span>
+                }
+            </>
+        },
+        BalanceAfter::Gross(total) => html! {
+            <>
+                <span class="after-main" data-testid="tx-gross">{chips(total)}</span>
+                <span class="after-note">{"total incl. reserved (older record)"}</span>
+            </>
+        },
+        BalanceAfter::Unknown => html! { <span class="after-main">{"–"}</span> },
+    };
     html! {
         <tr key={transaction.id.clone()}>
             <td>{format::timestamp(&transaction.timestamp)}</td>
-            <td>{format::transaction_label(&transaction.kind)}</td>
-            <td>{&transaction.description}</td>
-            <td class={classes!("amount", if debit { "debit" } else { "credit" })}>{signed}</td>
+            <td>{transaction.label()}</td>
+            <td class="details">{transaction.details()}</td>
+            <td class={classes!("amount", match (amount, debit) { (0, _) => "even", (_, true) => "debit", _ => "credit" })}>{signed}</td>
             <td class="amount after">{after}</td>
         </tr>
     }
@@ -279,12 +377,15 @@ fn chips_failure(error: &PokerError, adding: bool) -> String {
             "This server does not support adding or removing chips.".to_string()
         }
         PokerError::GameError(message)
-            if message.contains("Daily deposit limit") || message.contains("Failed to process deposit") =>
+            if message.contains("Daily deposit limit") =>
         {
             format!(
                 "This would take you past the daily deposit limit of {} chips. Try a smaller amount or come back tomorrow.",
                 format::chips(validation::DEPOSIT_MAX)
             )
+        }
+        PokerError::GameError(message) if message.contains("Idempotency key already used") => {
+            "The server has already handled a different request with this reference, so nothing was changed. Refresh to see your chips, then try again.".to_string()
         }
         PokerError::GameError(message) if message.contains("Daily withdrawal limit") => {
             "This would take you past the daily withdrawal limit. Try a smaller amount or come back tomorrow.".to_string()
@@ -581,16 +682,14 @@ fn public_profile_form(props: &PublicProfileFormProps) -> Html {
                 }
             }
             if country_changed {
-                if country.trim().is_empty() {
-                    found.insert("profile-country", "The server cannot clear a country once it is set. Enter a code, or remove the public profile to start again.".to_string());
-                } else if let Err(message) = validation::validate_country_code(&country) {
+                // Empty is allowed: it removes the country.
+                if let Err(message) = validation::validate_country_code(&country) {
                     found.insert("profile-country", message);
                 }
             }
             if avatar_changed {
-                if avatar.trim().is_empty() {
-                    found.insert("profile-avatar", "The server cannot clear an avatar address once it is set. Enter another address, or remove the public profile to start again.".to_string());
-                } else if let Err(message) = validation::validate_avatar_url(&avatar) {
+                // Empty is allowed: it removes the picture.
+                if let Err(message) = validation::validate_avatar_url(&avatar) {
                     found.insert("profile-avatar", message);
                 }
             }
@@ -611,6 +710,7 @@ fn public_profile_form(props: &PublicProfileFormProps) -> Html {
             };
             status.set(Saved::Saving);
             let (status, on_saved) = (status.clone(), on_saved.clone());
+            let (errors, focus) = (errors.clone(), focus.clone());
             wasm_bindgen_futures::spawn_local(async move {
                 match auth_service::update_server_profile(&change).await {
                     Ok(saved) => {
@@ -619,6 +719,16 @@ fn public_profile_form(props: &PublicProfileFormProps) -> Html {
                     }
                     // The message carries the server's per-field reasons.
                     Err(PokerError::GameError(message)) if message.starts_with("Invalid profile data") => {
+                        // Put each reason under its field; anything that
+                        // belongs to no field here stays in the status line.
+                        let by_field = profile_field_errors(&message);
+                        if let Some((first, _)) = by_field.first() {
+                            let first = *first;
+                            errors.set(by_field.into_iter().collect());
+                            focus.set((focus.0.wrapping_add(1), Some(first)));
+                            status.set(Saved::Failed("The server did not accept these details. Nothing was saved.".to_string()));
+                            return;
+                        }
                         status.set(Saved::Failed(message.replacen(
                             "Invalid profile data",
                             "The server did not accept these details",
@@ -697,7 +807,10 @@ fn public_profile_form(props: &PublicProfileFormProps) -> Html {
                     optional=true
                     autocomplete="country"
                     placeholder="US"
-                    hint={"Two-letter country code, such as US, GB or DE.".to_string()}
+                    hint={match validation::country_name(country.trim()) {
+                        Some(name) => format!("{}. Leave empty to show no country.", name),
+                        None => "Two-letter ISO country code, such as US, GB or DE. Leave empty to show no country.".to_string(),
+                    }}
                     maxlength={2usize}
                     value={(*country).clone()}
                     on_input={text_input(country.clone(), "profile-country")}
@@ -711,7 +824,7 @@ fn public_profile_form(props: &PublicProfileFormProps) -> Html {
                     input_type="url"
                     autocomplete="off"
                     placeholder="https://"
-                    hint={"Web address of a picture. Uploading a file is not possible.".to_string()}
+                    hint={"Web address of a picture (https:// or http://). Uploading a file is not possible. Leave empty to show your initial instead.".to_string()}
                     value={(*avatar).clone()}
                     on_input={text_input(avatar.clone(), "profile-avatar")}
                     error={errors.get("profile-avatar").cloned()}
@@ -997,5 +1110,32 @@ fn display_name_form(props: &UserFormProps) -> Html {
                 { status_line(&status) }
             </form>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_refusals_land_on_their_fields() {
+        let message = "Invalid profile data (countryCode: Country code must be a valid ISO 3166-1 alpha-2 code; avatarUrl: Avatar must be an HTTP or HTTPS URL)";
+        assert_eq!(
+            profile_field_errors(message),
+            vec![
+                ("profile-country", "Country code must be a valid ISO 3166-1 alpha-2 code".to_string()),
+                ("profile-avatar", "Avatar must be an HTTP or HTTPS URL".to_string()),
+            ]
+        );
+        assert!(profile_field_errors("Invalid profile data").is_empty());
+        assert!(profile_field_errors("Invalid profile data (bio: too long)").is_empty());
+    }
+
+    #[test]
+    fn chip_errors_use_the_standard_envelope_messages() {
+        let limit = PokerError::GameError("Daily deposit limit exceeded".to_string());
+        assert!(chips_failure(&limit, true).contains("daily deposit limit of 50,000"));
+        let replay = PokerError::GameError("Idempotency key already used".to_string());
+        assert!(chips_failure(&replay, true).contains("nothing was changed"));
     }
 }

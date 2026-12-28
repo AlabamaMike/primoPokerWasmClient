@@ -42,9 +42,20 @@ pub fn hand_detail_page(props: &HandDetailProps) -> Html {
             wasm_bindgen_futures::spawn_local(async move {
                 match history_service::fetch_hand(&game_id).await {
                     Ok(Some(hand)) => {
+                        // Current records name the table and every player
+                        // themselves; the lookups are for older records.
+                        let recorded_title = hand.recorded_title();
+                        let recorded_names = hand.recorded_names();
+                        let complete = recorded_names.len() == hand.players.len();
+                        title.set(recorded_title.clone());
+                        names.set(recorded_names);
                         loaded.set(Loaded::Ready(Box::new(hand.clone())));
-                        title.set(history_service::table_title(&hand.table_id).await);
-                        names.set(history_service::player_names(&hand).await);
+                        if recorded_title.is_none() {
+                            title.set(history_service::table_title(&hand.table_id).await);
+                        }
+                        if !complete {
+                            names.set(history_service::player_names(&hand).await);
+                        }
                     }
                     Ok(None) => loaded.set(Loaded::NotAvailable),
                     Err(error) => loaded.set(Loaded::Failed(describe(&error))),
@@ -121,6 +132,9 @@ fn hand_view(hand: &HandRecord, names: &HashMap<String, String>, title: Option<&
         (None, false) => "Cash table".to_string(),
     };
     let my_net = hand.net_for(&me);
+    // Older records do not say where anyone sat.
+    let seated = hand.players.iter().any(|player| player.seat.is_some());
+    let unnamed = hand.players.iter().any(|player| !names.contains_key(&player.id));
     let my_refund = hand.refund_for(&me);
 
     let streets = STREETS.iter().filter_map(|(phase, label, visible)| {
@@ -142,11 +156,25 @@ fn hand_view(hand: &HandRecord, names: &HashMap<String, String>, title: Option<&
                 </h3>
                 <ol class="hh-actions">
                     if *phase == "pre_flop" {
-                        if let Some(id) = &hand.small_blind_id {
-                            <li class="hh-forced">{who(id)}{format!(" posts the small blind ({})", whole(hand.small_blind))}</li>
-                        }
-                        if let Some(id) = &hand.big_blind_id {
-                            <li class="hh-forced">{who(id)}{format!(" posts the big blind ({})", whole(hand.big_blind))}</li>
+                        if let Some(posts) = &hand.blind_posts {
+                            // What was actually posted.
+                            { for posts.iter().map(|post| html! {
+                                <li class="hh-forced" data-testid="blind-post">
+                                    {who(&post.player_id)}{" "}{history_service::post_text(post, hand.nominal(post))}
+                                </li>
+                            }) }
+                        } else {
+                            // An older record: it names the blind seats but
+                            // not what they posted, and that is not guessed.
+                            if let Some(id) = &hand.small_blind_id {
+                                <li class="hh-forced" data-testid="blind-seat">{who(id)}{" is the small blind"}</li>
+                            }
+                            if let Some(id) = &hand.big_blind_id {
+                                <li class="hh-forced" data-testid="blind-seat">{who(id)}{" is the big blind"}</li>
+                            }
+                            <li class="hh-forced hh-older-note">
+                                {format!("This older record does not say how much each blind posted (the blinds were {}).", hand.blinds())}
+                            </li>
                         }
                     }
                     { for actions.iter().map(|action| html! {
@@ -219,11 +247,19 @@ fn hand_view(hand: &HandRecord, names: &HashMap<String, String>, title: Option<&
 
             <section class="hh-card-section" aria-labelledby="hh-players-title">
                 <h2 id="hh-players-title">{"Players"}</h2>
+                if unnamed {
+                    <p class="hh-sub hh-older-note" data-testid="unnamed-note">
+                        {"This older record does not name every player; those are shown by a short ID."}
+                    </p>
+                }
                 <div class="hh-table-wrap">
                     <table class="hh-table hh-players">
                         <thead>
                             <tr>
                                 <th scope="col">{"Player"}</th>
+                                if seated {
+                                    <th scope="col" class="num">{"Seat"}</th>
+                                }
                                 <th scope="col">{"Shown cards"}</th>
                                 <th scope="col" class="num">{"Put in"}</th>
                                 <th scope="col" class="num">{"Won"}</th>
@@ -245,6 +281,11 @@ fn hand_view(hand: &HandRecord, names: &HashMap<String, String>, title: Option<&
                                                 <span class="hh-tag">{position}</span>
                                             }) }
                                         </td>
+                                        if seated {
+                                            <td class="num" data-label="Seat">
+                                                { player.seat.map(|seat| (seat + 1).to_string()).unwrap_or_else(|| "–".to_string()) }
+                                            </td>
+                                        }
                                         <td data-label="Shown cards">
                                             { match shown {
                                                 Some(hole) => html! {

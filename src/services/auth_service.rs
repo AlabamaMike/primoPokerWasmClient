@@ -76,16 +76,120 @@ pub struct WalletTransaction {
     /// Signed on newer backends (withdrawals are negative), unsigned on older ones.
     #[serde(default)]
     pub amount: f64,
-    /// Balance after the transaction, when the backend reports it.
+    /// Chips after the transaction. On current rows (those with
+    /// `total_balance`) this is the spendable amount; on older rows it is the
+    /// gross balance including reserved chips. See `balance_after`.
     #[serde(default)]
     pub balance: Option<f64>,
+    /// Everything owned after the transaction, reserved chips included.
+    /// Missing on rows recorded before the server kept it.
+    #[serde(default)]
+    pub total_balance: Option<f64>,
+    /// Chips reserved for tables and tournaments after the transaction.
+    #[serde(default)]
+    pub frozen_amount: Option<f64>,
     #[serde(default)]
     pub table_id: Option<String>,
+    /// Name of the cash table or tournament the chips moved to or from.
+    #[serde(default)]
+    pub table_name: Option<String>,
+    /// `true` when the row belongs to a tournament. Kept loose: the server
+    /// sends a flag, and a name or object would be understood too.
+    #[serde(default)]
+    pub tournament: Option<Value>,
     /// RFC 3339; older backends send that, newer ones send epoch milliseconds.
     #[serde(default, deserialize_with = "timestamp_text")]
     pub timestamp: String,
     #[serde(default)]
     pub description: String,
+}
+
+/// What a transaction row says about the chips left afterwards.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum BalanceAfter {
+    /// Current rows: spendable chips, chips reserved, and their sum.
+    Split { spendable: i64, reserved: i64, total: i64 },
+    /// Older rows: one gross figure that includes reserved chips.
+    Gross(i64),
+    Unknown,
+}
+
+impl WalletTransaction {
+    pub fn balance_after(&self) -> BalanceAfter {
+        match (self.balance, self.total_balance) {
+            (Some(spendable), Some(total)) => BalanceAfter::Split {
+                spendable: spendable.round() as i64,
+                reserved: self
+                    .frozen_amount
+                    .unwrap_or(total - spendable)
+                    .max(0.0)
+                    .round() as i64,
+                total: total.round() as i64,
+            },
+            (None, Some(total)) => {
+                let reserved = self.frozen_amount.unwrap_or(0.0).max(0.0);
+                BalanceAfter::Split {
+                    spendable: (total - reserved).round() as i64,
+                    reserved: reserved.round() as i64,
+                    total: total.round() as i64,
+                }
+            }
+            (Some(gross), None) => BalanceAfter::Gross(gross.round() as i64),
+            (None, None) => BalanceAfter::Unknown,
+        }
+    }
+
+    pub fn is_tournament(&self) -> bool {
+        match &self.tournament {
+            Some(Value::Bool(flag)) => *flag,
+            Some(Value::String(name)) => !name.trim().is_empty(),
+            Some(Value::Object(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// The table or tournament name, when the row carries one.
+    pub fn place_name(&self) -> Option<String> {
+        let from_tournament = match &self.tournament {
+            Some(Value::String(name)) => Some(name.clone()),
+            Some(Value::Object(event)) => event.get("name").and_then(Value::as_str).map(str::to_string),
+            _ => None,
+        };
+        self.table_name
+            .clone()
+            .or(from_tournament)
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty())
+    }
+
+    /// Row label: tournament rows are named as such.
+    pub fn label(&self) -> String {
+        match (self.is_tournament(), self.kind.as_str()) {
+            (true, "buy_in") => "Tournament entry".to_string(),
+            (true, "cash_out") => "Tournament settlement".to_string(),
+            (false, "buy_in") if self.place_name().is_some() => "Table buy-in".to_string(),
+            (false, "cash_out") if self.place_name().is_some() => "Table cash-out".to_string(),
+            _ => crate::utils::format::transaction_label(&self.kind),
+        }
+    }
+
+    /// What to show under "Details": the table or tournament by name, else
+    /// the server's description. Never an id.
+    pub fn details(&self) -> String {
+        match self.place_name() {
+            Some(name) if self.is_tournament() => format!("Tournament: {}", name),
+            Some(name) => format!("Table: {}", name),
+            None => {
+                let description = self.description.trim();
+                // The label already says as much for plain rows.
+                if description.eq_ignore_ascii_case(&self.label()) {
+                    String::new()
+                } else {
+                    description.to_string()
+                }
+            }
+        }
+    }
 }
 
 fn timestamp_text<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
@@ -194,11 +298,15 @@ impl ProfileChange {
         if let Some(is_public) = self.is_public {
             body.insert("isPublic".to_string(), json!(is_public));
         }
+        // An empty value removes the field: the server takes `null` (or "")
+        // and then leaves the field out of what it returns.
         if let Some(country_code) = &self.country_code {
-            body.insert("countryCode".to_string(), json!(country_code.trim().to_uppercase()));
+            let code = country_code.trim().to_uppercase();
+            body.insert("countryCode".to_string(), if code.is_empty() { Value::Null } else { json!(code) });
         }
         if let Some(avatar_url) = &self.avatar_url {
-            body.insert("avatarUrl".to_string(), json!(avatar_url.trim()));
+            let address = avatar_url.trim();
+            body.insert("avatarUrl".to_string(), if address.is_empty() { Value::Null } else { json!(address) });
         }
         Value::Object(body)
     }
@@ -743,6 +851,36 @@ mod tests {
         assert_eq!(list[0].amount, -300.0);
         assert_eq!(list[1].timestamp, "2026-12-27T14:49:32.231Z");
         assert_eq!(list[1].balance, Some(10500.0));
+    }
+
+    #[test]
+    fn transaction_rows_with_names_and_split_balances() {
+        use super::BalanceAfter;
+        let list = transactions_from(json!({"transactions": [
+            {"id":"1","type":"buy_in","amount":-1000,"timestamp":3,"balance":9000,"tableId":"e4288e6a","tableName":"pt hist",
+             "tournament":false,"description":"Table buy-in · pt hist","totalBalance":10000,"frozenAmount":1000},
+            {"id":"2","type":"cash_out","amount":200,"timestamp":2,"balance":9785,"tableId":"bf3d902c","tableName":"pt tour",
+             "tournament":true,"description":"Tournament settlement · pt tour","totalBalance":9785,"frozenAmount":0},
+            {"id":"3","type":"buy_in","amount":-500,"timestamp":1,"balance":10000,"tableId":"0f0f0f0f","description":"Table buy-in"},
+            {"id":"4","type":"deposit","amount":7,"timestamp":0,"balance":9792,"description":"Deposit","totalBalance":9792,"frozenAmount":0}
+        ]})).unwrap();
+        assert_eq!(list[0].balance_after(), BalanceAfter::Split { spendable: 9000, reserved: 1000, total: 10000 });
+        assert_eq!((list[0].label().as_str(), list[0].details().as_str()), ("Table buy-in", "Table: pt hist"));
+        assert!(list[1].is_tournament());
+        assert_eq!((list[1].label().as_str(), list[1].details().as_str()), ("Tournament settlement", "Tournament: pt tour"));
+        // An older row: gross balance, no name, and no id shown in its place.
+        assert_eq!(list[2].balance_after(), BalanceAfter::Gross(10000));
+        assert_eq!((list[2].label().as_str(), list[2].details().as_str()), ("Buy-in", "Table buy-in"));
+        assert_eq!((list[3].label().as_str(), list[3].details().as_str()), ("Deposit", ""));
+    }
+
+    #[test]
+    fn profile_change_clears_with_null() {
+        use super::ProfileChange;
+        let change = ProfileChange { country_code: Some(" ".into()), avatar_url: Some(String::new()), ..Default::default() };
+        assert_eq!(change.body(), json!({"countryCode": null, "avatarUrl": null}));
+        let change = ProfileChange { country_code: Some("gb".into()), ..Default::default() };
+        assert_eq!(change.body(), json!({"countryCode": "GB"}));
     }
 
     #[test]

@@ -7,13 +7,21 @@
 // * The single hand answers `{history: [record], gameId, pagination}`; 404
 //   "Hand not found" for a hand that is unknown, expired or was not dealt to
 //   the caller, 400 "Invalid activity query" for an id that is not a UUID.
-// * A record carries player *ids* only, and a `tableId` but no table or
-//   tournament name. Names are looked up separately (see `table_title` and
-//   `player_names`) and fall back to a short id.
+// * A record carries `tableName` (the cash table's or the tournament's
+//   name) and `players[]` in seat order with `seat` (zero-based) and
+//   `username`. Records written before the server kept these lack them, so
+//   names are then looked up (see `table_title` and `player_names`) and
+//   fall back to a short id.
+// * `blindPosts[]` lists the forced posts actually made, in order (a short
+//   stack posts less than the nominal blind). Older records have no such
+//   list; their posts are not guessed from the nominal stakes.
 // * `players[].paid` is what a player put in after refunds, `award` what the
 //   pots paid them, so the net result is `award - paid`.
 // * Blind posts are not in `actions`; an action's `chips` is the additional
 //   amount committed by that action.
+// * The list endpoint has no filter by format (query parameters other than
+//   `limit` and `offset` are ignored), so the cash/tournament filter works
+//   on the rows that have been loaded.
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -81,6 +89,12 @@ pub struct ShownHand {
 pub struct HandPlayer {
     #[serde(default)]
     pub id: String,
+    /// Missing on older records.
+    #[serde(default)]
+    pub username: Option<String>,
+    /// Zero-based seat at the table. Missing on older records.
+    #[serde(default)]
+    pub seat: Option<u32>,
     /// Chips put into the pots (refunded chips are not included).
     #[serde(default)]
     pub paid: f64,
@@ -92,6 +106,38 @@ pub struct HandPlayer {
 impl HandPlayer {
     pub fn net(&self) -> i64 {
         (self.award - self.paid).round() as i64
+    }
+}
+
+/// A forced bet as it was actually posted.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BlindPost {
+    #[serde(default)]
+    pub player_id: String,
+    /// `small_blind` or `big_blind`.
+    #[serde(rename = "type", default)]
+    pub kind: String,
+    #[serde(default)]
+    pub amount: f64,
+}
+
+/// Which hands the list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum FormatFilter {
+    #[default]
+    All,
+    Cash,
+    Tournament,
+}
+
+impl FormatFilter {
+    pub fn admits(self, hand: &HandRecord) -> bool {
+        match self {
+            FormatFilter::All => true,
+            FormatFilter::Cash => !hand.is_tournament(),
+            FormatFilter::Tournament => hand.is_tournament(),
+        }
     }
 }
 
@@ -136,6 +182,12 @@ pub struct HandRecord {
     pub winners: Vec<Award>,
     #[serde(default)]
     pub table_id: String,
+    /// Name of the cash table or tournament. Missing on older records.
+    #[serde(default)]
+    pub table_name: Option<String>,
+    /// Forced posts as made. `None` on older records, which did not keep them.
+    #[serde(default)]
+    pub blind_posts: Option<Vec<BlindPost>>,
     #[serde(default)]
     pub hand_number: Option<u64>,
     /// Unix milliseconds.
@@ -164,7 +216,53 @@ pub const STREETS: [(&str, &str, usize); 4] = [
 
 impl HandRecord {
     pub fn is_tournament(&self) -> bool {
-        self.format == "tournament"
+        matches!(self.format.as_str(), "tournament" | "sit_n_go")
+    }
+
+    /// The recorded table or tournament name, if the record has one.
+    pub fn recorded_title(&self) -> Option<String> {
+        self.table_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+    }
+
+    /// Usernames the record itself carries, by player id.
+    pub fn recorded_names(&self) -> HashMap<String, String> {
+        self.players
+            .iter()
+            .filter_map(|player| {
+                let name = player.username.as_deref().map(str::trim).filter(|name| !name.is_empty())?;
+                Some((player.id.clone(), name.to_string()))
+            })
+            .collect()
+    }
+
+    /// The other players dealt in, in seat order, by name where the record
+    /// has one (`None` for a player an older record does not name).
+    pub fn opponents(&self, my_id: &str) -> Vec<Option<String>> {
+        self.players
+            .iter()
+            .filter(|player| player.id != my_id)
+            .map(|player| {
+                player
+                    .username
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
+            .collect()
+    }
+
+    /// The nominal blind for a post type.
+    pub fn nominal(&self, post: &BlindPost) -> f64 {
+        if post.kind == "small_blind" {
+            self.small_blind
+        } else {
+            self.big_blind
+        }
     }
 
     pub fn went_to_showdown(&self) -> bool {
@@ -272,6 +370,45 @@ pub fn action_text(action: &HandAction) -> String {
     }
 }
 
+/// What a forced post did, without the player's name: "posts the small
+/// blind (5)", or "posts 3 of the 10 big blind (all they had)" when short.
+pub fn post_text(post: &BlindPost, nominal: f64) -> String {
+    let blind = match post.kind.as_str() {
+        "small_blind" => "small blind".to_string(),
+        "big_blind" => "big blind".to_string(),
+        other => crate::utils::format::field_label(other).to_lowercase(),
+    };
+    let chips = |amount: f64| crate::utils::format::chips(amount.round() as i64);
+    if nominal > 0.0 && post.amount < nominal {
+        format!("posts {} of the {} {} (a short stack)", chips(post.amount), chips(nominal), blind)
+    } else {
+        format!("posts the {} ({})", blind, chips(post.amount))
+    }
+}
+
+/// "vs bob", "vs bob, carol and 2 more". Players an older record does not
+/// name are counted, not shown as ids.
+pub fn opponents_text(opponents: &[Option<String>]) -> String {
+    let named: Vec<&str> = opponents.iter().flatten().map(String::as_str).collect();
+    let unnamed = opponents.len() - named.len();
+    let plural = |count: usize, word: &str| {
+        if count == 1 { format!("1 {}", word) } else { format!("{} {}s", count, word) }
+    };
+    if opponents.is_empty() {
+        return String::new();
+    }
+    if named.is_empty() {
+        return format!("vs {}", plural(unnamed, "player"));
+    }
+    let shown = named.len().min(3);
+    let rest = named.len() - shown + unnamed;
+    let mut text = format!("vs {}", named[..shown].join(", "));
+    if rest > 0 {
+        text.push_str(&format!(" and {} more", rest));
+    }
+    text
+}
+
 /// "Main pot" for the first pot, "Side pot 1" and so on after it.
 pub fn pot_label(index: usize, count: usize) -> String {
     match (index, count) {
@@ -331,12 +468,14 @@ fn is_not_available(error: &PokerError) -> bool {
     matches!(error, PokerError::GameError(message)
         if message.contains("Hand not found")
             || message.contains("Invalid activity query")
-            || message.starts_with("Request failed with status 404"))
+            || message.starts_with("Request failed with status 404")
+            || message.starts_with("Request failed with status 400"))
 }
 
-/// One hand. `Ok(None)` when the server will not show it: unknown id, older
-/// than the history window, or not dealt to the signed-in player (the server
-/// gives the same answer for all three).
+/// One hand. `Ok(None)` when the server will not show it: a valid id that is
+/// unknown, older than the history window or not dealt to the signed-in
+/// player (404 for all three), or a malformed id (400, and not even sent
+/// from here).
 pub async fn fetch_hand(game_id: &str) -> Result<Option<HandRecord>, PokerError> {
     let game_id = game_id.trim();
     if !is_game_id(game_id) {
@@ -383,9 +522,9 @@ fn title_in(table: &Value) -> Option<String> {
     name(table.get("tournament")).or_else(|| name(table.get("config")))
 }
 
-/// The name of the table (or tournament) a hand was played at. The history
-/// record has only the id, so this asks the table; a table that no longer
-/// exists has no name.
+/// The name of the table (or tournament) a hand was played at, for an older
+/// record without `tableName`: this asks the table, and a table that no
+/// longer exists has no name. Current records never need it.
 pub async fn table_title(table_id: &str) -> Option<String> {
     if table_id.is_empty() {
         return None;
@@ -403,12 +542,16 @@ pub async fn table_title(table_id: &str) -> Option<String> {
     found
 }
 
-/// Names for the players of a hand. The signed-in player is known; anyone
-/// else has a name only when their profile is public.
+/// Names for the players of a hand. The record's own usernames come first;
+/// the lookups below only run for players an older record does not name
+/// (the signed-in player is known, anyone else only with a public profile).
 pub async fn player_names(record: &HandRecord) -> HashMap<String, String> {
     let me = auth_service::stored_user();
-    let mut names = HashMap::new();
+    let mut names = record.recorded_names();
     for player in &record.players {
+        if names.contains_key(&player.id) {
+            continue;
+        }
         if let Some(me) = me.as_ref().filter(|me| me.id.to_string() == player.id) {
             names.insert(player.id.clone(), me.username.clone());
             continue;
@@ -448,6 +591,63 @@ pub async fn player_names(record: &HandRecord) -> HashMap<String, String> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// A hand as the server records it now (staging, guide refresh).
+    fn named_hand() -> Value {
+        json!({"tableName":"pt hist 9v68j",
+            "blindPosts":[{"playerId":A,"type":"small_blind","amount":5},{"playerId":B,"type":"big_blind","amount":4}],
+            "gameId":"6db7daa2-269b-402e-a62c-c8b57f2a1bdf","gameType":"texas_holdem","format":"cash",
+            "dealerId":A,"smallBlindId":A,"bigBlindId":B,"smallBlind":5,"bigBlind":10,"actions":[],
+            "tableId":"e4288e6a-ed00-4807-a044-788c797b9cbe","handNumber":3,"completedAt":1798462056175i64,
+            "players":[{"id":A,"username":"pt_r3_a","seat":0,"paid":5,"award":9},
+                       {"id":B,"username":"pt_r3_b","seat":2,"paid":4,"award":0}],"pot":9})
+    }
+
+    #[test]
+    fn reads_names_seats_and_actual_posts() {
+        let hand: HandRecord = serde_json::from_value(named_hand()).unwrap();
+        assert_eq!(hand.recorded_title().as_deref(), Some("pt hist 9v68j"));
+        assert_eq!(hand.players[1].seat, Some(2));
+        assert_eq!(hand.recorded_names().get(B).map(String::as_str), Some("pt_r3_b"));
+        assert_eq!(hand.opponents(A), vec![Some("pt_r3_b".to_string())]);
+        let posts = hand.blind_posts.clone().expect("posts are recorded");
+        assert_eq!(post_text(&posts[0], hand.nominal(&posts[0])), "posts the small blind (5)");
+        // A short stack posts what it has, not the nominal blind.
+        assert_eq!(post_text(&posts[1], hand.nominal(&posts[1])), "posts 4 of the 10 big blind (a short stack)");
+    }
+
+    #[test]
+    fn older_records_have_no_names_or_posts() {
+        let hand: HandRecord = serde_json::from_value(all_in_hand()).unwrap();
+        assert_eq!(hand.recorded_title(), None);
+        assert_eq!(hand.blind_posts, None, "missing, as opposed to an empty list");
+        assert!(hand.recorded_names().is_empty());
+        assert_eq!(hand.players[0].seat, None);
+        assert_eq!(hand.opponents(A), vec![None]);
+        assert_eq!(opponents_text(&hand.opponents(A)), "vs 1 player");
+    }
+
+    #[test]
+    fn opponents_are_named_and_the_rest_counted() {
+        let name = |text: &str| Some(text.to_string());
+        assert_eq!(opponents_text(&[]), "");
+        assert_eq!(opponents_text(&[name("bob")]), "vs bob");
+        assert_eq!(opponents_text(&[name("bob"), None, name("carol")]), "vs bob, carol and 1 more");
+        assert_eq!(
+            opponents_text(&[name("a"), name("b"), name("c"), name("d"), name("e")]),
+            "vs a, b, c and 2 more"
+        );
+        assert_eq!(opponents_text(&[None, None]), "vs 2 players");
+    }
+
+    #[test]
+    fn format_filter() {
+        let cash: HandRecord = serde_json::from_value(named_hand()).unwrap();
+        let tournament = HandRecord { format: "tournament".to_string(), ..cash.clone() };
+        assert!(FormatFilter::All.admits(&cash) && FormatFilter::All.admits(&tournament));
+        assert!(FormatFilter::Cash.admits(&cash) && !FormatFilter::Cash.admits(&tournament));
+        assert!(FormatFilter::Tournament.admits(&tournament) && !FormatFilter::Tournament.admits(&cash));
+    }
 
     const A: &str = "eb031236-c985-4a1c-8b32-65a99224ee27";
     const B: &str = "b89be3c5-b9fa-48d5-bb99-bcdf33af91e4";

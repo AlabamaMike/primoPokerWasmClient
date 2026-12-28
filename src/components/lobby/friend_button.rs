@@ -54,7 +54,14 @@ pub fn friend_controls(props: &FriendControlsProps) -> Html {
                 { if busy { "Sending…" } else if props.compact { "Add friend" } else { "Send friend request" } }
             </button>
         },
-        Relation::Sent => html! {
+        Relation::Sent { friendship_id: Some(friendship_id) } => html! {
+            <button type="button" class={classes!("lobby-btn", "ghost", size, "friend-withdraw")} disabled={busy}
+                aria-label={format!("Withdraw your friend request to {}", username)}
+                onclick={emit(SocialAction::Withdraw { friendship_id: *friendship_id, user_id, username })}>
+                { if busy { "Withdrawing…" } else if props.compact { "Withdraw" } else { "Withdraw request" } }
+            </button>
+        },
+        Relation::Sent { friendship_id: None } => html! {
             <span class="friend-state">{"Request sent"}</span>
         },
         Relation::Incoming { friendship_id } => html! {

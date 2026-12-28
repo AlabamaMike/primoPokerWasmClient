@@ -126,7 +126,7 @@ impl GamePage {
         self.modern = true;
         self.sat_out = None;
         self.stage = Stage::Live;
-        let info = TourneyInfo { tournament: snapshot.tournament.map(Box::new), table_number: None };
+        let info = TourneyInfo { tournament: snapshot.tournament.map(Box::new), table_number: None, names: Vec::new() };
         self.take_tournament_state(ctx, info, &snapshot.players);
         let over = self.event().map_or(false, |event| event.status.is_over());
         if over {
@@ -148,6 +148,9 @@ impl GamePage {
     pub(super) fn take_tournament_state(&mut self, ctx: &Context<Self>, info: TourneyInfo, players: &[PlayerDto]) -> bool {
         for player in players {
             tournament_service::remember_name(&player.id, &player.username);
+        }
+        for (id, name) in &info.names {
+            tournament_service::remember_name(id, name);
         }
         let Some(event) = info.tournament else {
             return !self.is_tournament() || self.tourney.watch.is_none();
@@ -311,8 +314,10 @@ impl GamePage {
         self.learn_names(ctx);
     }
 
-    /// Entrants are listed by id only. Names come from table states, so
-    /// look at the tables whose players we have not met yet (once a round).
+    /// Fallback for a server that lists entrants by id only (newer ones
+    /// name them in `entrantDetails` and `finishes[].username`, which the
+    /// table states and `tournament_service` put in the name cache): look
+    /// at the tables whose players we still cannot name, once a round.
     fn learn_names(&mut self, ctx: &Context<Self>) {
         let Some(event) = self.event() else { return };
         if event.status != TournamentStatus::Running {
@@ -566,18 +571,23 @@ impl GamePage {
                     if running {
                         <span class="pp-tourney-level">{format!("Level {}", event.level)}</span>
                     }
-                    <span class="pp-tourney-blinds">{format!("Blinds {}/{}", money(event.small_blind), money(event.big_blind))}</span>
-                    if let Some(next) = Self::next_level_text(event) {
-                        <span class="pp-tourney-next">{next}</span>
-                    }
-                    if event.status == TournamentStatus::Registering {
-                        <span class="pp-tourney-left">{format!("{} of {} registered", event.entrants.len(), event.max_players)}</span>
+                    if event.status == TournamentStatus::Cancelled {
+                        // The field and the pool are emptied by the refund.
+                        <span class="pp-tourney-left">{"Buy-ins refunded"}</span>
                     } else {
-                        <span class="pp-tourney-left">{format!("{} of {} players left", event.players_left(), event.entrants.len())}</span>
-                    }
-                    <span class="pp-tourney-pool">{format!("Prize pool {}", money(event.prize_pool))}</span>
-                    if !payouts.is_empty() {
-                        <span class="pp-tourney-payouts" title="What each finishing place pays">{format!("Pays {}", payouts.join(", "))}</span>
+                        <span class="pp-tourney-blinds">{format!("Blinds {}/{}", money(event.small_blind), money(event.big_blind))}</span>
+                        if let Some(next) = Self::next_level_text(event) {
+                            <span class="pp-tourney-next">{next}</span>
+                        }
+                        if event.status == TournamentStatus::Registering {
+                            <span class="pp-tourney-left">{format!("{} of {} registered", event.entrants.len(), event.max_players)}</span>
+                        } else {
+                            <span class="pp-tourney-left">{format!("{} of {} players left", event.players_left(), event.entrants.len())}</span>
+                        }
+                        <span class="pp-tourney-pool">{format!("Prize pool {}", money(event.prize_pool))}</span>
+                        if !payouts.is_empty() {
+                            <span class="pp-tourney-payouts" title="What each finishing place pays">{format!("Pays {}", payouts.join(", "))}</span>
+                        }
                     }
                     if let Some(text) = table_text {
                         <span class="pp-tourney-table">{text}</span>

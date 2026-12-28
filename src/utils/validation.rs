@@ -82,11 +82,56 @@ pub fn validate_profile_display_name(name: &str) -> Result<(), String> {
     }
 }
 
-/// Country code for the profile: empty, or two letters (sent uppercase).
+/// The officially assigned ISO 3166-1 alpha-2 codes: the same set the
+/// profile service accepts. Reserved and user-assigned codes (ZZ, XK, EU,
+/// UK ...) are not in it.
+const COUNTRY_CODES: &str = "AD AE AF AG AI AL AM AO AQ AR AS AT AU AW AX AZ BA BB BD BE BF BG BH BI BJ BL BM BN BO BQ BR BS BT BV BW BY BZ CA CC CD CF CG CH CI CK CL CM CN CO CR CU CV CW CX CY CZ DE DJ DK DM DO DZ EC EE EG EH ER ES ET FI FJ FK FM FO FR GA GB GD GE GF GG GH GI GL GM GN GP GQ GR GS GT GU GW GY HK HM HN HR HT HU ID IE IL IM IN IO IQ IR IS IT JE JM JO JP KE KG KH KI KM KN KP KR KW KY KZ LA LB LC LI LK LR LS LT LU LV LY MA MC MD ME MF MG MH MK ML MM MN MO MP MQ MR MS MT MU MV MW MX MY MZ NA NC NE NF NG NI NL NO NP NR NU NZ OM PA PE PF PG PH PK PL PM PN PR PS PT PW PY QA RE RO RS RU RW SA SB SC SD SE SG SH SI SJ SK SL SM SN SO SR SS ST SV SX SY SZ TC TD TF TG TH TJ TK TL TM TN TO TR TT TV TW TZ UA UG UM US UY UZ VA VC VE VG VI VN VU WF WS YE YT ZA ZM ZW";
+
+/// Whether `code` (any case) is an assigned ISO 3166-1 alpha-2 country code.
+pub fn is_country_code(code: &str) -> bool {
+    let code = code.trim().to_ascii_uppercase();
+    code.len() == 2 && COUNTRY_CODES.split(' ').any(|known| known == code)
+}
+
+/// The country's English name as the browser knows it, for assigned codes.
+#[cfg(target_arch = "wasm32")]
+pub fn country_name(code: &str) -> Option<String> {
+    use wasm_bindgen::{JsCast, JsValue};
+    if !is_country_code(code) {
+        return None;
+    }
+    let code = code.trim().to_ascii_uppercase();
+    // new Intl.DisplayNames(["en"], {type: "region"}).of(code)
+    let intl = js_sys::Reflect::get(&js_sys::global(), &JsValue::from_str("Intl")).ok()?;
+    let constructor: js_sys::Function = js_sys::Reflect::get(&intl, &JsValue::from_str("DisplayNames"))
+        .ok()?
+        .dyn_into()
+        .ok()?;
+    let options = js_sys::Object::new();
+    js_sys::Reflect::set(&options, &JsValue::from_str("type"), &JsValue::from_str("region")).ok()?;
+    let arguments = js_sys::Array::of2(&js_sys::Array::of1(&JsValue::from_str("en")), &options);
+    let names = js_sys::Reflect::construct(&constructor, &arguments).ok()?;
+    let of: js_sys::Function = js_sys::Reflect::get(&names, &JsValue::from_str("of")).ok()?.dyn_into().ok()?;
+    let name = of.call1(&names, &JsValue::from_str(&code)).ok()?.as_string()?;
+    (name != code).then_some(name)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn country_name(_code: &str) -> Option<String> {
+    None
+}
+
+/// Country code for the profile: empty (no country), or an assigned
+/// ISO 3166-1 alpha-2 code (sent uppercase).
 pub fn validate_country_code(code: &str) -> Result<(), String> {
     let code = code.trim();
-    if code.is_empty() || (code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic())) {
+    if code.is_empty() || is_country_code(code) {
         Ok(())
+    } else if code.len() == 2 && code.chars().all(|c| c.is_ascii_alphabetic()) {
+        Err(format!(
+            "{} is not an assigned country code. Use an ISO code such as US, GB or DE",
+            code.to_ascii_uppercase()
+        ))
     } else {
         Err("Use a two-letter country code, such as US or GB".to_string())
     }
@@ -178,6 +223,12 @@ mod tests {
         assert!(validate_country_code("us").is_ok());
         assert!(validate_country_code("USA").is_err());
         assert!(validate_country_code("U1").is_err());
+        // Reserved, user-assigned and commonly mistaken codes.
+        for code in ["ZZ", "XK", "EU", "UK", "AA"] {
+            assert!(validate_country_code(code).unwrap_err().contains("not an assigned"), "{code}");
+        }
+        assert!(validate_country_code("gb").is_ok());
+        assert_eq!(COUNTRY_CODES.split(' ').count(), 249);
         assert!(validate_avatar_url("").is_ok());
         assert!(validate_avatar_url("https://example.com/a.png").is_ok());
         assert!(validate_avatar_url("http://example.com").is_ok());

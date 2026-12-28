@@ -212,9 +212,9 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
     let title = public_name.clone().unwrap_or_else(|| player.username.clone());
     let relation_line = match &player.relation {
         Relation::Friend { is_online: true, .. } => Some("Friend · online"),
-        Relation::Friend { .. } => Some("Friend"),
+        Relation::Friend { .. } => Some("Friend · offline"),
         Relation::Incoming { .. } => Some("Wants to be friends with you"),
-        Relation::Sent => Some("Friend request sent"),
+        Relation::Sent { .. } => Some("Friend request sent"),
         Relation::Blocked => Some("Blocked by you"),
         Relation::Favourite => Some("In your favourites (this browser only)"),
         _ => None,

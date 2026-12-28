@@ -543,6 +543,9 @@ impl Component for LobbyPage {
                         SocialAction::RemoveFriend { user_id, .. } => {
                             lobby_data::remove_friend(user_id).await
                         }
+                        SocialAction::Withdraw { friendship_id, .. } => {
+                            lobby_data::withdraw_friend_request(*friendship_id).await
+                        }
                         SocialAction::Block { user_id, .. } => lobby_data::block_player(user_id).await,
                         SocialAction::Unblock { user_id, .. } => lobby_data::unblock_player(user_id).await,
                         SocialAction::SetFavourite { .. } => Ok(()),
@@ -561,6 +564,7 @@ impl Component for LobbyPage {
                             SocialAction::Accept { username, .. } => format!("accept {}'s request", username),
                             SocialAction::Decline { username, .. } => format!("decline {}'s request", username),
                             SocialAction::RemoveFriend { username, .. } => format!("remove {}", username),
+                            SocialAction::Withdraw { username, .. } => format!("withdraw your request to {}", username),
                             SocialAction::Block { username, .. } => format!("block {}", username),
                             SocialAction::Unblock { username, .. } => format!("unblock {}", username),
                             SocialAction::SetFavourite { username, .. } => format!("update {}", username),
@@ -578,6 +582,9 @@ impl Component for LobbyPage {
                     }
                     (SocialAction::Decline { username, .. }, Ok(())) => {
                         self.notify(NoticeKind::Info, &format!("Declined {}'s friend request.", username));
+                    }
+                    (SocialAction::Withdraw { username, .. }, Ok(())) => {
+                        self.notify(NoticeKind::Info, &format!("Your friend request to {} was withdrawn.", username));
                     }
                     (SocialAction::Block { username, .. }, Ok(())) => {
                         self.fetch_blocked(ctx);

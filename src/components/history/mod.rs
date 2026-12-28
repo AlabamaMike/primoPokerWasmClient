@@ -8,7 +8,7 @@ use yew_router::prelude::*;
 
 use crate::components::auth::NETWORK_DOWN_MESSAGE;
 use crate::services::auth_service;
-use crate::services::history_service::{self, HandRecord, PAGE_SIZE};
+use crate::services::history_service::{self, FormatFilter, HandRecord, PAGE_SIZE};
 use crate::services::protocol::CardDto;
 use crate::types::{AppRoute, PokerError};
 use crate::utils::format;
@@ -148,8 +148,10 @@ pub fn hands_page() -> Html {
     let hands = use_state(Vec::<HandRecord>::new);
     let next_offset = use_state(|| None::<u32>);
     let state = use_state(|| ListState::Loading);
-    // Table and tournament names by table id, filled in as they are found.
+    // Names looked up for older records that do not carry `tableName`, by
+    // table id. Current records need no lookup.
     let titles = use_state(HashMap::<String, String>::new);
+    let filter = use_state(FormatFilter::default);
     let me = use_memo((), |_| my_id());
 
     // Load one page and append it; then look up names for its tables.
@@ -174,6 +176,9 @@ pub fn hands_page() -> Html {
                         }
                         let mut table_ids: Vec<String> = Vec::new();
                         for hand in &all {
+                            if hand.recorded_title().is_some() {
+                                continue;
+                            }
                             if !hand.table_id.is_empty() && !table_ids.contains(&hand.table_id) {
                                 table_ids.push(hand.table_id.clone());
                             }
@@ -222,7 +227,8 @@ pub fn hands_page() -> Html {
     };
 
     let row = |hand: &HandRecord| {
-        let title = titles.get(&hand.table_id).cloned();
+        let title = hand.recorded_title().or_else(|| titles.get(&hand.table_id).cloned());
+        let opponents = history_service::opponents_text(&hand.opponents(&me));
         let place = match (&title, hand.is_tournament()) {
             (Some(title), _) => title.clone(),
             (None, true) => "Tournament".to_string(),
@@ -240,6 +246,9 @@ pub fn hands_page() -> Html {
                     <span class={classes!("hh-tag", hand.is_tournament().then_some("tournament"))}>
                         {history_service::format_label(&hand.format)}
                     </span>
+                    if !opponents.is_empty() {
+                        <span class="hh-opponents" data-testid="opponents">{opponents}</span>
+                    }
                 </td>
                 <td data-label="Game">{history_service::game_label(&hand.game_type)}</td>
                 <td class="num" data-label="Blinds">{hand.blinds()}</td>
@@ -255,6 +264,26 @@ pub fn hands_page() -> Html {
                 </td>
             </tr>
         }
+    };
+
+    let shown: Vec<&HandRecord> = hands.iter().filter(|hand| filter.admits(hand)).collect();
+    let filter_button = |value: FormatFilter, label: &'static str, id: &'static str| {
+        let filter = filter.clone();
+        let pressed = *filter == value;
+        html! {
+            <button
+                type="button"
+                {id}
+                class={classes!("hh-filter", pressed.then_some("active"))}
+                aria-pressed={if pressed { "true" } else { "false" }}
+                onclick={Callback::from(move |_: MouseEvent| filter.set(value))}
+            >{label}</button>
+        }
+    };
+    let filter_name = match *filter {
+        FormatFilter::All => "",
+        FormatFilter::Cash => "cash-game ",
+        FormatFilter::Tournament => "tournament ",
     };
 
     html! {
@@ -289,6 +318,19 @@ pub fn hands_page() -> Html {
                 },
                 _ => html! {
                     <>
+                        <div class="hh-filters" role="group" aria-label="Show hands from">
+                            {filter_button(FormatFilter::All, "All", "hands-filter-all")}
+                            {filter_button(FormatFilter::Cash, "Cash games", "hands-filter-cash")}
+                            {filter_button(FormatFilter::Tournament, "Tournaments", "hands-filter-tournament")}
+                        </div>
+                        if shown.is_empty() {
+                            <div class="hh-state hh-empty" data-testid="hands-none-match">
+                                <p>{format!("No {}hands among the {} loaded.", filter_name, hands.len())}</p>
+                                if next_offset.is_some() {
+                                    <p class="hh-sub">{"Older hands have not been loaded yet. Use Load more to look further back."}</p>
+                                }
+                            </div>
+                        } else {
                         <div class="hh-table-wrap">
                             <table class="hh-table">
                                 <caption class="sr-only">{"Completed hands, newest first"}</caption>
@@ -303,15 +345,19 @@ pub fn hands_page() -> Html {
                                         <th scope="col">{"Ended"}</th>
                                     </tr>
                                 </thead>
-                                <tbody>{ for hands.iter().map(row) }</tbody>
+                                <tbody>{ for shown.iter().map(|hand| row(hand)) }</tbody>
                             </table>
                         </div>
+                        }
                         <div class="hh-more">
                             <p class="hh-count" role="status">
-                                { match (hands.len(), next_offset.is_some()) {
-                                    (1, false) => "1 hand".to_string(),
-                                    (count, false) => format!("{} hands", count),
-                                    (count, true) => format!("Showing the latest {} hands", count),
+                                { match (*filter, hands.len(), next_offset.is_some()) {
+                                    (FormatFilter::All, 1, false) => "1 hand".to_string(),
+                                    (FormatFilter::All, count, false) => format!("{} hands", count),
+                                    (FormatFilter::All, count, true) => format!("Showing the latest {} hands", count),
+                                    // The server cannot filter, so say what the count is out of.
+                                    (_, count, false) => format!("{} of {} hands", shown.len(), count),
+                                    (_, count, true) => format!("{} of the latest {} hands loaded", shown.len(), count),
                                 } }
                             </p>
                             if let ListState::MoreFailed(error) = &*state {

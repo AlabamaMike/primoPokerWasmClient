@@ -8,6 +8,7 @@ use super::{
     hand_rank, money, now, Away, GameMsg, GamePage, LogKind, Stage, Stand, StandReason, Wager, CHAT_MAX_LEN,
     FINISHED_GRACE_MS, MAX_REPAIR_ATTEMPTS, MAX_RESEAT_ATTEMPTS,
 };
+use crate::services::api;
 use crate::services::protocol::{CardDto, PlayerDto};
 use crate::types::AppRoute;
 
@@ -91,6 +92,16 @@ impl GamePage {
                                 <div class="pp-notice-actions">
                                     <button type="button" class="pp-btn" onclick={link.callback(|_| GameMsg::Reconnect)}>{"Try again"}</button>
                                     <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle">{"Back to lobby"}</Link<AppRoute>>
+                                </div>
+                            </div>
+                        },
+                        Stage::Restricted => html! {
+                            <div class="pp-notice pp-restricted" role="alert">
+                                <h2>{"Your account has been restricted"}</h2>
+                                <p>{api::ACCOUNT_RESTRICTED_NOTICE}</p>
+                                <p class="pp-note">{"The server closed this table for you (\"Account restricted\"). Chips you had at a cash table follow the usual rules for a player who disconnects; a tournament seat stays in the event."}</p>
+                                <div class="pp-notice-actions">
+                                    <Link<AppRoute> to={AppRoute::Login} classes="pp-btn">{"Go to sign in"}</Link<AppRoute>>
                                 </div>
                             </div>
                         },
@@ -342,7 +353,7 @@ impl GamePage {
                 None => time_bank > 0 && waited > time_bank,
             };
             let title = match left {
-                Some(_) => "Time left to act. The server folds the hand when it runs out.".to_string(),
+                Some(_) => "Time left to act. When it runs out the server checks if that is free and folds otherwise.".to_string(),
                 None => format!("Time taken. The table's time bank is {} seconds; the server does not enforce it.", time_bank),
             };
             Some(html! {
@@ -944,6 +955,14 @@ impl GamePage {
                     }
                     { for self.log.iter().map(|line| match line.kind {
                         LogKind::Hand => html! { <div class="pp-line hand">{&line.text}</div> },
+                        // In a new tab, so that the seat here is kept; `rel="opener"`
+                        // lets that tab share this tab's sign-in.
+                        LogKind::HandLink => html! {
+                            <div class="pp-line link">
+                                <a href={format!("/hands/{}", line.text)} target="_blank" rel="opener"
+                                    title="Opens the record of this hand in a new tab">{"View this hand"}</a>
+                            </div>
+                        },
                         LogKind::System => html! { <div class="pp-line system">{&line.text}</div> },
                         LogKind::Action => html! {
                             <div class="pp-line action"><span class="pp-who">{&line.who}</span>{" "}{&line.text}</div>
@@ -961,10 +980,11 @@ impl GamePage {
             GameMsg::SendChat
         });
         let seated = self.me().is_some();
-        let enabled = self.connected && seated;
+        // Observers with a connection can chat too.
+        let enabled = self.connected && self.socket.is_some();
         let length = self.chat_input.chars().count();
-        let placeholder = if !seated {
-            "Only seated players can chat"
+        let placeholder = if !seated && !enabled {
+            "Chat opens when you are connected to the table"
         } else if !self.connected {
             "Reconnecting..."
         } else {
@@ -991,6 +1011,12 @@ impl GamePage {
                         </button>
                     }
                 </div>
+                if self.chat_muted {
+                    <p class="pp-chat-muted" role="status">
+                        <strong>{"You are muted."}</strong>
+                        {" A moderator has muted your chat, so your message was not sent. The server does not say when the mute ends; your message is kept below to try again later."}
+                    </p>
+                }
                 <form class="pp-chat-form" onsubmit={on_submit}>
                     <input type="text" {placeholder} aria-label="Chat message" maxlength={CHAT_MAX_LEN.to_string()}
                         autocomplete="off" value={self.chat_input.clone()} disabled={!enabled}
