@@ -20,13 +20,11 @@
 use std::cell::Cell;
 
 use futures::future::join_all;
-use gloo_net::http::Request;
 use gloo_storage::{LocalStorage, Storage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use wasm_bindgen::{JsCast, JsValue};
 
-use crate::config;
 use crate::services::api::{self, Auth};
 use crate::services::protocol::{game_type_from_wire, game_type_to_wire, PlayerDto, TableConfig};
 use crate::services::table_service;
@@ -42,6 +40,8 @@ const LISTING_MAX_PAGES: usize = 4;
 /// Occupied tables the browser does not remember whose players are looked up
 /// per refresh.
 const EXTRA_DETAIL_LOOKUPS: usize = 6;
+/// Most listed tables asked per refresh for a betting structure the listing left null.
+const BETTING_LOOKUPS: usize = 8;
 
 // ---------------------------------------------------------------------------
 // Tables
@@ -261,7 +261,7 @@ fn table_from_listing(entry: &Value) -> Option<LobbyTable> {
 
 thread_local! {
     /// Betting structure by table id, learned from table lookups and creation.
-    /// It never changes for a table, and the public listing does not carry it.
+    /// It never changes for a table; older listing rows report it as null.
     static BETTING: std::cell::RefCell<std::collections::HashMap<String, String>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     /// Whether `/api/lobby/tables` is worth asking again. The old backend does
@@ -369,6 +369,15 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
             .take(EXTRA_DETAIL_LOOKUPS)
             .map(|table| table.room.id.clone()),
     );
+    // Rows published before the listing carried `bettingStructure` report it
+    // as null; the table itself knows. A few per refresh, remembered after.
+    let unlabelled: Vec<String> = listed
+        .iter()
+        .filter(|table| table.betting.is_none() && !detail_ids.contains(&table.room.id))
+        .take(BETTING_LOOKUPS)
+        .map(|table| table.room.id.clone())
+        .collect();
+    detail_ids.extend(unlabelled);
     let results = join_all(detail_ids.iter().map(|id| fetch_table(id))).await;
 
     let mut details: Vec<LobbyTable> = Vec::new();
@@ -855,6 +864,10 @@ pub struct Friend {
 pub struct SentRequest {
     pub user_id: String,
     pub username: String,
+    /// The server's id for the request, needed to withdraw it. Absent for
+    /// requests only remembered by this browser.
+    #[serde(default)]
+    pub friendship_id: Option<i64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -910,6 +923,7 @@ pub async fn load_social() -> Result<Option<SocialSnapshot>, PokerError> {
                 .map(|request| SentRequest {
                     user_id: request.user_id,
                     username: request.username,
+                    friendship_id: Some(request.friendship_id),
                 })
                 .collect(),
         ),
@@ -959,27 +973,17 @@ pub async fn reject_friend_request(friendship_id: i64) -> Result<(), String> {
     .map_err(error_text)
 }
 
-/// A DELETE request. The shared API client has no DELETE helper, so these
-/// requests are made directly.
+/// A DELETE request through the shared client (token refresh included).
 async fn delete_request(path: &str) -> Result<(), String> {
-    let token = api::access_token().ok_or_else(|| "Please sign in again".to_string())?;
-    let url = format!("{}{}", config::api_base(), path);
-    let response = Request::delete(&url)
-        .header("Authorization", &format!("Bearer {}", token))
-        .send()
+    api::delete::<Value>(path, Auth::Bearer)
         .await
-        .map_err(|error| format!("Could not reach the poker server ({})", error))?;
-    if response.ok() {
-        Ok(())
-    } else {
-        let body: Value = response.json().await.unwrap_or(Value::Null);
-        Err(body
-            .get("error")
-            .and_then(|error| error.get("message"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("Request failed with status {}", response.status())))
-    }
+        .map(|_| ())
+        .map_err(error_text)
+}
+
+/// `DELETE /api/friends/:friendshipId` by the sender of a pending request.
+pub async fn withdraw_friend_request(friendship_id: i64) -> Result<(), String> {
+    delete_request(&format!("/api/friends/{}", friendship_id)).await
 }
 
 /// `DELETE /api/friends/:userId` (the friend's player id).
@@ -994,9 +998,9 @@ pub struct BlockedPlayer {
     pub username: String,
 }
 
-/// `GET /api/friends/blocked`. `None` when the server has no block list.
+/// `GET /api/blocks`. `None` when the server has no block list.
 pub async fn load_blocked() -> Option<Vec<BlockedPlayer>> {
-    let data: Value = api::get("/api/friends/blocked", Auth::Bearer).await.ok()?;
+    let data: Value = api::get("/api/blocks", Auth::Bearer).await.ok()?;
     Some(
         data.get("blocks")?
             .as_array()?
@@ -1015,18 +1019,18 @@ pub async fn load_blocked() -> Option<Vec<BlockedPlayer>> {
     )
 }
 
-/// `POST /api/friends/block`. The server also drops any friendship or pending
+/// `POST /api/blocks`. The server also drops any friendship or pending
 /// request between the two players and hides them from each other's search.
 pub async fn block_player(user_id: &str) -> Result<(), String> {
-    api::post::<Value, Value>("/api/friends/block", &json!({ "playerId": user_id }), Auth::Bearer)
+    api::post::<Value, Value>("/api/blocks", &json!({ "blockedId": user_id }), Auth::Bearer)
         .await
         .map(|_| ())
         .map_err(error_text)
 }
 
-/// `DELETE /api/friends/block/:playerId`.
+/// `DELETE /api/blocks/:playerId`.
 pub async fn unblock_player(user_id: &str) -> Result<(), String> {
-    delete_request(&format!("/api/friends/block/{}", user_id)).await
+    delete_request(&format!("/api/blocks/{}", user_id)).await
 }
 
 // ---------------------------------------------------------------------------
@@ -1034,13 +1038,14 @@ pub async fn unblock_player(user_id: &str) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 /// Shortest text `/api/players/search` accepts.
-pub const SEARCH_MIN_CHARS: usize = 2;
-/// Longest note the lobby lets a player write (the server accepts up to 1,000).
-pub const NOTE_MAX_CHARS: usize = 500;
+pub const SEARCH_MIN_CHARS: usize = 1;
+/// Longest note the server accepts (1,001 characters is a 400).
+pub const NOTE_MAX_CHARS: usize = 1000;
 
-/// A player found by name: `(id, username)`. The server leaves out the
-/// searcher and anyone blocked in either direction.
-pub async fn search_players(query: &str) -> Result<Vec<(String, String)>, String> {
+/// A player found by username or public display name:
+/// `(id, username, display name when it differs)`. The server leaves out
+/// the searcher and anyone blocked in either direction.
+pub async fn search_players(query: &str) -> Result<Vec<(String, String, Option<String>)>, String> {
     let encoded: String = js_sys::encode_uri_component(query.trim()).into();
     let data: Value = api::get(&format!("/api/players/search?q={}&limit=20", encoded), Auth::Bearer)
         .await
@@ -1052,10 +1057,14 @@ pub async fn search_players(query: &str) -> Result<Vec<(String, String)>, String
             players
                 .iter()
                 .filter_map(|player| {
-                    Some((
-                        player.get("playerId")?.as_str()?.to_string(),
-                        player.get("username")?.as_str()?.to_string(),
-                    ))
+                    let username = player.get("username")?.as_str()?.to_string();
+                    let display_name = player
+                        .get("displayName")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|name| !name.is_empty() && *name != username)
+                        .map(str::to_string);
+                    Some((player.get("playerId")?.as_str()?.to_string(), username, display_name))
                 })
                 .collect()
         })
@@ -1150,6 +1159,7 @@ pub fn remember_sent_request(my_id: &str, user_id: &str, username: &str) -> Vec<
         list.push(SentRequest {
             user_id: user_id.to_string(),
             username: username.to_string(),
+            friendship_id: None,
         });
         let _ = LocalStorage::set(sent_requests_key(my_id), &list);
     }
@@ -1206,8 +1216,8 @@ pub enum Relation {
     Friend { friendship_id: i64, is_online: bool },
     /// They have asked to be friends.
     Incoming { friendship_id: i64 },
-    /// A request has been sent to them.
-    Sent,
+    /// A request has been sent to them (`friendship_id` when it can be withdrawn).
+    Sent { friendship_id: Option<i64> },
     /// The signed-in player has blocked them.
     Blocked,
     Stranger,
@@ -1251,8 +1261,12 @@ impl SocialView {
                     Relation::Incoming {
                         friendship_id: request.friendship_id,
                     }
-                } else if self.sent.iter().any(|request| request.user_id == player_id) {
-                    Relation::Sent
+                } else if let Some(request) =
+                    self.sent.iter().find(|request| request.user_id == player_id)
+                {
+                    Relation::Sent {
+                        friendship_id: request.friendship_id,
+                    }
                 } else {
                     Relation::Stranger
                 }
@@ -1272,6 +1286,8 @@ pub enum SocialAction {
     Accept { friendship_id: i64, user_id: String, username: String },
     Decline { friendship_id: i64, user_id: String, username: String },
     RemoveFriend { friendship_id: i64, user_id: String, username: String },
+    /// Take back a request the player sent.
+    Withdraw { friendship_id: i64, user_id: String, username: String },
     Block { user_id: String, username: String },
     Unblock { user_id: String, username: String },
     /// Old backend only.
@@ -1285,6 +1301,7 @@ impl SocialAction {
             | SocialAction::Accept { user_id, .. }
             | SocialAction::Decline { user_id, .. }
             | SocialAction::RemoveFriend { user_id, .. }
+            | SocialAction::Withdraw { user_id, .. }
             | SocialAction::Block { user_id, .. }
             | SocialAction::Unblock { user_id, .. }
             | SocialAction::SetFavourite { user_id, .. } => user_id,

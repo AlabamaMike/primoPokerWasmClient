@@ -245,7 +245,7 @@ pub fn help_page() -> Html {
                 <h2>{"Chips"}</h2>
                 <ul>
                     <li>{"All chips are play chips. They cannot be bought, sold or cashed out for money."}</li>
-                    <li>{"The chips you can play with are shown next to your name at the top of every page. Chips reserved for a seat or a tournament entry are not included; your profile shows available, reserved and total chips, and your transactions."}</li>
+                    <li>{"The chips you can play with are shown next to your name at the top of every page. Chips reserved for a seat or a tournament entry are not included; your profile shows available, reserved and total chips, and your transactions. Each transaction names its table or tournament and shows the chips available afterwards, with the reserved and total amounts when some were reserved. Transactions from before the server kept that split show one total that includes reserved chips."}</li>
                     <li>{"On your profile you can add chips to your bankroll or remove them. The server limits how many chips can be moved in a day."}</li>
                 </ul>
             </section>
@@ -253,7 +253,8 @@ pub fn help_page() -> Html {
             <section>
                 <h2>{"Your profile"}</h2>
                 <ul>
-                    <li>{"Your display name, a short bio and whether other players may view your profile are set on the profile page and stored with your account."}</li>
+                    <li>{"Your display name, a short bio, a country, a picture and whether other players may view your profile are set on the profile page and stored with your account."}</li>
+                    <li>{"The country is a two-letter ISO code such as US, GB or DE. The picture is the web address of an image (uploading a file is not possible); if it cannot be loaded your initial is shown instead. Empty either field and save to remove it."}</li>
                     <li>{"A private profile cannot be opened by other players. At the table everyone sees your username."}</li>
                 </ul>
             </section>
@@ -274,6 +275,8 @@ pub fn help_page() -> Html {
                 <h2>{"Hand history and statistics"}</h2>
                 <ul>
                     <li>{"\"Hands\" at the top of the page lists every completed hand you were dealt in over the last 90 days, newest first, with your result. Open a hand to see the board, the betting round by round, the pots and the hands shown at showdown. Cards that were never shown are not recorded."}</li>
+                    <li>{"Each hand names the table or tournament and the players in seat order, and shows what each blind actually posted (a short stack may post less than the blind). The list can be narrowed to cash games or tournaments; that works on the hands loaded so far, so use Load more to look further back."}</li>
+                    <li>{"Hands recorded before the server kept names and blind posts may show a player as a short ID and do not say how much each blind posted."}</li>
                     <li>{"Actions marked \"(automatic)\" were made by the server when a player's time ran out."}</li>
                     <li>{"Your profile shows statistics by period and by kind of game. Win rate is big blinds won per 100 hands. Tournament prizes are listed separately from net winnings."}</li>
                 </ul>
@@ -283,7 +286,7 @@ pub fn help_page() -> Html {
                 <h2>{"Current limitations"}</h2>
                 <ul>
                     <li>{"A buy-in is taken out of your bankroll when you sit down and your stack is returned to it when you leave. Older servers keep the two separate."}</li>
-                    <li>{"Hand history shows other players by name only when their profile is public; the server does not record names with a hand."}</li>
+                    <li>{"If staff suspend or ban an account it is signed out everywhere and its tables close for it. The server then refuses sign-in exactly as it does for a wrong password, and does not say which restriction applies or when a suspension ends, so neither can this page. A muted player can still play; only their chat messages are refused."}</li>
                     <li>{"There is no password reset yet."}</li>
                 </ul>
             </section>

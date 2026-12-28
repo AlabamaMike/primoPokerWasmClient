@@ -102,6 +102,16 @@ pub struct Finish {
     pub player_id: String,
     pub place: u32,
     pub prize: i64,
+    /// Absent on events that finished before the server recorded names.
+    pub username: Option<String>,
+}
+
+/// `{id, username}` as sent in `entrantDetails` and `waitlistDetails`.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct PlayerName {
+    pub id: String,
+    pub username: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
@@ -122,6 +132,9 @@ pub struct Tournament {
     pub registered: u32,
     /// Player ids, in registration order.
     pub entrants: Vec<String>,
+    /// Names for `entrants`. Empty on older events: use `display_name`,
+    /// which falls back to the name cache and then to a short id.
+    pub entrant_details: Vec<PlayerName>,
     pub min_players: u32,
     pub seats_per_table: u32,
     /// Scheduled start (ms since the epoch); `None` for an on-demand event,
@@ -160,9 +173,25 @@ pub struct Tournament {
     pub waitlist_position: u32,
     /// Queued player ids, sent to the creator only.
     pub waitlist: Option<Vec<String>>,
+    /// Names for `waitlist`, in the same order (creator only).
+    pub waitlist_details: Option<Vec<PlayerName>>,
 }
 
 impl Tournament {
+    /// Put every name this snapshot carries into the name cache, so
+    /// `display_name` / `known_name` answer for its players on any page.
+    fn remember_names(self) -> Self {
+        for player in self.entrant_details.iter().chain(self.waitlist_details.iter().flatten()) {
+            remember_name(&player.id, &player.username);
+        }
+        for finish in &self.finishes {
+            if let Some(username) = &finish.username {
+                remember_name(&finish.player_id, username);
+            }
+        }
+        self
+    }
+
     pub fn is_scheduled(&self) -> bool {
         self.starts_at.is_some()
     }
@@ -269,7 +298,10 @@ pub async fn list_tournaments(
         .cloned()
         .map(serde_json::from_value::<Vec<Tournament>>)
         .transpose()?
-        .unwrap_or_default();
+        .unwrap_or_default()
+        .into_iter()
+        .map(Tournament::remember_names)
+        .collect();
     let pagination = data.get("pagination");
     Ok(TournamentPage {
         tournaments,
@@ -286,13 +318,17 @@ pub async fn list_tournaments(
 
 /// `GET /api/tournaments/{id}` (public).
 pub async fn fetch_tournament(id: &str) -> Result<Tournament, PokerError> {
-    api::get(&path(id, ""), Auth::None).await
+    api::get::<Tournament>(&path(id, ""), Auth::None)
+        .await
+        .map(Tournament::remember_names)
 }
 
 /// `GET /api/tournaments/{id}/registrations`: the tournament plus
 /// `registered_me`, `waitlist_position` and, for the creator, `waitlist`.
 pub async fn fetch_registrations(id: &str) -> Result<Tournament, PokerError> {
-    api::get(&path(id, "/registrations"), Auth::Bearer).await
+    api::get::<Tournament>(&path(id, "/registrations"), Auth::Bearer)
+        .await
+        .map(Tournament::remember_names)
 }
 
 /// `POST /api/tournaments`. The creator is not registered by this.
@@ -313,11 +349,15 @@ pub async fn create_tournament(settings: &NewTournament) -> Result<Tournament, P
     if let Some(starts_at) = &settings.starts_at {
         body["startsAt"] = json!(starts_at);
     }
-    api::post("/api/tournaments", &body, Auth::Bearer).await
+    api::post::<Value, Tournament>("/api/tournaments", &body, Auth::Bearer)
+        .await
+        .map(Tournament::remember_names)
 }
 
 async fn action(id: &str, suffix: &str, body: Value) -> Result<Tournament, PokerError> {
-    api::post(&path(id, suffix), &body, Auth::Bearer).await
+    api::post::<Value, Tournament>(&path(id, suffix), &body, Auth::Bearer)
+        .await
+        .map(Tournament::remember_names)
 }
 
 /// Reserve the buy-in from the bankroll and take a place in the field.
@@ -379,8 +419,8 @@ pub async fn bankroll(fresh: bool) -> Option<(i64, i64)> {
         auth_service::forget_wallet();
     }
     let wallet = auth_service::fetch_wallet().await.ok()?;
-    let reserved = wallet.frozen.max(0.0) as i64;
-    Some(((wallet.balance as i64 - reserved).max(0), reserved))
+    // The same figures the header and profile use.
+    Some((wallet.spendable(), wallet.reserved()))
 }
 
 // ---------------------------------------------------------------------------

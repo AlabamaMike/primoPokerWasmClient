@@ -184,6 +184,8 @@ fn unexpected(error: &PokerError) -> String {
     }
 }
 
+const WRONG_CREDENTIALS: &str = "Incorrect username or password";
+
 /// Where a failed sign-in should be reported: `(field id, message)`, with
 /// `"form"` for problems that belong to no single field.
 fn login_failure(error: &PokerError) -> (&'static str, String) {
@@ -191,7 +193,7 @@ fn login_failure(error: &PokerError) -> (&'static str, String) {
         PokerError::AuthenticationError(message) | PokerError::GameError(message)
             if message.contains("Invalid username or password") =>
         {
-            ("form", "Incorrect username or password".to_string())
+            ("form", WRONG_CREDENTIALS.to_string())
         }
         PokerError::AuthenticationError(message) if message.contains("User not found") => (
             "username",
@@ -306,7 +308,13 @@ pub fn login_page() -> Html {
             wasm_bindgen_futures::spawn_local(async move {
                 // On success the shell's route guard leaves this page.
                 if let Err(error) = auth_service::login(&name, &secret, keep).await {
-                    let (field, message) = login_failure(&error);
+                    let (field, mut message) = login_failure(&error);
+                    // A suspended or banned account is refused exactly like
+                    // a wrong password; say so when the server has just
+                    // ended this account's session.
+                    if message == WRONG_CREDENTIALS && api::session_was_revoked_for(&name) {
+                        message = api::RESTRICTED_SIGN_IN_MESSAGE.to_string();
+                    }
                     errors.set(HashMap::from([(field, message)]));
                     loading.set(false);
                     request_focus(&focus, if field == "form" { "login-error" } else { field });

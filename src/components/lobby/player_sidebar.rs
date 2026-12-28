@@ -40,7 +40,7 @@ enum SidebarTab {
 enum Found {
     Idle,
     Searching,
-    Results(String, Vec<(String, String)>),
+    Results(String, Vec<(String, String, Option<String>)>),
     Failed(String),
 }
 
@@ -221,8 +221,8 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
         SidebarTab::Friends if server_friends => {
             let friend_detail = |id: &str, online: bool| match seen(id) {
                 Some(player) => seat_detail(player),
-                None if online => "Online".to_string(),
-                None => "Not at a table shown here".to_string(),
+                None if online => "Online · at a table not shown here".to_string(),
+                None => "Offline".to_string(),
             };
             let incoming: Vec<Row> = social
                 .incoming
@@ -263,7 +263,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                     detail: "Waiting for their answer".to_string(),
                     lit: false,
                     online: false,
-                    relation: Relation::Sent,
+                    relation: Relation::Sent { friendship_id: request.friendship_id },
                 })
                 .collect();
             let blocked: Vec<Row> = social
@@ -327,7 +327,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
             let results = match &*found {
                 Found::Idle => html! {
                     <div class="sidebar-empty">
-                        <p class="sidebar-hint">{format!("Search by username ({} letters or more).", SEARCH_MIN_CHARS)}</p>
+                        <p class="sidebar-hint">{"Search by username or public display name."}</p>
                     </div>
                 },
                 Found::Searching => html! { <div class="sidebar-empty"><p role="status">{"Searching…"}</p></div> },
@@ -336,18 +336,23 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                 },
                 Found::Results(query, players) if players.is_empty() => html! {
                     <div class="sidebar-empty">
-                        <p role="status">{format!("No player's username contains \"{}\".", query)}</p>
+                        <p role="status">{format!("No player's username or display name contains \"{}\".", query)}</p>
                         <p class="sidebar-hint">{"You are left out of your own search, and so is anyone blocked."}</p>
                     </div>
                 },
                 Found::Results(_, players) => {
                     let rows: Vec<Row> = players
                         .iter()
-                        .map(|(id, username)| Row {
+                        .map(|(id, username, display_name)| Row {
                             id: id.clone(),
                             username: username.clone(),
-                            name: username.clone(),
-                            detail: seen(id).map(seat_detail).unwrap_or_else(|| "Not at a table shown here".to_string()),
+                            name: display_name.clone().unwrap_or_else(|| username.clone()),
+                            detail: match (seen(id).map(seat_detail), display_name) {
+                                (Some(seat), Some(_)) => format!("{} · {}", username, seat),
+                                (Some(seat), None) => seat,
+                                (None, Some(_)) => username.clone(),
+                                (None, None) => "Not at a table shown here".to_string(),
+                            },
                             lit: seen(id).is_some(),
                             online: false,
                             relation: social.relation(id, &props.my_id),
@@ -368,8 +373,8 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                         <input
                             type="search"
                             class="lobby-input sidebar-find-input"
-                            placeholder="Username"
-                            aria-label="Find a player by username"
+                            placeholder="Username or display name"
+                            aria-label="Find a player by username or display name"
                             maxlength="40"
                             value={(*find_text).clone()}
                             oninput={on_find_input}
@@ -425,7 +430,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
             "This server has no friends list. Favourites are saved in this browser only and nobody is notified."
         }
         (SidebarTab::Friends, _) if social.sent_from_server => {
-            "Friends and requests come from the server. It does not report who is online, and a sent request cannot be withdrawn."
+            "Friends and requests come from the server. Online means the friend is connected to a table right now."
         }
         (SidebarTab::Friends, _) => {
             "Friends and requests come from the server. It lists only the requests you receive, so the ones you send are remembered in this browser."

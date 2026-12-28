@@ -940,3 +940,16 @@
     .pp-game-page .pp-tourney { padding: 0.5rem 0.6rem; font-size: 0.8rem; }
     .pp-game-page .pp-tourney-link { margin-left: 0; }
 }
+
+/* ---- Staff restrictions, hand links ---- */
+.pp-game-page .pp-chat-muted {
+    margin: 0.4rem 0 0;
+    padding: 0.45rem 0.6rem;
+    font-size: 0.82rem;
+    color: #fde68a;
+    background: rgba(251, 191, 36, 0.12);
+    border-left: 3px solid #fbbf24;
+    border-radius: 6px;
+}
+.pp-game-page .pp-line.link a { color: #93c5fd; font-size: 0.82rem; }
+.pp-game-page .pp-line.link a:hover { color: #bfdbfe; }

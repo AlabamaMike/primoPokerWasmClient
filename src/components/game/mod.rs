@@ -32,7 +32,7 @@ use crate::services::protocol::{
 };
 use crate::services::websocket_service::{self, TableSocket};
 use crate::services::tournament_service::Tournament;
-use crate::services::{auth_service, table_service};
+use crate::services::{api, auth_service, table_service, tournament_service};
 use crate::types::{AppRoute, PokerError, User};
 
 const MAX_RECONNECTS: u32 = 5;
@@ -103,6 +103,9 @@ enum Stage {
     /// Seated (or sitting out with the socket open); the table drives the view.
     Live,
     Failed(String),
+    /// The server closed our connection because the account is suspended
+    /// or banned (close code 4003, "Account restricted").
+    Restricted,
 }
 
 #[derive(Clone, PartialEq)]
@@ -111,6 +114,8 @@ enum LogKind {
     System,
     /// Start of a hand; rendered as a separator.
     Hand,
+    /// A link to the finished hand's record; the text is its game id.
+    HandLink,
 }
 
 #[derive(Clone, PartialEq)]
@@ -236,6 +241,14 @@ pub struct GamePage {
     action_pending: bool,
     /// When the pending action was sent; the table has not accepted it yet.
     action_sent_at: Option<f64>,
+    /// The server refused our chat message with "Chat muted".
+    chat_muted: bool,
+    /// The chat message last sent, to put back if it was refused.
+    chat_unsent: String,
+    /// The last hand result shown (`gameId`), to ignore a repeat.
+    last_result: Option<String>,
+    /// When the table last sent a state (see `tick`, watching).
+    last_state_at: f64,
     /// Tournament mode (see `tournament.rs`); empty at a cash table.
     tourney: tournament::Tourney,
 
@@ -484,6 +497,10 @@ impl Component for GamePage {
             show_seat: false,
             action_pending: false,
             action_sent_at: None,
+            chat_muted: false,
+            chat_unsent: String::new(),
+            last_result: None,
+            last_state_at: 0.0,
             tourney: tournament::Tourney::default(),
             hands_seen: 0,
             fresh_hand: false,
@@ -704,6 +721,17 @@ impl Component for GamePage {
                 self.load_table(ctx);
                 true
             }
+            GameMsg::Reconnect if !auth_service::is_signed_in() => {
+                // The session ended while we were away (expired, or revoked
+                // by a suspension): a socket would be refused. The login
+                // page shows the note the session left behind.
+                self.retry = None;
+                self.socket = None;
+                if let Some(navigator) = ctx.link().navigator() {
+                    navigator.push(&AppRoute::Login);
+                }
+                false
+            }
             GameMsg::Reconnect => {
                 self.retry = None;
                 if self.stage != Stage::Live {
@@ -735,6 +763,12 @@ impl Component for GamePage {
                 let Some(total) = self.bet_total().filter(|t| (wager.min..=wager.max).contains(t)) else {
                     return false;
                 };
+                if self.modern && wager.all_in && total == wager.max {
+                    // "Send `all_in` to put in the remaining stack": this
+                    // also covers a stack too short for a full raise.
+                    self.send_action("all_in", None);
+                    return true;
+                }
                 let action = if wager.opening { "bet" } else { "raise" };
                 // The backend takes the chips added on top of what is already
                 // in front of the player.
@@ -751,7 +785,7 @@ impl Component for GamePage {
             }
             GameMsg::SendChat => {
                 let message = self.chat_input.trim().to_string();
-                if message.is_empty() || self.me().is_none() {
+                if message.is_empty() || self.socket.is_none() {
                     return false;
                 }
                 if let (Some(socket), Some(user)) = (&self.socket, &self.user) {
@@ -759,6 +793,7 @@ impl Component for GamePage {
                         "chat_message",
                         json!({ "playerId": user.id.to_string(), "message": message }),
                     );
+                    self.chat_unsent = message;
                     self.chat_input.clear();
                     self.stick_chat = true;
                 }
@@ -1388,7 +1423,12 @@ impl GamePage {
                     self.apply_state(ctx, players, game);
                 }
             }
-            TableEvent::TournamentComplete(event) => self.take_tournament(ctx, *event),
+            TableEvent::TournamentComplete(event, names) => {
+                for (id, name) in &names {
+                    tournament_service::remember_name(id, name);
+                }
+                self.take_tournament(ctx, *event);
+            }
             // A table a spectator chose is shown from lookups (see
             // `Tourney::watch`); the socket's hands belong to another table.
             TableEvent::GameStarted | TableEvent::HoleCards(_) | TableEvent::PlayerActed { .. } | TableEvent::HandResult(_)
@@ -1470,6 +1510,11 @@ impl GamePage {
             }
             TableEvent::Chat { username, message } => {
                 let mine = self.user.as_ref().map_or(false, |u| u.username == username);
+                if mine {
+                    // Our message went through: any mute has ended.
+                    self.chat_muted = false;
+                    self.chat_unsent.clear();
+                }
                 if mine || near_bottom(&self.chat_ref) {
                     self.stick_chat = true;
                 } else {
@@ -1537,6 +1582,16 @@ impl GamePage {
                 }
             }
             TableEvent::HandResult(result) => self.show_hand_result(result),
+            TableEvent::Error(error) if error.eq_ignore_ascii_case("chat muted") => {
+                // A staff mute: the server answers every chat message with
+                // this and sends nothing to the table. It does not say how
+                // long the mute lasts.
+                self.chat_muted = true;
+                if self.chat_input.is_empty() {
+                    self.chat_input = std::mem::take(&mut self.chat_unsent);
+                }
+                self.announce = "Your chat is muted. The message was not sent.".to_string();
+            }
             TableEvent::Error(error) => {
                 self.action_pending = false;
                 self.action_sent_at = None;
@@ -1566,13 +1621,28 @@ impl GamePage {
                 self.action_error = Some(error);
                 self.action_error_at = now();
             }
-            TableEvent::Closed(_, reason) => {
+            TableEvent::Closed(code, reason) => {
                 self.connected = false;
                 self.socket = None;
                 self.action_pending = false;
                 self.stand = None;
                 if self.leaving {
                     return false;
+                }
+                if code == api::RESTRICTED_CLOSE_CODE || reason.eq_ignore_ascii_case("account restricted") {
+                    // Suspended or banned by the staff: the server has ended
+                    // our sessions and closes every socket, and answers any
+                    // further input the same way. Do not reconnect.
+                    self.retry = None;
+                    self.stage = Stage::Restricted;
+                    self.confirm_leave = false;
+                    // Signs out and leaves the reason for the login page,
+                    // which the app shell then shows.
+                    api::account_restricted();
+                    if let Some(navigator) = ctx.link().navigator() {
+                        navigator.push(&AppRoute::Login);
+                    }
+                    return true;
                 }
                 if self.sat_out.is_some() {
                     // Watching: the server closes the socket of a player
@@ -1627,6 +1697,7 @@ impl GamePage {
         let was_broke = self.me().map_or(false, |me| me.chips <= 0);
         let old_seat = self.my_seat();
 
+        self.last_state_at = now();
         self.note_roster_changes(&players);
         self.players = players;
         self.game = game;
@@ -1964,6 +2035,13 @@ impl GamePage {
     /// Today's backend never sends one (brief defect 3); this is here so a
     /// fixed backend's result is shown rather than dropped.
     fn show_hand_result(&mut self, result: HandResultDto) {
+        // "Deduplicate events by game ID."
+        if result.game_id.is_some() && result.game_id == self.last_result && !result.winners.is_empty() {
+            return;
+        }
+        if !result.winners.is_empty() {
+            self.last_result = result.game_id.clone();
+        }
         self.result_seen = true;
         self.payout_note_due = false;
         for (id, cards) in &result.revealed {
@@ -2046,6 +2124,10 @@ impl GamePage {
         self.hand_note = Some((note.clone(), now()));
         self.system(note);
         self.log_pots(&result);
+        // The record of a hand can be read by the players dealt into it.
+        if let Some(game_id) = result.game_id.clone().filter(|_| !self.hole_cards.is_empty() && self.tourney.watch.is_none()) {
+            self.push_log(LogKind::HandLink, "", game_id);
+        }
         self.note_own_bust(&result);
     }
 

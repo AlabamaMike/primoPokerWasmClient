@@ -94,6 +94,9 @@ fn friendly(action: &Action, message: String) -> String {
         (Action::Register | Action::JoinWaitlist, "Registration closed") => {
             "Registration is paused or closed. Nothing was taken from your bankroll."
         }
+        (Action::JoinWaitlist, "Waitlist unavailable") => {
+            "The waiting list is not open right now: registration is paused, or a place has just opened."
+        }
         (_, "Only the creator can manage registration") => "Only the organiser can do that.",
         (Action::Register, text) if text.to_lowercase().contains("insufficient") => {
             "Your bankroll does not cover the buy-in."
@@ -425,7 +428,13 @@ impl Component for TournamentPage {
                     html! {
                         <>
                             <p class="tournament-state-line">
-                                <strong>{format!("You are {} on the waiting list.", ordinal(t.waitlist_position))}</strong>
+                                <strong>{
+                                    if t.waitlisted > 1 {
+                                        format!("You are {} of {} on the waiting list.", ordinal(t.waitlist_position), t.waitlisted)
+                                    } else {
+                                        format!("You are {} on the waiting list.", ordinal(t.waitlist_position))
+                                    }
+                                }</strong>
                                 {format!(" If a place opens, you are registered automatically and {} are reserved from your bankroll. Nothing is held until then.", chips_text(t.buy_in))}
                             </p>
                             <p class="lobby-hint">{bankroll_line}</p>
@@ -824,7 +833,7 @@ impl Component for TournamentPage {
                                     }) }
                                 </ol>
                                 if any_unnamed {
-                                    <p class="lobby-hint">{"The server lists entrants by id. Names are shown for you, your friends, players with a public profile and, once play starts, everyone seated."}</p>
+                                    <p class="lobby-hint">{"This is an older tournament: the server did not record every entrant's name, so some are shown by id."}</p>
                                 }
                             }
                             if before_play && (t.waitlisted > 0 || t.waitlist.as_ref().is_some_and(|list| !list.is_empty())) {
@@ -839,7 +848,15 @@ impl Component for TournamentPage {
                                         }) }
                                     </ol>
                                 } else {
-                                    <p class="lobby-hint">{"Only the organiser can see who is waiting."}</p>
+                                    <p class="lobby-hint tournament-queue-note">
+                                        { match (t.waitlisted, t.waitlist_position) {
+                                            (1, 0) => "1 player is waiting for a place.".to_string(),
+                                            (count, 0) => format!("{} players are waiting for a place.", count),
+                                            (1, _) => "You are the only player waiting.".to_string(),
+                                            (count, position) => format!("{} players are waiting; you are {} in line.", count, ordinal(position)),
+                                        } }
+                                        {" Only the organiser can see who is waiting."}
+                                    </p>
                                 }
                             }
                         </section>

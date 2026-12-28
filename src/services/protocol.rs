@@ -249,6 +249,32 @@ fn lenient_tournament<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Opti
 pub struct TourneyInfo {
     pub tournament: Option<Box<Tournament>>,
     pub table_number: Option<u32>,
+    /// (player id, username) pairs the event names: see `tournament_names`.
+    pub names: Vec<(String, String)>,
+}
+
+/// The usernames a tournament object carries: `entrantDetails[] {id,
+/// username}` and `finishes[] {playerId, username}`. Older servers send
+/// neither, and older records may lack some.
+pub fn tournament_names(tournament: &Value) -> Vec<(String, String)> {
+    let pairs = |list: &str, id_key: &str| -> Vec<(String, String)> {
+        tournament
+            .get(list)
+            .and_then(Value::as_array)
+            .map(|rows| {
+                rows.iter()
+                    .filter_map(|row| {
+                        let id = row.get(id_key)?.as_str()?;
+                        let name = row.get("username")?.as_str()?;
+                        (!id.is_empty() && !name.trim().is_empty()).then(|| (id.to_string(), name.to_string()))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut names = pairs("entrantDetails", "id");
+    names.extend(pairs("finishes", "playerId"));
+    names
 }
 
 impl TourneyInfo {
@@ -261,6 +287,7 @@ impl TourneyInfo {
                 .and_then(|value| serde_json::from_value(value).ok())
                 .map(Box::new),
             table_number: table_number(state),
+            names: state.get("tournament").map(tournament_names).unwrap_or_default(),
         }
     }
 }
@@ -306,6 +333,8 @@ pub struct HandResultDto {
     pub community_cards: Vec<CardDto>,
     /// The tournament table the hand was played at (`tableNumber`).
     pub table_number: Option<u32>,
+    /// The hand's id (`gameId`): what the hand-history page is opened with.
+    pub game_id: Option<String>,
 }
 
 /// One pot of a finished hand.
@@ -367,7 +396,11 @@ impl HandResultDto {
     /// - `pot`/`totalPot`/`potAmount`, and `message`/`description`.
     /// The same fields are also looked for one level down, under `result`.
     pub fn from_payload(payload: &Value) -> HandResultDto {
-        let mut result = HandResultDto { table_number: table_number(payload), ..HandResultDto::default() };
+        let mut result = HandResultDto {
+            table_number: table_number(payload),
+            game_id: payload.get("gameId").and_then(Value::as_str).map(str::to_string),
+            ..HandResultDto::default()
+        };
         let nested = payload.get("result").filter(|value| value.is_object());
         for source in std::iter::once(payload).chain(nested) {
             let mut winners: Vec<&Value> = first_array(source, &["winners", "potWinners", "handWinners"])
@@ -488,7 +521,7 @@ pub enum TableEvent {
     },
     /// The tournament is over (`tournament_complete`): the final event with
     /// every finishing place and prize.
-    TournamentComplete(Box<Tournament>),
+    TournamentComplete(Box<Tournament>, Vec<(String, String)>),
     GameStarted,
     HoleCards(Vec<CardDto>),
     PlayerActed {
@@ -607,7 +640,7 @@ impl TableEvent {
                 table_number: table_number(&payload),
             },
             "tournament_complete" => match serde_json::from_value::<Tournament>(payload.clone()) {
-                Ok(tournament) => TableEvent::TournamentComplete(Box::new(tournament)),
+                Ok(tournament) => TableEvent::TournamentComplete(Box::new(tournament), tournament_names(&payload)),
                 Err(_) => {
                     log_unhandled(&kind, &payload);
                     TableEvent::Other(kind)
