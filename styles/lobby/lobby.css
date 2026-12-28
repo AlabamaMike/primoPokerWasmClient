@@ -910,3 +910,77 @@
         grid-template-columns: 1fr;
     }
 }
+
+/* ------------------------------------------------- invitations and watches */
+
+/* The invitation dialog can be mounted outside the lobby (the table page):
+   this wrapper only brings the lobby's variables and control styles. */
+.lobby-page.invite-host {
+    display: contents;
+}
+
+.lobby-page .invite-dialog {
+    max-width: 520px;
+}
+
+.lobby-page .invite-note {
+    margin-bottom: 0.9rem;
+}
+
+.lobby-page .invite-empty {
+    padding: 1rem 0;
+    color: var(--lb-muted);
+}
+
+.lobby-page .invite-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+}
+
+.lobby-page .invite-row {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 0.5rem 0.75rem;
+    padding: 8px 10px;
+    border: 1px solid var(--lb-border);
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.5);
+}
+
+.lobby-page .invite-row-text {
+    flex: 1 1 9rem;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+}
+
+.lobby-page .invite-row-name {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.lobby-page .invite-row-detail {
+    color: var(--lb-muted);
+    font-size: 0.82rem;
+}
+
+.lobby-page .invite-sent {
+    color: var(--lb-green);
+    font-weight: 600;
+    font-size: 0.85rem;
+}
+
+.lobby-page .invite-error {
+    flex: 1 1 100%;
+    margin: 0;
+}
+
+.lobby-page .watch-btn.watching {
+    border-color: rgba(52, 211, 153, 0.5);
+    color: var(--lb-green);
+}

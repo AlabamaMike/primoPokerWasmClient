@@ -1,0 +1,1372 @@
+// Player inbox and live notifications (`/api/notifications`).
+//
+// One socket for the whole app:
+//   wss://<host>/api/notifications/socket
+// opened with the subprotocols ["primo.notifications.v1", <access JWT>]. The
+// token travels only in that header: never in the URL and never in a log.
+// The server sends `{"type":"notification_sync","items":[..],"unread":n,
+// "nextBefore":id|null}` on connect, after every change, and in answer to the
+// literal text `sync` (at most 10 a minute per socket; anything else closes
+// the socket with 1008). `{"type":"friend_presence","playerId","online"}`
+// frames are passed on as window events for the lobby.
+//
+// The socket is opened when a player is signed in, kept across pages, and
+// closed with every piece of state cleared when the session ends or changes
+// account. Other parts of the app only see window events:
+//   `primo-presence`          CustomEvent, detail `{playerId, online}`
+//   `primo-notify-reconnect`  each time the socket (re)connects
+//   `primo-notify-social`     a friend_* item arrived or went away
+//   `primo-inbox`             the inbox, toasts or link state changed
+use std::cell::RefCell;
+
+use gloo_events::EventListener;
+use gloo_timers::callback::Timeout;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use wasm_bindgen::closure::Closure;
+use wasm_bindgen::{JsCast, JsValue};
+use web_sys::{CloseEvent, Event, MessageEvent, WebSocket};
+
+use crate::config;
+use crate::services::api::{self, Auth};
+use crate::services::auth_service;
+use crate::types::PokerError;
+
+pub const PROTOCOL: &str = "primo.notifications.v1";
+/// Friend presence, re-dispatched for every `friend_presence` frame.
+pub const PRESENCE_EVENT: &str = "primo-presence";
+/// The notification socket connected or reconnected: presence may have been
+/// missed, so consumers read `GET /api/friends` again.
+pub const RECONNECT_EVENT: &str = "primo-notify-reconnect";
+/// A friend request, acceptance or refusal arrived, or one left the list.
+pub const SOCIAL_EVENT: &str = "primo-notify-social";
+/// Inbox, toasts or connection state changed (for this module's own UI).
+pub const INBOX_EVENT: &str = "primo-inbox";
+
+pub const PAGE_SIZE: usize = 20;
+/// The server accepts at most this many ids in one read acknowledgement.
+pub const READ_BATCH: usize = 50;
+pub const BACKOFF_START_MS: f64 = 500.0;
+pub const BACKOFF_CAP_MS: f64 = 8_000.0;
+/// Wait after a 1008 close or a refused handshake that is not the network.
+const SLOW_RETRY_MS: f64 = 60_000.0;
+/// Explicit `sync` frames: the server allows 10 a minute per socket.
+const SYNC_PER_MINUTE: usize = 6;
+const SYNC_MIN_GAP_MS: f64 = 5_000.0;
+/// Refresh the access token before connecting when it is this close to expiry.
+const TOKEN_MARGIN_MS: f64 = 15_000.0;
+const TOAST_MS: u32 = 8_000;
+/// Re-read the preferences on returning to the tab when older than this.
+const PREFERENCES_MAX_AGE_MS: f64 = 60_000.0;
+const MAX_TOASTS: usize = 3;
+/// Quiet time can be set at most this far ahead.
+pub const QUIET_MAX_MS: i64 = 30 * 86_400_000;
+
+// ---------------------------------------------------------------------------
+// Wire types
+// ---------------------------------------------------------------------------
+
+/// One inbox item. Times are UTC epoch milliseconds.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notification {
+    pub id: i64,
+    pub kind: String,
+    pub actor_id: Option<String>,
+    pub username: Option<String>,
+    /// `ref`: friendship, table, tournament or case id, by kind.
+    pub reference: Option<String>,
+    pub detail: Value,
+    pub created_at: f64,
+    pub read_at: Option<f64>,
+}
+
+impl Notification {
+    pub fn is_unread(&self) -> bool {
+        self.read_at.is_none()
+    }
+
+    fn from_value(value: &Value) -> Option<Self> {
+        let text = |key: &str| match value.get(key) {
+            Some(Value::String(text)) if !text.is_empty() => Some(text.clone()),
+            Some(Value::Number(number)) => Some(number.to_string()),
+            _ => None,
+        };
+        Some(Self {
+            id: value.get("id")?.as_i64()?,
+            kind: value.get("kind")?.as_str()?.to_string(),
+            actor_id: text("actorId"),
+            username: text("username"),
+            reference: text("ref"),
+            detail: value.get("detail").cloned().unwrap_or(Value::Null),
+            created_at: value.get("createdAt").and_then(Value::as_f64).unwrap_or(0.0),
+            read_at: value.get("readAt").and_then(Value::as_f64),
+        })
+    }
+}
+
+/// The latest page (socket snapshot) or any page read over HTTP.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Snapshot {
+    pub items: Vec<Notification>,
+    pub unread: u32,
+    pub next_before: Option<i64>,
+}
+
+impl Snapshot {
+    /// Items that cannot be read are skipped rather than failing the page.
+    pub fn from_value(value: &Value) -> Option<Self> {
+        let items = value.get("items")?.as_array()?;
+        Some(Self {
+            items: items.iter().filter_map(Notification::from_value).collect(),
+            unread: value.get("unread").and_then(Value::as_u64).unwrap_or(0) as u32,
+            next_before: value.get("nextBefore").and_then(Value::as_i64),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Frame {
+    Sync(Snapshot),
+    Presence { player_id: String, online: bool },
+    /// Anything else: ignored, so a newer server can add frame types.
+    Unknown,
+}
+
+pub fn parse_frame(text: &str) -> Frame {
+    let Ok(value) = serde_json::from_str::<Value>(text) else {
+        return Frame::Unknown;
+    };
+    match value.get("type").and_then(Value::as_str) {
+        Some("notification_sync") => Snapshot::from_value(&value).map_or(Frame::Unknown, Frame::Sync),
+        Some("friend_presence") => match (
+            value.get("playerId").and_then(Value::as_str),
+            value.get("online").and_then(Value::as_bool),
+        ) {
+            (Some(player_id), Some(online)) => Frame::Presence { player_id: player_id.to_string(), online },
+            _ => Frame::Unknown,
+        },
+        _ => Frame::Unknown,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What an item says and where it leads
+// ---------------------------------------------------------------------------
+
+/// Where an item leads. The resource is looked at again on arrival: an item
+/// never promises that a seat, table or event is still there.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Target {
+    /// The friends panel of the lobby.
+    Friends,
+    Table(String),
+    Tournament(String),
+    Case(String),
+    /// Account security on the profile.
+    Security,
+    None,
+}
+
+pub fn is_social(kind: &str) -> bool {
+    matches!(kind, "friend_request" | "friend_accepted" | "friend_rejected")
+}
+
+pub fn target(item: &Notification) -> Target {
+    let reference = || item.reference.clone().filter(|reference| !reference.trim().is_empty());
+    match item.kind.as_str() {
+        kind if is_social(kind) => Target::Friends,
+        "table_invite" | "seat_available" => reference().map_or(Target::None, Target::Table),
+        "tournament" | "tournament_result" => reference().map_or(Target::None, Target::Tournament),
+        "support" => reference().map_or(Target::None, Target::Case),
+        "security" => Target::Security,
+        _ => Target::None,
+    }
+}
+
+pub fn action_label(target: &Target) -> &'static str {
+    match target {
+        Target::Friends => "Open friends",
+        Target::Table(_) => "Go to the table",
+        Target::Tournament(_) => "Open the tournament",
+        Target::Case(_) => "Open the case",
+        Target::Security => "Review account security",
+        Target::None => "",
+    }
+}
+
+fn ordinal(place: i64) -> String {
+    let suffix = match (place % 10, place % 100) {
+        (_, 11..=13) => "th",
+        (1, _) => "st",
+        (2, _) => "nd",
+        (3, _) => "rd",
+        _ => "th",
+    };
+    format!("{}{}", place, suffix)
+}
+
+fn grouped(amount: i64) -> String {
+    let digits = amount.abs().to_string();
+    let mut out = String::new();
+    for (index, digit) in digits.chars().enumerate() {
+        if index > 0 && (digits.len() - index) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(digit);
+    }
+    out
+}
+
+/// The item as one plain sentence, from its kind, username and detail.
+pub fn describe(item: &Notification) -> String {
+    let who = item.username.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or("A player");
+    let message = || {
+        item.detail.get("message").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
+    };
+    match item.kind.as_str() {
+        "friend_request" => format!("{} sent you a friend request.", who),
+        "friend_accepted" => format!("{} accepted your friend request.", who),
+        "friend_rejected" => format!("{} declined your friend request.", who),
+        "table_invite" => format!("{} invited you to a table. No seat is held for you.", who),
+        "seat_available" => "A seat opened at a table you were watching. It may be taken before you get there.".to_string(),
+        "tournament" => "A tournament you entered starts soon.".to_string(),
+        "tournament_result" => {
+            let place = item.detail.get("place").and_then(Value::as_i64).filter(|place| *place > 0);
+            let prize = item.detail.get("prize").and_then(Value::as_i64).unwrap_or(0);
+            match (place, prize > 0) {
+                (Some(place), true) => format!(
+                    "You finished {} in a tournament and won {} chips.",
+                    ordinal(place),
+                    grouped(prize)
+                ),
+                (Some(place), false) => format!("You finished {} in a tournament.", ordinal(place)),
+                (None, _) => "A tournament you played has finished.".to_string(),
+            }
+        }
+        "security" => "Your password was reset and every session was signed out. If that was not you, open a support case.".to_string(),
+        "support" => "There is an update on one of your support cases.".to_string(),
+        "announcement" => message().map_or_else(|| "Announcement from Primo Poker.".to_string(), |text| format!("Announcement: {}", text)),
+        "service" => message().map_or_else(|| "Service notice from Primo Poker.".to_string(), |text| format!("Service notice: {}", text)),
+        _ => message().map_or_else(|| "You have a new notification.".to_string(), str::to_string),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Preferences
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InApp {
+    pub social: bool,
+    pub presence: bool,
+    pub tables: bool,
+    pub tournaments: bool,
+    pub support: bool,
+    pub announcements: bool,
+}
+
+impl Default for InApp {
+    fn default() -> Self {
+        Self { social: true, presence: true, tables: true, tournaments: true, support: true, announcements: true }
+    }
+}
+
+/// `GET`/`POST /api/notifications/preferences`. The POST replaces the stored
+/// settings, so the complete object is always sent.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Preferences {
+    #[serde(default)]
+    pub in_app: InApp,
+    /// Absolute UTC epoch milliseconds; 0 means quiet time is off.
+    #[serde(default)]
+    pub quiet_until: i64,
+}
+
+impl Preferences {
+    pub fn is_quiet(&self, now_ms: f64) -> bool {
+        self.quiet_until as f64 > now_ms
+    }
+
+    /// Whether items of this kind are wanted. Security alerts always are.
+    pub fn allows(&self, kind: &str) -> bool {
+        match kind {
+            kind if is_social(kind) => self.in_app.social,
+            "table_invite" | "seat_available" => self.in_app.tables,
+            "tournament" | "tournament_result" => self.in_app.tournaments,
+            "support" => self.in_app.support,
+            "announcement" | "service" => self.in_app.announcements,
+            _ => true,
+        }
+    }
+
+    /// The same settings with quiet time already over stored as off.
+    pub fn normalized(mut self, now_ms: f64) -> Self {
+        if !self.is_quiet(now_ms) {
+            self.quiet_until = 0;
+        }
+        self
+    }
+}
+
+/// Quiet-time choices offered on the profile.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Quiet {
+    Off,
+    OneHour,
+    EightHours,
+    /// Until 08:00 tomorrow, local time.
+    Tomorrow,
+    /// Leave the stored end time as it is.
+    Keep,
+}
+
+impl Quiet {
+    pub fn key(self) -> &'static str {
+        match self {
+            Quiet::Off => "off",
+            Quiet::OneHour => "1h",
+            Quiet::EightHours => "8h",
+            Quiet::Tomorrow => "tomorrow",
+            Quiet::Keep => "keep",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Quiet {
+        match key {
+            "1h" => Quiet::OneHour,
+            "8h" => Quiet::EightHours,
+            "tomorrow" => Quiet::Tomorrow,
+            "keep" => Quiet::Keep,
+            _ => Quiet::Off,
+        }
+    }
+
+    /// The `quietUntil` to store. `tomorrow_ms` is 08:00 tomorrow local time.
+    pub fn until(self, now_ms: i64, tomorrow_ms: i64, current: i64) -> i64 {
+        let wanted = match self {
+            Quiet::Off => return 0,
+            Quiet::OneHour => now_ms + 3_600_000,
+            Quiet::EightHours => now_ms + 8 * 3_600_000,
+            Quiet::Tomorrow => tomorrow_ms,
+            Quiet::Keep => current,
+        };
+        if wanted <= now_ms {
+            0
+        } else {
+            // A little inside the limit: the server compares with its own clock.
+            wanted.min(now_ms + QUIET_MAX_MS - 60_000)
+        }
+    }
+}
+
+/// 08:00 tomorrow in the browser's time zone, as UTC epoch milliseconds.
+pub fn tomorrow_morning_ms() -> i64 {
+    let date = js_sys::Date::new_0();
+    date.set_date(date.get_date() + 1);
+    date.set_hours(8);
+    date.set_minutes(0);
+    date.set_seconds(0);
+    date.set_milliseconds(0);
+    date.get_time() as i64
+}
+
+// ---------------------------------------------------------------------------
+// Inbox state (no browser APIs: unit tested)
+// ---------------------------------------------------------------------------
+
+/// What applying a snapshot changed.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Change {
+    /// Unread items never seen before in this session, newest first. Empty
+    /// for the first snapshot of an account: old items are not announced.
+    pub fresh: Vec<Notification>,
+    /// A friend_* item arrived or left the latest page.
+    pub social: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Inbox {
+    /// Newest first: the latest page, then any older pages read over HTTP.
+    pub items: Vec<Notification>,
+    pub unread: u32,
+    pub next_before: Option<i64>,
+    /// A first page has been received for this account.
+    pub loaded: bool,
+    /// Highest id ever seen: a repeated snapshot never announces an id twice.
+    high_water: i64,
+}
+
+impl Inbox {
+    /// Replace the latest page with `snapshot`, reconciling by id. Older pages
+    /// already read stay below it (their ids are lower than everything in the
+    /// snapshot) when the snapshot says there is more to page through.
+    pub fn apply_snapshot(&mut self, snapshot: Snapshot) -> Change {
+        let first = !self.loaded;
+        let floor = snapshot.items.iter().map(|item| item.id).min();
+        let fresh: Vec<Notification> = if first {
+            Vec::new()
+        } else {
+            snapshot.items.iter().filter(|item| item.id > self.high_water && item.is_unread()).cloned().collect()
+        };
+        let arrived = !first && snapshot.items.iter().any(|item| item.id > self.high_water && is_social(&item.kind));
+        // Gone: a friend item of the old list that the new page should hold.
+        let covered = |id: i64| snapshot.next_before.is_none() || floor.is_some_and(|floor| id >= floor);
+        let left = self.items.iter().any(|old| {
+            is_social(&old.kind) && covered(old.id) && !snapshot.items.iter().any(|item| item.id == old.id)
+        });
+
+        let had_older = floor.is_some_and(|floor| self.items.iter().any(|item| item.id < floor));
+        let mut older: Vec<Notification> = match (floor, snapshot.next_before) {
+            (Some(floor), Some(_)) => self.items.drain(..).filter(|item| item.id < floor).collect(),
+            _ => Vec::new(),
+        };
+        if snapshot.unread == 0 {
+            // Everything was acknowledged somewhere else.
+            let stamp = snapshot.items.iter().filter_map(|item| item.read_at).fold(0.0, f64::max);
+            for item in older.iter_mut().filter(|item| item.read_at.is_none()) {
+                item.read_at = Some(stamp);
+            }
+        }
+        if !(had_older && !older.is_empty()) {
+            self.next_before = snapshot.next_before;
+        }
+        self.high_water = snapshot.items.iter().map(|item| item.id).fold(self.high_water, i64::max);
+        self.items = snapshot.items;
+        self.items.extend(older);
+        self.unread = snapshot.unread;
+        self.loaded = true;
+        Change { fresh, social: arrived || left }
+    }
+
+    /// Add a page of older items read with `before`.
+    pub fn append_older(&mut self, page: Snapshot) {
+        for item in page.items {
+            if !self.items.iter().any(|known| known.id == item.id) {
+                self.items.push(item);
+            }
+        }
+        self.items.sort_by(|a, b| b.id.cmp(&a.id));
+        self.unread = page.unread;
+        self.next_before = page.next_before;
+    }
+
+    /// Mark items read here, ahead of the snapshot that confirms it.
+    pub fn mark_read(&mut self, ids: &[i64], now_ms: f64) {
+        for item in self.items.iter_mut().filter(|item| item.read_at.is_none() && ids.contains(&item.id)) {
+            item.read_at = Some(now_ms);
+            self.unread = self.unread.saturating_sub(1);
+        }
+    }
+
+    pub fn mark_through(&mut self, through: i64, now_ms: f64) {
+        for item in self.items.iter_mut().filter(|item| item.read_at.is_none() && item.id <= through) {
+            item.read_at = Some(now_ms);
+            self.unread = self.unread.saturating_sub(1);
+        }
+        if through >= self.high_water {
+            self.unread = 0;
+        }
+    }
+
+    /// The high-water mark for "mark all read".
+    pub fn newest_id(&self) -> Option<i64> {
+        (self.high_water > 0).then_some(self.high_water)
+    }
+}
+
+/// Reconnect delay: doubles from 500 ms to an 8 s cap, with the upper half
+/// randomised (`random` in 0..1) so tabs do not reconnect in step.
+pub fn backoff_ms(attempt: u32, random: f64) -> f64 {
+    let base = (BACKOFF_START_MS * 2f64.powi(attempt.min(8) as i32)).min(BACKOFF_CAP_MS);
+    base / 2.0 + base / 2.0 * random.clamp(0.0, 1.0)
+}
+
+/// Whether one more explicit `sync` fits the client's own budget.
+pub fn sync_allowed(sent: &[f64], now_ms: f64) -> bool {
+    let recent = sent.iter().filter(|at| now_ms - **at < 60_000.0).count();
+    recent < SYNC_PER_MINUTE && sent.last().map_or(true, |last| now_ms - last >= SYNC_MIN_GAP_MS)
+}
+
+// ---------------------------------------------------------------------------
+// REST
+// ---------------------------------------------------------------------------
+
+pub async fn fetch_page(before: Option<i64>) -> Result<Snapshot, PokerError> {
+    let path = match before {
+        Some(before) => format!("/api/notifications?limit={}&before={}", PAGE_SIZE, before),
+        None => format!("/api/notifications?limit={}", PAGE_SIZE),
+    };
+    let value: Value = api::get(&path, Auth::Bearer).await?;
+    Snapshot::from_value(&value)
+        .ok_or_else(|| PokerError::GameError("The server sent a notification list this page did not understand.".to_string()))
+}
+
+async fn post_read(body: Value) -> Result<(), PokerError> {
+    api::post::<Value, Value>("/api/notifications/read", &body, Auth::Bearer).await.map(|_| ())
+}
+
+pub async fn fetch_preferences() -> Result<Preferences, PokerError> {
+    let value: Value = api::get("/api/notifications/preferences", Auth::Bearer).await?;
+    serde_json::from_value(value).map_err(PokerError::SerializationError)
+}
+
+/// Replace the stored settings with the complete object. The inbox uses the
+/// saved settings at once (quiet time and disabled kinds stop toasts).
+pub async fn save_preferences(preferences: Preferences) -> Result<Preferences, PokerError> {
+    let epoch = store(|store| store.epoch);
+    let value: Value = api::post("/api/notifications/preferences", &preferences, Auth::Bearer).await?;
+    let saved: Preferences = serde_json::from_value(value).unwrap_or(preferences);
+    if store(|store| store.epoch == epoch && store.account.is_some()) {
+        set_preferences(saved);
+    }
+    Ok(saved)
+}
+
+// ---------------------------------------------------------------------------
+// The app-wide store and socket
+// ---------------------------------------------------------------------------
+
+/// State of the live connection, for the inbox page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Link {
+    /// Signed out.
+    #[default]
+    Off,
+    Connecting,
+    Live,
+    /// Lost; a reconnect is scheduled.
+    Waiting,
+    /// The server keeps refusing the connection although the session works:
+    /// most likely the limit of eight connections per account.
+    Limited,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Toast {
+    pub key: u32,
+    pub text: String,
+    pub target: Target,
+    /// The item to acknowledge when the toast is followed.
+    pub id: Option<i64>,
+}
+
+/// What the UI reads.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct View {
+    pub inbox: Inbox,
+    pub toasts: Vec<Toast>,
+    pub link: Link,
+    pub preferences: Option<Preferences>,
+}
+
+struct Connection {
+    socket: WebSocket,
+    _on_open: Closure<dyn FnMut(Event)>,
+    _on_message: Closure<dyn FnMut(MessageEvent)>,
+    _on_close: Closure<dyn FnMut(CloseEvent)>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.socket.set_onopen(None);
+        self.socket.set_onmessage(None);
+        self.socket.set_onclose(None);
+        let _ = self.socket.close();
+    }
+}
+
+#[derive(Default)]
+struct Store {
+    started: bool,
+    /// Id of the signed-in player whose inbox this is.
+    account: Option<String>,
+    /// Bumped whenever the account changes: late replies are dropped.
+    epoch: u32,
+    inbox: Inbox,
+    preferences: Option<Preferences>,
+    toasts: Vec<Toast>,
+    next_toast: u32,
+    link: Link,
+    connection: Option<Connection>,
+    /// Connections whose handlers may still be running; dropped later.
+    retired: Vec<Connection>,
+    /// Bumped per socket: events of an earlier socket are ignored.
+    generation: u32,
+    opened: bool,
+    attempt: u32,
+    /// Handshakes refused in a row while ordinary requests worked.
+    refused_handshakes: u32,
+    /// 4003 closes in a row without a snapshot in between.
+    sign_in_closes: u32,
+    last_connect: f64,
+    retry: Option<Timeout>,
+    refreshing: bool,
+    syncs: Vec<f64>,
+    /// Fires when quiet time ends.
+    quiet_end: Option<Timeout>,
+    preferences_read: f64,
+}
+
+thread_local! {
+    static STORE: RefCell<Store> = RefCell::new(Store::default());
+}
+
+/// Never dispatch an event or call back into the app inside `action`.
+fn store<R>(action: impl FnOnce(&mut Store) -> R) -> R {
+    STORE.with(|store| action(&mut store.borrow_mut()))
+}
+
+pub fn view() -> View {
+    store(|store| View {
+        inbox: store.inbox.clone(),
+        toasts: store.toasts.clone(),
+        link: store.link,
+        preferences: store.preferences,
+    })
+}
+
+pub fn unread() -> u32 {
+    store(|store| store.inbox.unread)
+}
+
+fn signed_in_account() -> Option<String> {
+    auth_service::stored_user().filter(|_| auth_service::is_signed_in()).map(|user| user.id.to_string())
+}
+
+fn dispatch_presence(player_id: &str, online: bool) {
+    let Some(window) = web_sys::window() else { return };
+    let init = js_sys::Object::new();
+    let detail = js_sys::Object::new();
+    let _ = js_sys::Reflect::set(&detail, &"playerId".into(), &player_id.into());
+    let _ = js_sys::Reflect::set(&detail, &"online".into(), &online.into());
+    let _ = js_sys::Reflect::set(&init, &"detail".into(), &detail);
+    let event = js_sys::Reflect::get(&window, &"CustomEvent".into())
+        .ok()
+        .and_then(|constructor| constructor.dyn_into::<js_sys::Function>().ok())
+        .and_then(|constructor| {
+            js_sys::Reflect::construct(&constructor, &js_sys::Array::of2(&PRESENCE_EVENT.into(), &init)).ok()
+        })
+        .and_then(|event| event.dyn_into::<Event>().ok());
+    if let Some(event) = event {
+        let _ = window.dispatch_event(&event);
+    }
+}
+
+/// Start following the session. Called once by the app shell; safe to call
+/// again. The listeners live as long as the page.
+pub fn start() {
+    if store(|store| std::mem::replace(&mut store.started, true)) {
+        return;
+    }
+    let Some(window) = web_sys::window() else { return };
+    EventListener::new(&window, api::SESSION_EVENT, |_| reconcile()).forget();
+    EventListener::new(&window, "online", |_| resume()).forget();
+    EventListener::new(&window, "offline", |_| went_offline()).forget();
+    if let Some(document) = window.document() {
+        EventListener::new(&document, "visibilitychange", |_| resume()).forget();
+    }
+    reconcile();
+}
+
+/// Match the store to the stored session: clear everything when the player
+/// signs out or another account signs in, connect when one is signed in.
+fn reconcile() {
+    let current = signed_in_account();
+    let changed = store(|store| {
+        if store.account == current {
+            return false;
+        }
+        let started = store.started;
+        let epoch = store.epoch.wrapping_add(1);
+        let generation = store.generation.wrapping_add(1);
+        // Dropping the old store closes the socket and cancels the timer.
+        *store = Store { started, epoch, generation, account: current.clone(), ..Store::default() };
+        true
+    });
+    if !changed {
+        return;
+    }
+    api::notify(INBOX_EVENT);
+    if current.is_some() {
+        connect(true);
+        load_preferences();
+    }
+}
+
+fn load_preferences() {
+    let epoch = store(|store| store.epoch);
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(preferences) = fetch_preferences().await {
+            if store(|store| store.epoch == epoch && store.account.is_some()) {
+                set_preferences(preferences);
+            }
+        }
+    });
+}
+
+fn set_link(link: Link) {
+    if store(|store| std::mem::replace(&mut store.link, link) != link) {
+        api::notify(INBOX_EVENT);
+    }
+}
+
+fn schedule(delay_ms: f64) {
+    let timer = Timeout::new(delay_ms.max(0.0) as u32, || {
+        store(|store| store.retry = None);
+        connect(true);
+    });
+    store(|store| store.retry = Some(timer));
+}
+
+fn schedule_backoff() {
+    let attempt = store(|store| {
+        let attempt = store.attempt;
+        store.attempt = attempt.saturating_add(1);
+        attempt
+    });
+    schedule(backoff_ms(attempt, js_sys::Math::random()));
+}
+
+/// Open the socket for the signed-in account, unless one is already there.
+fn connect(may_refresh: bool) {
+    let ready = store(|store| {
+        store.retired.clear();
+        store.account.is_some() && store.connection.is_none() && !store.refreshing
+    });
+    if !ready {
+        return;
+    }
+    let Some(token) = api::access_token() else { return };
+    let expiring = api::jwt_expiry_ms(&token).is_some_and(|expiry| expiry - js_sys::Date::now() < TOKEN_MARGIN_MS);
+    if expiring && may_refresh {
+        refresh_then_connect();
+        return;
+    }
+
+    let url = format!("{}/api/notifications/socket", config::ws_base());
+    let protocols = js_sys::Array::of2(&JsValue::from_str(PROTOCOL), &JsValue::from_str(&token));
+    let Ok(socket) = WebSocket::new_with_str_sequence(&url, &protocols) else {
+        set_link(Link::Waiting);
+        schedule_backoff();
+        return;
+    };
+    let generation = store(|store| {
+        store.generation = store.generation.wrapping_add(1);
+        store.generation
+    });
+    let current = move || store(|store| store.generation == generation);
+
+    let on_open = Closure::<dyn FnMut(Event)>::new(move |_| {
+        if !current() {
+            return;
+        }
+        store(|store| store.opened = true);
+        set_link(Link::Live);
+        api::notify(RECONNECT_EVENT);
+    });
+    let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
+        if !current() {
+            return;
+        }
+        let Some(text) = event.data().as_string() else { return };
+        match parse_frame(&text) {
+            Frame::Sync(snapshot) => {
+                store(|store| {
+                    store.attempt = 0;
+                    store.refused_handshakes = 0;
+                    store.sign_in_closes = 0;
+                });
+                apply(snapshot);
+            }
+            Frame::Presence { player_id, online } => dispatch_presence(&player_id, online),
+            Frame::Unknown => {}
+        }
+    });
+    let on_close = Closure::<dyn FnMut(CloseEvent)>::new(move |event: CloseEvent| {
+        if current() {
+            closed(event.code());
+        }
+    });
+    socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
+    socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
+    socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
+    store(|store| {
+        store.opened = false;
+        store.last_connect = js_sys::Date::now();
+        store.syncs.clear();
+        store.connection = Some(Connection { socket, _on_open: on_open, _on_message: on_message, _on_close: on_close });
+    });
+    if store(|store| store.link != Link::Limited) {
+        set_link(Link::Connecting);
+    }
+}
+
+/// Get a new access token (one exchange, shared with the REST layer), then
+/// connect. A refused exchange ends the session, which leads to sign-in.
+fn refresh_then_connect() {
+    let epoch = store(|store| {
+        store.refreshing = true;
+        store.epoch
+    });
+    wasm_bindgen_futures::spawn_local(async move {
+        let outcome = api::refresh_tokens().await;
+        if !store(|store| {
+            store.refreshing = false;
+            store.epoch == epoch && store.account.is_some()
+        }) {
+            return;
+        }
+        match outcome {
+            Ok(()) => connect(false),
+            Err(PokerError::AuthenticationError(_)) => {
+                // A revoked session was already ended with its own notice.
+                api::session_expired();
+            }
+            Err(_) => {
+                set_link(Link::Waiting);
+                schedule_backoff();
+            }
+        }
+    });
+}
+
+/// The current socket closed (or never opened).
+fn closed(code: u16) {
+    let (opened, sign_in_closes) = store(|store| {
+        if let Some(connection) = store.connection.take() {
+            // This runs inside one of its handlers: drop it later.
+            store.retired.push(connection);
+        }
+        let opened = std::mem::replace(&mut store.opened, false);
+        if opened && code == api::RESTRICTED_CLOSE_CODE {
+            store.sign_in_closes += 1;
+        }
+        (opened, store.sign_in_closes)
+    });
+    if store(|store| store.account.is_none()) {
+        return;
+    }
+    match (opened, code) {
+        (true, api::RESTRICTED_CLOSE_CODE) => {
+            if sign_in_closes >= 2 {
+                // A fresh token was refused as well: the server closes the
+                // sockets of a banned account this way. Sign out with the
+                // notice that explains restrictions.
+                api::account_restricted();
+            } else {
+                set_link(Link::Waiting);
+                refresh_then_connect();
+            }
+        }
+        (true, 1008) => {
+            // Policy close (sync limit or an unexpected frame): wait out the
+            // server's one-minute window instead of reconnecting at once.
+            set_link(Link::Waiting);
+            schedule(SLOW_RETRY_MS + 5_000.0 * js_sys::Math::random());
+        }
+        (true, _) => {
+            set_link(Link::Waiting);
+            schedule_backoff();
+        }
+        (false, _) => handshake_refused(),
+    }
+}
+
+/// The socket did not open. A browser reports no status for that, so the
+/// cause (network, expired token: 401, eight connections already: 429) is
+/// worked out with one ordinary request, which also renews the token and
+/// fills the inbox. Only refusals while that request works count towards
+/// the slow retry: with the network down the usual backoff continues.
+fn handshake_refused() {
+    if store(|store| store.link == Link::Limited) {
+        schedule(SLOW_RETRY_MS + 5_000.0 * js_sys::Math::random());
+        return;
+    }
+    set_link(Link::Waiting);
+    let epoch = store(|store| store.epoch);
+    wasm_bindgen_futures::spawn_local(async move {
+        let page = fetch_page(None).await;
+        if !store(|store| store.epoch == epoch && store.account.is_some()) {
+            return;
+        }
+        match page {
+            Ok(snapshot) => {
+                apply(snapshot);
+                let refused = store(|store| {
+                    store.refused_handshakes += 1;
+                    store.refused_handshakes
+                });
+                if refused >= 2 {
+                    set_link(Link::Limited);
+                    schedule(SLOW_RETRY_MS + 5_000.0 * js_sys::Math::random());
+                } else {
+                    schedule_backoff();
+                }
+            }
+            // The REST layer has ended an invalid session by now.
+            Err(PokerError::AuthenticationError(_)) => {}
+            Err(_) => {
+                store(|store| store.refused_handshakes = 0);
+                schedule_backoff();
+            }
+        }
+    });
+}
+
+/// The browser went offline: the socket is dead even if it has not noticed.
+fn went_offline() {
+    let had = store(|store| {
+        let had = store.connection.take().is_some();
+        store.opened = false;
+        store.generation = store.generation.wrapping_add(1);
+        had && store.account.is_some()
+    });
+    if had {
+        set_link(Link::Waiting);
+        schedule_backoff();
+    }
+}
+
+/// The tab is visible again or the network is back: ask for a fresh snapshot
+/// on a live socket, or reconnect now instead of waiting for the timer.
+fn resume() {
+    let hidden = web_sys::window().and_then(|window| window.document()).is_some_and(|document| document.hidden());
+    if hidden {
+        return;
+    }
+    let now = js_sys::Date::now();
+    // Another tab or device may have changed the settings (quiet time): the
+    // server does not announce that, so read them again now and then.
+    if store(|store| store.account.is_some() && now - store.preferences_read > PREFERENCES_MAX_AGE_MS) {
+        store(|store| store.preferences_read = now);
+        load_preferences();
+    }
+    let reconnect = store(|store| {
+        let waiting = store.account.is_some()
+            && store.connection.is_none()
+            && matches!(store.link, Link::Waiting | Link::Limited)
+            && !store.refreshing
+            && now - store.last_connect > 1_000.0;
+        if waiting {
+            store.retry = None;
+        }
+        waiting
+    });
+    if reconnect {
+        connect(true);
+    } else {
+        request_sync();
+    }
+}
+
+fn on_inbox_page() -> bool {
+    web_sys::window()
+        .and_then(|window| window.location().pathname().ok())
+        .is_some_and(|path| path.trim_end_matches('/') == "/notifications")
+}
+
+/// Take a snapshot into the store, raise toasts for what is new, and tell
+/// the rest of the app.
+fn apply(snapshot: Snapshot) {
+    let now = js_sys::Date::now();
+    let showing_list = on_inbox_page();
+    let (keys, social) = store(|store| {
+        let change = store.inbox.apply_snapshot(snapshot);
+        let quiet = store.preferences.is_some_and(|preferences| preferences.is_quiet(now));
+        let preferences = store.preferences;
+        let wanted: Vec<&Notification> = if quiet || showing_list {
+            Vec::new()
+        } else {
+            change.fresh.iter().filter(|item| preferences.map_or(true, |preferences| preferences.allows(&item.kind))).collect()
+        };
+        let mut keys = Vec::new();
+        let mut push = |store: &mut Store, text: String, target: Target, id: Option<i64>| {
+            store.next_toast = store.next_toast.wrapping_add(1);
+            keys.push(store.next_toast);
+            store.toasts.push(Toast { key: store.next_toast, text, target, id });
+        };
+        if wanted.len() > MAX_TOASTS {
+            push(store, format!("{} new notifications.", wanted.len()), Target::None, None);
+        } else {
+            // Oldest first, so the newest ends up last (closest to the eye).
+            for item in wanted.into_iter().rev() {
+                push(store, describe(item), target(item), Some(item.id));
+            }
+        }
+        let overflow = store.toasts.len().saturating_sub(MAX_TOASTS);
+        store.toasts.drain(..overflow);
+        (keys, change.social)
+    });
+    for key in keys {
+        Timeout::new(TOAST_MS, move || dismiss_toast(key)).forget();
+    }
+    api::notify(INBOX_EVENT);
+    if social {
+        api::notify(SOCIAL_EVENT);
+    }
+}
+
+/// Show a short message of this module's own (what a second look at a
+/// table found). It is dismissed like any other toast.
+pub fn show_toast(text: &str, target: Target) {
+    let key = store(|store| {
+        store.next_toast = store.next_toast.wrapping_add(1);
+        store.toasts.push(Toast { key: store.next_toast, text: text.to_string(), target, id: None });
+        let overflow = store.toasts.len().saturating_sub(MAX_TOASTS);
+        store.toasts.drain(..overflow);
+        store.next_toast
+    });
+    Timeout::new(TOAST_MS, move || dismiss_toast(key)).forget();
+    api::notify(INBOX_EVENT);
+}
+
+/// Remember the settings and, when quiet time is running, ask for a
+/// snapshot the moment it ends: the server holds pushes back until then.
+fn set_preferences(preferences: Preferences) {
+    let wait = preferences.quiet_until as f64 - js_sys::Date::now();
+    let timer = (wait > 0.0 && wait < 2_000_000_000.0).then(|| {
+        Timeout::new(wait as u32 + 1_000, || {
+            store(|store| store.quiet_end = None);
+            api::notify(INBOX_EVENT);
+            request_sync();
+        })
+    });
+    store(|store| {
+        store.preferences = Some(preferences);
+        store.quiet_end = timer;
+        store.preferences_read = js_sys::Date::now();
+    });
+    api::notify(INBOX_EVENT);
+}
+
+/// Send the literal `sync` on a live socket, inside the client's own budget.
+fn request_sync() {
+    let now = js_sys::Date::now();
+    let socket = store(|store| match (&store.connection, store.link) {
+        (Some(connection), Link::Live) if sync_allowed(&store.syncs, now) => {
+            store.syncs.retain(|at| now - *at < 60_000.0);
+            store.syncs.push(now);
+            Some(connection.socket.clone())
+        }
+        _ => None,
+    });
+    if let Some(socket) = socket {
+        let _ = socket.send_with_str("sync");
+    }
+}
+
+pub fn dismiss_toast(key: u32) {
+    let removed = store(|store| {
+        let before = store.toasts.len();
+        store.toasts.retain(|toast| toast.key != key);
+        store.toasts.len() != before
+    });
+    if removed {
+        api::notify(INBOX_EVENT);
+    }
+}
+
+/// Read the first page over HTTP: used by the inbox page while the socket is
+/// not live. A live socket already holds the latest page.
+pub async fn refresh_over_http() -> Result<(), PokerError> {
+    let epoch = store(|store| store.epoch);
+    let snapshot = fetch_page(None).await?;
+    if store(|store| store.epoch == epoch && store.account.is_some()) {
+        apply(snapshot);
+    }
+    Ok(())
+}
+
+/// Read the next older page (`before` = the list's `nextBefore`).
+pub async fn load_older() -> Result<(), PokerError> {
+    let (epoch, before) = store(|store| (store.epoch, store.inbox.next_before));
+    let Some(before) = before else { return Ok(()) };
+    let page = fetch_page(Some(before)).await?;
+    if store(|store| store.epoch == epoch && store.account.is_some()) {
+        store(|store| store.inbox.append_older(page));
+        api::notify(INBOX_EVENT);
+    }
+    Ok(())
+}
+
+/// Acknowledge items (`{"ids":[..]}`, at most 50 a call). The list is marked
+/// at once; other tabs and devices get a new snapshot from the server.
+pub async fn mark_read(ids: Vec<i64>) -> Result<(), PokerError> {
+    let ids: Vec<i64> = ids.into_iter().filter(|id| *id > 0).take(READ_BATCH).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let now = js_sys::Date::now();
+    store(|store| {
+        store.inbox.mark_read(&ids, now);
+        store.toasts.retain(|toast| toast.id.map_or(true, |id| !ids.contains(&id)));
+    });
+    api::notify(INBOX_EVENT);
+    post_read(json!({ "ids": ids })).await
+}
+
+/// Acknowledge everything up to the newest item this tab has seen
+/// (`{"through": id}`), so an item that arrives meanwhile stays unread.
+pub async fn mark_all_read() -> Result<(), PokerError> {
+    let Some(through) = store(|store| store.inbox.newest_id()) else { return Ok(()) };
+    let now = js_sys::Date::now();
+    store(|store| {
+        store.inbox.mark_through(through, now);
+        store.toasts.clear();
+    });
+    api::notify(INBOX_EVENT);
+    post_read(json!({ "through": through })).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: i64, kind: &str, read: bool) -> Notification {
+        Notification {
+            id,
+            kind: kind.to_string(),
+            actor_id: Some("p1".into()),
+            username: Some("pt_friend".into()),
+            reference: Some("270".into()),
+            detail: Value::Null,
+            created_at: 1_798_494_079_000.0,
+            read_at: read.then_some(1_798_494_085_799.0),
+        }
+    }
+
+    fn snapshot(items: Vec<Notification>, next_before: Option<i64>) -> Snapshot {
+        let unread = items.iter().filter(|item| item.is_unread()).count() as u32;
+        Snapshot { items, unread, next_before }
+    }
+
+    #[test]
+    fn parses_the_frames_staging_sends() {
+        let frame = parse_frame(r#"{"type":"notification_sync","items":[{"id":181,"kind":"friend_request","actorId":"ea8985cc-fff5-4964-9fba-ecf65f7281c2","username":"pt_n5_8wk0hka","ref":"270","detail":null,"createdAt":1798494079000,"readAt":null}],"unread":1,"nextBefore":null}"#);
+        let Frame::Sync(page) = frame else { panic!("not a snapshot") };
+        assert_eq!((page.unread, page.next_before, page.items.len()), (1, None, 1));
+        let first = &page.items[0];
+        assert_eq!((first.id, first.kind.as_str(), first.reference.as_deref()), (181, "friend_request", Some("270")));
+        assert!(first.is_unread() && first.detail.is_null());
+        assert_eq!(first.username.as_deref(), Some("pt_n5_8wk0hka"));
+
+        assert_eq!(
+            parse_frame(r#"{"type":"friend_presence","playerId":"91d8c285","online":false}"#),
+            Frame::Presence { player_id: "91d8c285".into(), online: false }
+        );
+        assert_eq!(parse_frame(r#"{"type":"notification_sync","items":[],"unread":0,"nextBefore":null}"#), Frame::Sync(Snapshot::default()));
+        // Unknown types, broken JSON and incomplete presence frames are ignored.
+        assert_eq!(parse_frame(r#"{"type":"something_new","x":1}"#), Frame::Unknown);
+        assert_eq!(parse_frame("pong"), Frame::Unknown);
+        assert_eq!(parse_frame(r#"{"type":"friend_presence","playerId":"x"}"#), Frame::Unknown);
+    }
+
+    #[test]
+    fn a_malformed_item_is_skipped_and_numbers_are_accepted_as_references() {
+        let value = json!({"items": [
+            {"id": 5, "kind": "support", "actorId": null, "username": null, "ref": 12, "detail": null, "createdAt": 1, "readAt": 2},
+            {"kind": "support"},
+            {"id": "x", "kind": "support"}
+        ], "unread": 0, "nextBefore": 4});
+        let page = Snapshot::from_value(&value).unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].reference.as_deref(), Some("12"));
+        assert_eq!(page.items[0].read_at, Some(2.0));
+        assert_eq!(page.next_before, Some(4));
+        assert!(Snapshot::from_value(&json!({"unread": 0})).is_none());
+    }
+
+    #[test]
+    fn the_first_snapshot_is_never_announced_and_a_repeat_never_twice() {
+        let mut inbox = Inbox::default();
+        let change = inbox.apply_snapshot(snapshot(vec![item(3, "friend_request", false), item(2, "support", true)], None));
+        assert_eq!(change, Change::default());
+        assert!(inbox.loaded);
+        assert_eq!((inbox.unread, inbox.newest_id()), (1, Some(3)));
+
+        // The same snapshot again: nothing new.
+        let again = inbox.apply_snapshot(snapshot(vec![item(3, "friend_request", false), item(2, "support", true)], None));
+        assert_eq!(again, Change::default());
+
+        // A new unread item is announced once.
+        let page = vec![item(4, "table_invite", false), item(3, "friend_request", false), item(2, "support", true)];
+        let change = inbox.apply_snapshot(snapshot(page.clone(), None));
+        assert_eq!(change.fresh.iter().map(|item| item.id).collect::<Vec<_>>(), vec![4]);
+        assert!(!change.social);
+        assert_eq!(inbox.apply_snapshot(snapshot(page, None)), Change::default());
+
+        // New but already read elsewhere: no toast. A new friend item is social.
+        let change = inbox.apply_snapshot(snapshot(
+            vec![item(6, "friend_accepted", false), item(5, "support", true), item(4, "table_invite", true)],
+            None,
+        ));
+        assert_eq!(change.fresh.iter().map(|item| item.id).collect::<Vec<_>>(), vec![6]);
+        assert!(change.social);
+    }
+
+    #[test]
+    fn an_item_that_was_withdrawn_and_an_older_id_do_not_come_back_as_new() {
+        let mut inbox = Inbox::default();
+        inbox.apply_snapshot(snapshot(vec![], None));
+        let change = inbox.apply_snapshot(snapshot(vec![item(9, "friend_request", false)], None));
+        assert_eq!(change.fresh.len(), 1);
+        assert!(change.social);
+        // The request is withdrawn: it leaves the list, which the lobby hears.
+        let change = inbox.apply_snapshot(snapshot(vec![], None));
+        assert!(change.fresh.is_empty() && change.social);
+        assert!(inbox.items.is_empty());
+        // A snapshot that still carried the old id (out of order) is not new.
+        let change = inbox.apply_snapshot(snapshot(vec![item(9, "friend_request", false)], None));
+        assert!(change.fresh.is_empty());
+        // Nothing left the list this time.
+        assert!(!inbox.apply_snapshot(snapshot(vec![item(9, "friend_request", false)], None)).social);
+    }
+
+    #[test]
+    fn older_pages_stay_below_a_new_snapshot_and_read_state_follows() {
+        let mut inbox = Inbox::default();
+        inbox.apply_snapshot(snapshot(vec![item(40, "support", false), item(39, "friend_request", false)], Some(39)));
+        assert_eq!(inbox.next_before, Some(39));
+        inbox.append_older(Snapshot { items: vec![item(38, "friend_request", false), item(37, "support", true)], unread: 3, next_before: None });
+        assert_eq!(inbox.items.iter().map(|item| item.id).collect::<Vec<_>>(), vec![40, 39, 38, 37]);
+        assert_eq!(inbox.next_before, None);
+
+        // A newer snapshot pushes 39 off the latest page: it and the older rows stay,
+        // the friend item on the older page is not reported as gone, and the
+        // paging cursor of the older pages is kept.
+        let change = inbox.apply_snapshot(snapshot(vec![item(41, "tournament", false), item(40, "support", false)], Some(40)));
+        assert_eq!(change.fresh.len(), 1);
+        assert!(!change.social);
+        assert_eq!(inbox.items.iter().map(|item| item.id).collect::<Vec<_>>(), vec![41, 40, 39, 38, 37]);
+        assert_eq!(inbox.next_before, None);
+
+        // Everything acknowledged elsewhere: unread 0 marks the older rows too.
+        let mut all_read = snapshot(vec![item(41, "tournament", true), item(40, "support", true)], Some(40));
+        all_read.unread = 0;
+        inbox.apply_snapshot(all_read);
+        assert!(inbox.items.iter().all(|item| !item.is_unread()));
+
+        // A snapshot without more pages replaces everything.
+        inbox.apply_snapshot(snapshot(vec![item(41, "tournament", true)], None));
+        assert_eq!(inbox.items.len(), 1);
+    }
+
+    #[test]
+    fn marking_read_locally_adjusts_the_count() {
+        let mut inbox = Inbox::default();
+        inbox.apply_snapshot(snapshot(vec![item(3, "support", false), item(2, "support", false), item(1, "support", true)], None));
+        inbox.mark_read(&[2, 1, 99], 5.0);
+        assert_eq!(inbox.unread, 1);
+        assert_eq!(inbox.items[1].read_at, Some(5.0));
+        inbox.mark_read(&[2], 6.0);
+        assert_eq!(inbox.unread, 1);
+        inbox.mark_through(3, 7.0);
+        assert_eq!(inbox.unread, 0);
+        assert!(inbox.items.iter().all(|item| !item.is_unread()));
+    }
+
+    #[test]
+    fn preferences_always_serialise_the_complete_object() {
+        let mut preferences = Preferences::default();
+        assert_eq!(
+            serde_json::to_value(preferences).unwrap(),
+            json!({"inApp": {"social": true, "presence": true, "tables": true, "tournaments": true, "support": true, "announcements": true}, "quietUntil": 0})
+        );
+        preferences.in_app.presence = false;
+        preferences.quiet_until = 1_798_497_695_858;
+        let text = serde_json::to_string(&preferences).unwrap();
+        assert_eq!(text, r#"{"inApp":{"social":true,"presence":false,"tables":true,"tournaments":true,"support":true,"announcements":true},"quietUntil":1798497695858}"#);
+        let back: Preferences = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, preferences);
+        assert!(back.is_quiet(1_798_497_695_857.0) && !back.is_quiet(1_798_497_695_858.0));
+        assert_eq!(back.normalized(1_798_497_695_858.0).quiet_until, 0);
+        // A category list that is not exactly the six is not silently accepted.
+        assert!(serde_json::from_str::<Preferences>(r#"{"inApp":{"social":false},"quietUntil":0}"#).is_err());
+    }
+
+    #[test]
+    fn disabled_kinds_and_quiet_presets() {
+        let mut preferences = Preferences::default();
+        preferences.in_app.social = false;
+        preferences.in_app.tables = false;
+        assert!(!preferences.allows("friend_request") && !preferences.allows("seat_available"));
+        assert!(preferences.allows("tournament_result") && preferences.allows("support"));
+        // Security alerts cannot be turned off.
+        preferences.in_app = InApp { social: false, presence: false, tables: false, tournaments: false, support: false, announcements: false };
+        assert!(preferences.allows("security"));
+        assert!(!preferences.allows("service") && !preferences.allows("announcement"));
+
+        let now = 1_000_000_000_000;
+        assert_eq!(Quiet::Off.until(now, now + 5, now + 9), 0);
+        assert_eq!(Quiet::OneHour.until(now, 0, 0), now + 3_600_000);
+        assert_eq!(Quiet::EightHours.until(now, 0, 0), now + 28_800_000);
+        assert_eq!(Quiet::Tomorrow.until(now, now + 50_000_000, 0), now + 50_000_000);
+        assert_eq!(Quiet::Keep.until(now, 0, now + 77), now + 77);
+        // A stored time that has passed becomes "off"; nothing exceeds 30 days.
+        assert_eq!(Quiet::Keep.until(now, 0, now - 1), 0);
+        assert_eq!(Quiet::Keep.until(now, 0, now + 40 * 86_400_000), now + QUIET_MAX_MS - 60_000);
+        for quiet in [Quiet::Off, Quiet::OneHour, Quiet::EightHours, Quiet::Tomorrow, Quiet::Keep] {
+            assert_eq!(Quiet::from_key(quiet.key()), quiet);
+        }
+    }
+
+    #[test]
+    fn items_read_as_plain_sentences_and_lead_somewhere() {
+        let mut invite = item(1, "table_invite", false);
+        invite.reference = Some("a29fc2d9-256b-4b0c-ba7a-a3e6b933a598".into());
+        assert_eq!(describe(&invite), "pt_friend invited you to a table. No seat is held for you.");
+        assert_eq!(target(&invite), Target::Table("a29fc2d9-256b-4b0c-ba7a-a3e6b933a598".into()));
+        assert_eq!(target(&item(2, "friend_rejected", false)), Target::Friends);
+        assert_eq!(describe(&item(2, "friend_rejected", false)), "pt_friend declined your friend request.");
+
+        let mut result = item(3, "tournament_result", false);
+        result.username = None;
+        result.reference = Some("evt".into());
+        result.detail = json!({"place": 2, "prize": 12500});
+        assert_eq!(describe(&result), "You finished 2nd in a tournament and won 12,500 chips.");
+        result.detail = json!({"place": 11, "prize": 0});
+        assert_eq!(describe(&result), "You finished 11th in a tournament.");
+        assert_eq!(target(&result), Target::Tournament("evt".into()));
+
+        let mut security = item(4, "security", false);
+        security.reference = None;
+        assert_eq!(target(&security), Target::Security);
+        let mut support = item(5, "support", false);
+        support.reference = Some("case-1".into());
+        assert_eq!(target(&support), Target::Case("case-1".into()));
+        support.reference = None;
+        assert_eq!(target(&support), Target::None);
+
+        let mut notice = item(6, "announcement", false);
+        notice.detail = json!({"message": "<b>Maintenance</b> at 10:00 UTC"});
+        assert_eq!(describe(&notice), "Announcement: <b>Maintenance</b> at 10:00 UTC");
+        assert_eq!(target(&notice), Target::None);
+        let mut anonymous = item(7, "friend_request", false);
+        anonymous.username = None;
+        assert_eq!(describe(&anonymous), "A player sent you a friend request.");
+        assert_eq!(describe(&item(8, "brand_new_kind", false)), "You have a new notification.");
+    }
+
+    #[test]
+    fn backoff_starts_at_half_a_second_and_is_capped() {
+        assert_eq!(backoff_ms(0, 1.0), 500.0);
+        assert_eq!(backoff_ms(0, 0.0), 250.0);
+        assert_eq!(backoff_ms(1, 1.0), 1_000.0);
+        assert_eq!(backoff_ms(4, 1.0), 8_000.0);
+        assert_eq!(backoff_ms(30, 1.0), 8_000.0);
+        assert_eq!(backoff_ms(30, 0.0), 4_000.0);
+        assert!(backoff_ms(3, 0.5) > 2_000.0 && backoff_ms(3, 0.5) < 4_000.0);
+    }
+
+    #[test]
+    fn explicit_syncs_stay_inside_the_servers_limit() {
+        assert!(sync_allowed(&[], 100_000.0));
+        assert!(!sync_allowed(&[98_000.0], 100_000.0));
+        assert!(sync_allowed(&[94_000.0], 100_000.0));
+        let busy: Vec<f64> = (0..6).map(|n| 50_000.0 + n as f64 * 6_000.0).collect();
+        assert!(!sync_allowed(&busy, 100_000.0));
+        assert!(sync_allowed(&busy, 111_000.0));
+    }
+}

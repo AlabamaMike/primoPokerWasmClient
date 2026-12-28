@@ -975,3 +975,16 @@
 }
 .pp-game-page .pp-seat-report:hover,
 .pp-game-page .pp-seat-report:focus { color: #fde68a; opacity: 1; }
+
+/* ---- Invitations, app-wide toasts ---- */
+.pp-game-page .pp-invite { padding: 0.1rem 0.55rem; font-size: 0.78rem; }
+/* Space the fixed action bar (`.pp-turn`, with the turn clock in it) takes
+   at the bottom edge while it is the player's turn. App-wide toasts read
+   this to stay clear of it: bottom: calc(1rem + var(--pp-action-bar-clearance, 0px)). */
+:root:has(.pp-game-page) { --pp-action-bar-clearance: 0px; }
+@media (max-width: 1279px) {
+    :root:has(.pp-game-page.acting) { --pp-action-bar-clearance: 14rem; }
+}
+@media (max-width: 640px) {
+    :root:has(.pp-game-page.acting) { --pp-action-bar-clearance: 17.5rem; }
+}

@@ -33,6 +33,9 @@ pub struct PlayerProfileModalProps {
     pub on_close: Callback<()>,
     pub on_action: Callback<SocialAction>,
     pub on_go_to_table: Callback<String>,
+    /// Invite this friend to a table: `(id, name)`.
+    #[prop_or_default]
+    pub on_invite: Callback<(String, String)>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -374,6 +377,16 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
                             classes="lobby-btn ghost report-player">
                             {"Report player"}
                         </Link<AppRoute, SupportQuery>>
+                    }
+                    if matches!(player.relation, Relation::Friend { .. }) {
+                        <button type="button" class="lobby-btn secondary friend-invite"
+                            onclick={{
+                                let callback = props.on_invite.clone();
+                                let friend = (player.id.clone(), player.username.clone());
+                                Callback::from(move |_: MouseEvent| callback.emit(friend.clone()))
+                            }}>
+                            {"Invite to a table"}
+                        </button>
                     }
                     <FriendControls
                         user_id={player.id.clone()}

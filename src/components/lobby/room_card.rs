@@ -19,6 +19,21 @@ pub struct RoomCardProps {
     pub on_remove: Callback<String>,
     pub on_copy_link: Callback<String>,
     pub on_player_select: Callback<String>,
+    /// Friends can be invited here: a listed public table, and the player
+    /// has friends.
+    #[prop_or_default]
+    pub can_invite: bool,
+    #[prop_or_default]
+    pub on_invite: Callback<String>,
+    /// The player asked to be told when a seat opens here.
+    #[prop_or_default]
+    pub watching: bool,
+    /// A watch request for this table is in flight.
+    #[prop_or_default]
+    pub watch_busy: bool,
+    /// `(table id, turn the watch on)`.
+    #[prop_or_default]
+    pub on_watch: Callback<(String, bool)>,
 }
 
 #[function_component(RoomCard)]
@@ -44,6 +59,14 @@ pub fn room_card(props: &RoomCardProps) -> Html {
         let callback = callback.clone();
         let id = room.id.clone();
         Callback::from(move |_: MouseEvent| callback.emit(id.clone()))
+    };
+
+    // Only tables in the public list can be watched.
+    let can_watch = full && !seated && table.listed && !room.is_private;
+    let emit_watch = |on: bool| {
+        let callback = props.on_watch.clone();
+        let id = room.id.clone();
+        Callback::from(move |_: MouseEvent| callback.emit((id.clone(), on)))
     };
 
     let seats_label = format!(
@@ -135,7 +158,11 @@ pub fn room_card(props: &RoomCardProps) -> Html {
             } else if full {
                 <p class="room-note">
                     if table.waiting > 0 { {format!("{} waiting. ", table.waiting)} }
-                    {"Every seat is taken. A seat opens when a player leaves."}
+                    { if props.watching {
+                        "Every seat is taken. You will get a notification when a seat opens (the watch ends after 24 hours). It does not hold the seat for you."
+                    } else {
+                        "Every seat is taken. A seat opens when a player leaves."
+                    } }
                 </p>
             } else if too_expensive {
                 <p class="room-note warning">
@@ -160,6 +187,18 @@ pub fn room_card(props: &RoomCardProps) -> Html {
                     >
                         { if props.leaving { "Leaving…" } else { "Leave seat" } }
                     </button>
+                } else if can_watch && props.watching {
+                    <button type="button" class="lobby-btn secondary watch-btn watching" disabled={props.watch_busy}
+                        aria-pressed="true" onclick={emit_watch(false)}>
+                        { if props.watch_busy { "Cancelling…" } else { "Watching · cancel" } }
+                    </button>
+                } else if can_watch {
+                    <button type="button" class="lobby-btn primary watch-btn" disabled={props.watch_busy}
+                        aria-pressed="false"
+                        title="Get a notification when a seat opens at this table. Lasts up to 24 hours; you can watch 20 tables."
+                        onclick={emit_watch(true)}>
+                        { if props.watch_busy { "Setting…" } else { "Tell me when a seat opens" } }
+                    </button>
                 } else if full {
                     <button type="button" class="lobby-btn primary join-btn" disabled=true>
                         {"Table full"}
@@ -182,6 +221,16 @@ pub fn room_card(props: &RoomCardProps) -> Html {
                 >
                     {"Copy invite"}
                 </button>
+                if props.can_invite && table.listed && !room.is_private {
+                    <button
+                        type="button"
+                        class="lobby-btn ghost invite-friend-btn"
+                        title="Send a friend a notification with a link to this table"
+                        onclick={emit_id(&props.on_invite)}
+                    >
+                        {"Invite a friend"}
+                    </button>
+                }
             </div>
 
             <footer class="room-meta">

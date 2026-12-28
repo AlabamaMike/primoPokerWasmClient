@@ -1,0 +1,348 @@
+/* Notifications: header bell, inbox page, toasts, preferences */
+
+.nt-bell {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    flex: none;
+    width: 2.5rem;
+    height: 2.5rem;
+    margin-left: 0.25rem;
+    border-radius: 999px;
+    color: #d7e2dc;
+    text-decoration: none;
+    transition: background-color var(--transition-fast), color var(--transition-fast);
+}
+
+.nt-bell:hover {
+    color: #ffffff;
+    background: rgba(255, 255, 255, 0.08);
+}
+
+.nt-bell.active {
+    color: var(--accent-gold);
+    background: rgba(255, 193, 7, 0.12);
+}
+
+.nt-bell:focus-visible {
+    outline: 2px solid var(--accent-gold);
+    outline-offset: 2px;
+}
+
+.nt-bell-count {
+    position: absolute;
+    top: 0.1rem;
+    right: -0.05rem;
+    min-width: 1.15rem;
+    height: 1.15rem;
+    padding: 0 0.25rem;
+    border-radius: 999px;
+    background: #dc2626;
+    color: #ffffff;
+    font-size: 0.7rem;
+    font-weight: 700;
+    line-height: 1.15rem;
+    text-align: center;
+    box-shadow: 0 0 0 2px #0f1f17;
+}
+
+/* ---- Inbox page ---- */
+
+.nt-page {
+    width: 100%;
+    max-width: 860px;
+    margin: 0 auto;
+    padding: 2rem 1.5rem 4rem;
+    color: #e2e8f0;
+}
+
+.nt-page h1 {
+    font-family: var(--font-primary);
+    font-size: 2rem;
+    color: #ffffff;
+    margin: 0 0 0.3rem;
+}
+
+.nt-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 1rem;
+    flex-wrap: wrap;
+    margin-bottom: 0.75rem;
+}
+
+.nt-count,
+.nt-status,
+.nt-foot,
+.nt-item-when {
+    color: #94a3b8;
+    font-size: 0.9rem;
+    margin: 0;
+}
+
+.nt-status {
+    margin: 0 0 1rem;
+}
+
+.nt-status.live::before {
+    content: "";
+    display: inline-block;
+    width: 0.55rem;
+    height: 0.55rem;
+    margin-right: 0.45rem;
+    border-radius: 50%;
+    background: #4ade80;
+}
+
+.nt-link,
+.nt-read {
+    font: inherit;
+    font-size: 0.9rem;
+    color: #7dd3fc;
+    background: none;
+    border: 0;
+    padding: 0.25rem 0.1rem;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.nt-link:disabled {
+    opacity: 0.6;
+    cursor: default;
+}
+
+.nt-list {
+    list-style: none;
+    margin: 0 0 1rem;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.nt-item {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 0.75rem 1rem;
+    flex-wrap: wrap;
+    padding: 0.85rem 1rem;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.55);
+    border: 1px solid rgba(148, 163, 184, 0.18);
+}
+
+.nt-item.unread {
+    background: rgba(30, 58, 46, 0.7);
+    border-color: rgba(255, 193, 7, 0.4);
+}
+
+.nt-item-main {
+    flex: 1 1 16rem;
+    min-width: 0;
+}
+
+.nt-item-text {
+    margin: 0 0 0.2rem;
+    color: #f1f5f9;
+    overflow-wrap: anywhere;
+    white-space: pre-wrap;
+}
+
+.nt-item.unread .nt-item-text {
+    font-weight: 600;
+}
+
+.nt-dot {
+    display: inline-block;
+    width: 0.55rem;
+    height: 0.55rem;
+    margin-right: 0.5rem;
+    border-radius: 50%;
+    background: var(--accent-gold);
+}
+
+.nt-item-note {
+    margin: 0.35rem 0 0;
+    color: #fde68a;
+    font-size: 0.9rem;
+}
+
+.nt-item-actions {
+    display: flex;
+    align-items: center;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+}
+
+.nt-item-actions .btn {
+    padding: 0.4rem 0.8rem;
+    font-size: 0.9rem;
+}
+
+.nt-empty {
+    padding: 1.5rem 1rem;
+    border-radius: 10px;
+    background: rgba(15, 23, 42, 0.55);
+    color: #cbd5e1;
+    margin: 0 0 1rem;
+}
+
+.nt-older {
+    display: block;
+    margin: 0 auto 1.25rem;
+}
+
+.nt-foot a {
+    color: #7dd3fc;
+}
+
+/* ---- Toasts ---- */
+
+.nt-toasts {
+    position: fixed;
+    right: 1rem;
+    /* The table's action bar publishes the room it needs while it is the
+       player's turn; toasts sit above it. */
+    bottom: calc(1rem + var(--pp-action-bar-clearance, 0px));
+    z-index: 900;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    width: min(22rem, calc(100vw - 2rem));
+    pointer-events: none;
+}
+
+.nt-toast {
+    pointer-events: auto;
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: 0.65rem 0.6rem 0.65rem 0.85rem;
+    border-radius: 10px;
+    background: #12241b;
+    border: 1px solid rgba(255, 193, 7, 0.55);
+    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+    color: #f1f5f9;
+    font-size: 0.9rem;
+    animation: nt-toast-in 160ms ease-out;
+}
+
+.nt-toast-text {
+    margin: 0;
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.nt-toast-actions {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-end;
+    gap: 0.3rem;
+    flex: none;
+}
+
+.nt-toast-open,
+.nt-toast-close {
+    font: inherit;
+    cursor: pointer;
+    border-radius: 6px;
+}
+
+.nt-toast-open {
+    order: 2;
+    font-size: 0.82rem;
+    font-weight: 600;
+    padding: 0.25rem 0.55rem;
+    color: #1a2e1a;
+    background: var(--accent-gold);
+    border: 0;
+    white-space: nowrap;
+}
+
+.nt-toast-close {
+    order: 1;
+    width: 1.6rem;
+    height: 1.6rem;
+    line-height: 1;
+    font-size: 1.1rem;
+    color: #cbd5e1;
+    background: transparent;
+    border: 1px solid transparent;
+}
+
+.nt-toast-close:hover {
+    color: #ffffff;
+    border-color: rgba(255, 255, 255, 0.3);
+}
+
+@keyframes nt-toast-in {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+    .nt-toast { animation: none; }
+}
+
+/* Nothing pops up over the table while it is the player's turn to act;
+   the item is in the list behind the bell. */
+:root:has(.pp-game-page.acting) .nt-toasts {
+    display: none;
+}
+
+/* ---- Preferences ---- */
+
+.nt-quiet {
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    margin: 0.5rem 0 0.25rem;
+}
+
+.nt-quiet label {
+    font-weight: 600;
+    color: #e2e8f0;
+}
+
+.nt-quiet select {
+    max-width: 22rem;
+    width: 100%;
+    padding: 0.5rem 0.6rem;
+    border-radius: 8px;
+    border: 1px solid rgba(148, 163, 184, 0.4);
+    background: #0f172a;
+    color: #f1f5f9;
+    font: inherit;
+}
+
+@media (max-width: 720px) {
+    .nt-page {
+        padding: 1.25rem 0.9rem 3rem;
+    }
+
+    .nt-page h1 {
+        font-size: 1.6rem;
+    }
+
+    .nt-bell {
+        width: 2.25rem;
+        height: 2.25rem;
+        margin-left: 0;
+    }
+
+    .nt-toasts {
+        right: 0.5rem;
+        bottom: calc(0.5rem + var(--pp-action-bar-clearance, 0px));
+        width: min(20rem, calc(100vw - 1rem));
+    }
+
+    .nt-toast {
+        font-size: 0.85rem;
+        padding: 0.5rem 0.5rem 0.5rem 0.7rem;
+    }
+}

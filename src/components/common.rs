@@ -64,6 +64,7 @@ pub fn header(props: &HeaderProps) -> Html {
                         {nav_link(AppRoute::Hands, "Hands")}
                         {nav_link(AppRoute::Support, "Support")}
                         {nav_link(AppRoute::Profile, "Profile")}
+                        <crate::components::notifications::Bell />
                         <div class="header-user">
                             <Link<AppRoute> to={AppRoute::Profile} classes="header-user-name">
                                 <span class="sr-only">{"Signed in as "}</span>

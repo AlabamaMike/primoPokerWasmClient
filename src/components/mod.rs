@@ -5,6 +5,7 @@ pub mod demo;
 pub mod game;
 pub mod history;
 pub mod lobby;
+pub mod notifications;
 pub mod pages;
 pub mod profile;
 pub mod security;

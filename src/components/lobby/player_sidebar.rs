@@ -26,6 +26,9 @@ pub struct PlayerSidebarProps {
     /// A player the lobby may not know by name yet: `(id, username)`.
     pub on_named_select: Callback<(String, String)>,
     pub on_action: Callback<SocialAction>,
+    /// Invite a friend to a table: `(id, name)`.
+    #[prop_or_default]
+    pub on_invite: Callback<(String, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -161,6 +164,17 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
                         <span class="player-row-detail">{&row.detail}</span>
                     </span>
                 </button>
+                if matches!(row.relation, Relation::Friend { .. }) {
+                    <button type="button" class="lobby-btn ghost small friend-invite"
+                        aria-label={format!("Invite {} to a table", row.name)}
+                        onclick={{
+                            let callback = props.on_invite.clone();
+                            let friend = (row.id.clone(), row.name.clone());
+                            Callback::from(move |_: MouseEvent| callback.emit(friend.clone()))
+                        }}>
+                        {"Invite"}
+                    </button>
+                }
                 <FriendControls
                     user_id={row.id.clone()}
                     username={row.name.clone()}
@@ -221,7 +235,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
         SidebarTab::Friends if server_friends => {
             let friend_detail = |id: &str, online: bool| match seen(id) {
                 Some(player) => seat_detail(player),
-                None if online => "Online · at a table not shown here".to_string(),
+                None if online => "Online".to_string(),
                 None => "Offline".to_string(),
             };
             let incoming: Vec<Row> = social
@@ -430,7 +444,7 @@ pub fn player_sidebar(props: &PlayerSidebarProps) -> Html {
             "This server has no friends list. Favourites are saved in this browser only and nobody is notified."
         }
         (SidebarTab::Friends, _) if social.sent_from_server => {
-            "Friends and requests come from the server. Online means the friend is connected to a table right now."
+            "Friends, requests and who is online update live. Online means signed in with the app open, at a table or not."
         }
         (SidebarTab::Friends, _) => {
             "Friends and requests come from the server. It lists only the requests you receive, so the ones you send are remembered in this browser."

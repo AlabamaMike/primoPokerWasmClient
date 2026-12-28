@@ -1546,6 +1546,127 @@ pub fn copy_to_clipboard(text: &str) -> bool {
 }
 
 // ---------------------------------------------------------------------------
+// Table invites and seat watches (`/api/notifications/invite`, `/watch`)
+// ---------------------------------------------------------------------------
+
+/// Presence changes re-dispatched by the app's notification socket:
+/// a window `CustomEvent` with detail `{playerId, online}`.
+pub const PRESENCE_EVENT: &str = "primo-presence";
+/// Dispatched each time the notification socket (re)connects; presence may
+/// have changed unseen, so friends are read again.
+pub const NOTIFY_RECONNECT_EVENT: &str = "primo-notify-reconnect";
+
+/// A seat watch lasts this long on the server.
+pub const WATCH_HOURS: u32 = 24;
+/// Most tables one player can watch at once.
+pub const WATCH_MAX_TABLES: usize = 20;
+
+/// Invite an accepted friend to a listed public cash table
+/// (`POST /api/notifications/invite {tableId, playerId}`). The friend gets a
+/// notification linking to the table; no seat, chips or password are held or
+/// sent. `Err` carries text for the player: the server refuses with one
+/// message for "not friends / blocked / they turned table alerts off / you
+/// invited them within the last minute", and another for a table that is
+/// not in the public list.
+pub async fn invite_friend(table_id: &str, player_id: &str) -> Result<(), String> {
+    let result: Result<Value, PokerError> = api::post(
+        "/api/notifications/invite",
+        &json!({ "tableId": table_id, "playerId": player_id }),
+        Auth::Bearer,
+    )
+    .await;
+    match result {
+        Ok(_) => Ok(()),
+        Err(error) => {
+            let message = error_text(error);
+            note_rate_limit(&message);
+            Err(match message.as_str() {
+                "Invitation unavailable or already sent" => "The invitation was not sent. You can invite the same friend once a minute (and to the same table once every five minutes); it also fails if you are no longer friends or they have turned table alerts off.".to_string(),
+                "Table unavailable or watch limit reached" => "Only tables in the public list can be shared by invitation. For a private table, copy its invite link instead.".to_string(),
+                _ => message,
+            })
+        }
+    }
+}
+
+/// What the server said about a seat watch.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum WatchAnswer {
+    /// The table is full and the player will be told when a seat opens.
+    Watching,
+    /// The watch is off (cancelled).
+    NotWatching,
+    /// A seat is free right now, so there is nothing to wait for.
+    SeatFree,
+}
+
+/// Start or cancel "tell me when a seat opens" for a full public table
+/// (`POST /api/notifications/watch {tableId, enabled}`).
+pub async fn watch_table(table_id: &str, enabled: bool) -> Result<WatchAnswer, String> {
+    let result: Result<Value, PokerError> = api::post(
+        "/api/notifications/watch",
+        &json!({ "tableId": table_id, "enabled": enabled }),
+        Auth::Bearer,
+    )
+    .await;
+    match result {
+        Ok(answer) => {
+            let flag = |key: &str| answer.get(key).and_then(Value::as_bool).unwrap_or(false);
+            Ok(if flag("available") {
+                WatchAnswer::SeatFree
+            } else if flag("watching") {
+                WatchAnswer::Watching
+            } else {
+                WatchAnswer::NotWatching
+            })
+        }
+        Err(error) => {
+            let message = error_text(error);
+            note_rate_limit(&message);
+            Err(match message.as_str() {
+                // One message for two causes; the server does not say which.
+                "Table unavailable or watch limit reached" => format!(
+                    "The watch was not set: either this table has left the public list, or you are already watching {} tables.",
+                    WATCH_MAX_TABLES
+                ),
+                _ => message,
+            })
+        }
+    }
+}
+
+// The server has no way to read back which tables a player is watching, so
+// this browser remembers what it asked for: table id -> when the watch ends.
+
+const WATCHES_KEY: &str = "primo_poker_seat_watches";
+
+fn watches_key(my_id: &str) -> String {
+    format!("{}:{}", WATCHES_KEY, my_id)
+}
+
+/// Tables this browser set a watch on that has not run out.
+pub fn watched_tables(my_id: &str) -> std::collections::HashMap<String, f64> {
+    let now = js_sys::Date::now();
+    let mut watches = LocalStorage::get::<std::collections::HashMap<String, f64>>(watches_key(my_id))
+        .unwrap_or_default();
+    watches.retain(|_, until| *until > now);
+    watches
+}
+
+/// Record that a watch was set (`on`) or has ended.
+pub fn remember_watch(my_id: &str, table_id: &str, on: bool) -> std::collections::HashMap<String, f64> {
+    let mut watches = watched_tables(my_id);
+    if on {
+        let until = js_sys::Date::now() + f64::from(WATCH_HOURS) * 3_600_000.0;
+        watches.insert(table_id.to_string(), until);
+    } else {
+        watches.remove(table_id);
+    }
+    let _ = LocalStorage::set(watches_key(my_id), &watches);
+    watches
+}
+
+// ---------------------------------------------------------------------------
 // Links to the support pages (`/support/new?kind=&player=&name=`)
 // ---------------------------------------------------------------------------
 

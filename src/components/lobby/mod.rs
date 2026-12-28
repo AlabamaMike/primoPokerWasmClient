@@ -2,6 +2,7 @@
 pub mod controls;
 pub mod create_room_modal;
 pub mod friend_button;
+pub mod invite_dialog;
 pub mod leaderboard;
 pub mod lobby_data;
 pub mod main_lobby;
@@ -12,6 +13,7 @@ pub mod room_card;
 pub mod room_filters;
 
 pub use create_room_modal::*;
+pub use invite_dialog::{InviteFriendsDialog, InviteTable, InviteToTableDialog};
 pub use main_lobby::*;
 pub use player_profile_modal::*;
 pub use player_sidebar::*;
