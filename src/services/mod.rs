@@ -3,6 +3,7 @@ pub mod api;
 pub mod auth_service;
 pub mod history_service;
 pub mod protocol;
+pub mod support_service;
 pub mod table_service;
 pub mod tournament_service;
 pub mod websocket_service;

@@ -5,7 +5,7 @@ use yew_router::prelude::*;
 use super::create::CreateTournamentModal;
 use super::util::{now_ms, payout_summary, start_text, time_ago};
 use crate::components::lobby::controls::focused_element;
-use crate::components::lobby::lobby_data::page_hidden;
+use crate::components::lobby::lobby_data::{note_rate_limit, polls_paused, rate_limit_pause_text};
 use crate::services::auth_service;
 use crate::services::tournament_service::{
     self as tournaments, error_text, Tournament, TournamentPage as Page, TournamentStatus,
@@ -166,7 +166,8 @@ impl Component for TournamentsPage {
             }
             Msg::Tick => {
                 // No requests from a background tab or behind the dialog.
-                if !page_hidden() && !self.show_create {
+                // ...nor while the server has asked for a pause (429).
+                if !polls_paused() && !self.show_create {
                     self.load(ctx, false);
                 }
                 false
@@ -175,7 +176,11 @@ impl Component for TournamentsPage {
                 self.now = now_ms();
                 self.user = auth_service::stored_user();
                 // Only countdowns change from second to second.
-                !self.show_create && self.rows.iter().any(|row| row.starts_at.is_some_and(|at| at > self.now))
+                // Only countdowns change from second to second (a rate-limit
+                // pause counts down too).
+                !self.show_create
+                    && (self.error.is_some()
+                        || self.rows.iter().any(|row| row.starts_at.is_some_and(|at| at > self.now)))
             }
             Msg::Loaded(tab, append, result) => {
                 if tab != self.tab {
@@ -199,7 +204,10 @@ impl Component for TournamentsPage {
                             self.rows = page.tournaments;
                         }
                     }
-                    Err(error) => self.error = Some(error),
+                    Err(error) => {
+                        note_rate_limit(&error);
+                        self.error = Some(error);
+                    }
                 }
                 true
             }
@@ -310,7 +318,11 @@ impl Component for TournamentsPage {
                     if let Some(error) = &self.error {
                         <div class="lobby-notice error inline" role="alert">
                             <span class="lobby-notice-text">
-                                <strong>{"Could not load tournaments. "}</strong>{error}
+                                <strong>{"Could not load tournaments. "}</strong>
+                                { match rate_limit_pause_text() {
+                                    Some(pause) => format!("Too many requests. {}", pause),
+                                    None => error.clone(),
+                                } }
                                 if !self.rows.is_empty() { {" Showing the last list that loaded."} }
                             </span>
                             <button type="button" class="lobby-btn ghost small" disabled={self.loading}

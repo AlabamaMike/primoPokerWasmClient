@@ -1,10 +1,13 @@
 use yew::prelude::*;
+use yew_router::prelude::*;
+
+use crate::types::AppRoute;
 
 use super::controls::{focus_node, focused_element, input_value};
 use super::friend_button::FriendControls;
 use super::lobby_data::{
     self, format_chips, initial, PlayerSeat, PlayerStatistics, ProfileInfo, Relation, SocialAction,
-    NOTE_MAX_CHARS,
+    SupportQuery, NOTE_MAX_CHARS,
 };
 
 /// What the lobby knows about a player before asking the server for their
@@ -363,6 +366,14 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
                             title="They will not be able to send you friend requests or find you in player search">
                             { if *confirm_block { "Confirm block" } else { "Block" } }
                         </button>
+                    }
+                    if !matches!(player.relation, Relation::Me) {
+                        <Link<AppRoute, SupportQuery>
+                            to={AppRoute::SupportNew}
+                            query={Some(SupportQuery::report(&player.id, &player.username))}
+                            classes="lobby-btn ghost report-player">
+                            {"Report player"}
+                        </Link<AppRoute, SupportQuery>>
                     }
                     <FriendControls
                         user_id={player.id.clone()}

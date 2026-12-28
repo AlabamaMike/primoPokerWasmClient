@@ -540,3 +540,32 @@
         row-gap: 0.8rem;
     }
 }
+
+/* Email reminder opt-in under the registration state. */
+.tournaments-page .tournament-reminder {
+    margin-top: 0.9rem;
+    padding-top: 0.8rem;
+    border-top: 1px solid var(--lb-border);
+}
+
+.tournaments-page .tournament-reminder .filter-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.6rem;
+    line-height: 1.4;
+}
+
+.tournaments-page .tournament-reminder .filter-check input {
+    margin-top: 3px;
+    flex: 0 0 auto;
+}
+
+.tournaments-page .tournament-reminder .lobby-hint {
+    margin-top: 0.35rem;
+}
+
+.lobby-page .lobby-notice-link {
+    color: inherit;
+    text-decoration: underline;
+    font-weight: 600;
+}

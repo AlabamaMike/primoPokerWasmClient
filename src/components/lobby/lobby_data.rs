@@ -285,8 +285,15 @@ async fn fetch_listing() -> Result<Option<Vec<LobbyTable>>, PokerError> {
         }
         let listing: Value = match api::get(&path, Auth::None).await {
             Ok(listing) => listing,
-            // The server answered, but not with a listing: an old backend.
-            Err(PokerError::GameError(_)) if page == 0 => {
+            // Asked to slow down: keep the last list and pause the refresh.
+            Err(PokerError::GameError(message)) if note_rate_limit(&message) => {
+                if page == 0 {
+                    return Err(PokerError::GameError(message));
+                }
+                break;
+            }
+            // The server answered that it has no listing: an old backend.
+            Err(PokerError::GameError(message)) if page == 0 && says_not_found(&message) => {
                 LISTING_AVAILABLE.with(|flag| flag.set(false));
                 return Ok(None);
             }
@@ -403,6 +410,11 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
             }
             Err(error) => {
                 let reason = error_text(error);
+                // A rate-limited lookup says nothing about the table.
+                if note_rate_limit(&reason) {
+                    answered = true;
+                    continue;
+                }
                 if !is_listed {
                     stale.push(StaleTable {
                         id: id.clone(),
@@ -1531,6 +1543,103 @@ pub fn copy_to_clipboard(text: &str) -> bool {
         return false;
     };
     write.call1(&clipboard, &JsValue::from_str(text)).is_ok()
+}
+
+// ---------------------------------------------------------------------------
+// Links to the support pages (`/support/new?kind=&player=&name=`)
+// ---------------------------------------------------------------------------
+
+/// Query of the new-case form; the form prefills itself from it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SupportQuery {
+    /// `support`, `report` or `appeal`.
+    pub kind: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub player: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+impl SupportQuery {
+    /// Report another player.
+    pub fn report(player_id: &str, username: &str) -> Self {
+        Self {
+            kind: "report",
+            player: Some(player_id.to_string()),
+            name: Some(username.to_string()),
+        }
+    }
+
+    /// Ask staff for help.
+    pub fn help() -> Self {
+        Self { kind: "support", player: None, name: None }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Rate limits (`429` + `Retry-After`)
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    /// Until when (ms since the epoch) the server asked this player to hold off.
+    static RATE_LIMITED_UNTIL: Cell<f64> = const { Cell::new(0.0) };
+}
+
+/// Wait used when a 429 carried no `Retry-After`.
+const DEFAULT_RATE_LIMIT_WAIT_MS: f64 = 30_000.0;
+
+/// How long the shared client's rate-limit message asks to wait, in
+/// milliseconds; `None` when the message is not a rate-limit one. The client
+/// words a 429 as "Too many requests. Try again in N seconds." (or "in about
+/// N minutes", or "Wait a moment" without a `Retry-After`).
+pub fn rate_limit_wait_ms(message: &str) -> Option<f64> {
+    if !message.starts_with("Too many requests") {
+        return None;
+    }
+    let number = message
+        .split(|character: char| !character.is_ascii_digit())
+        .find(|part| !part.is_empty())
+        .and_then(|digits| digits.parse::<f64>().ok());
+    Some(match number {
+        Some(minutes) if message.contains("minute") => minutes * 60_000.0,
+        Some(seconds) => seconds.max(1.0) * 1_000.0,
+        None => DEFAULT_RATE_LIMIT_WAIT_MS,
+    })
+}
+
+/// Call with every error a list or poll gets back. A rate-limit answer pauses
+/// all background refreshes on the lobby and tournament pages until the
+/// server's `Retry-After` has passed; returns true in that case.
+pub fn note_rate_limit(message: &str) -> bool {
+    match rate_limit_wait_ms(message) {
+        Some(wait) => {
+            let until = js_sys::Date::now() + wait;
+            RATE_LIMITED_UNTIL.with(|cell| cell.set(cell.get().max(until)));
+            true
+        }
+        None => false,
+    }
+}
+
+/// Whole seconds left of a rate-limit pause, if one is running.
+pub fn rate_limit_seconds_left() -> Option<u32> {
+    let left = RATE_LIMITED_UNTIL.with(Cell::get) - js_sys::Date::now();
+    (left > 0.0).then(|| (left / 1_000.0).ceil() as u32)
+}
+
+/// Background refreshes must not run: the tab is hidden or the server asked
+/// for a pause.
+pub fn polls_paused() -> bool {
+    page_hidden() || rate_limit_seconds_left().is_some()
+}
+
+/// "Updates resume in 12 seconds." while a rate-limit pause is running.
+pub fn rate_limit_pause_text() -> Option<String> {
+    rate_limit_seconds_left().map(|seconds| match seconds {
+        1 => "Updates are paused and resume in 1 second.".to_string(),
+        seconds if seconds < 120 => format!("Updates are paused and resume in {} seconds.", seconds),
+        seconds => format!("Updates are paused and resume in about {} minutes.", seconds.div_ceil(60)),
+    })
 }
 
 /// True while the browser tab is in the background.

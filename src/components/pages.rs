@@ -283,11 +283,30 @@ pub fn help_page() -> Html {
             </section>
 
             <section>
+                <h2 id="support">{"Support, reports and appeals"}</h2>
+                <ul>
+                    <li>{"\"Support\" at the top of the page lists your cases. Use New case to ask for help, report another player or appeal a decision. Staff answer in the case; you can reply there, and reopen a case after it was resolved."}</li>
+                    <li>{"A report needs the player it is about: start it from that player's profile, or from the table. The player is not told who reported them. You can open up to 10 cases in 24 hours."}</li>
+                    <li>{"If your account is suspended or banned you cannot sign in. Use \"Send an appeal\" on the sign-in page instead: it asks for your username and password with the appeal, signs nobody in and does not store the password. Keep the appeal reference it shows; you need it to read the answer later."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2 id="security">{"Account security and email"}</h2>
+                <ul>
+                    <li>{"Your profile lists where you are signed in. You can sign out one session, all the others, or everywhere. The server only records when a session started, not which device it is on."}</li>
+                    <li>{"A recovery key lets you set a new password without email. It is shown once when you issue it, replaces any earlier key, and stops working once it is used or the password is reset. Store it offline."}</li>
+                    <li>{"Verify your email address on the profile to receive password reset codes by email. Codes work for 15 minutes, and a new one can be requested after a minute."}</li>
+                    <li>{"Forgot your password? From the sign-in page, ask for a reset code (sent only to a verified address) or use your recovery key. A new password needs 8 to 128 characters with an upper-case letter, a lower-case letter, a digit and a punctuation mark. Resetting signs out every device and cancels the recovery key, so issue a new one afterwards."}</li>
+                    <li>{"Two optional emails can be turned on in your profile once the address is verified: a note when staff reply to a case, and a reminder before a scheduled tournament you entered. Both are off by default."}</li>
+                </ul>
+            </section>
+
+            <section>
                 <h2>{"Current limitations"}</h2>
                 <ul>
                     <li>{"A buy-in is taken out of your bankroll when you sit down and your stack is returned to it when you leave. Older servers keep the two separate."}</li>
                     <li>{"If staff suspend or ban an account it is signed out everywhere and its tables close for it. The server then refuses sign-in exactly as it does for a wrong password, and does not say which restriction applies or when a suspension ends, so neither can this page. A muted player can still play; only their chat messages are refused."}</li>
-                    <li>{"There is no password reset yet."}</li>
                 </ul>
             </section>
 

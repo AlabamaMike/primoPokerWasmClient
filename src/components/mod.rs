@@ -7,6 +7,8 @@ pub mod history;
 pub mod lobby;
 pub mod pages;
 pub mod profile;
+pub mod security;
+pub mod support;
 pub mod tournaments;
 
 pub use common::{Footer, Header};

@@ -44,6 +44,8 @@ enum NoticeKind {
 struct Notice {
     kind: NoticeKind,
     text: String,
+    /// The player cannot fix this themselves: offer the support form.
+    support: bool,
 }
 
 pub struct LobbyPage {
@@ -222,7 +224,7 @@ impl Component for LobbyPage {
                 // the player is typing in.
                 if self.user.is_some()
                     && !self.refreshing
-                    && !lobby_data::page_hidden()
+                    && !lobby_data::polls_paused()
                     && !self.show_create_room_modal
                     && self.private_join.is_none()
                 {
@@ -249,7 +251,8 @@ impl Component for LobbyPage {
             LobbyMsg::LobbyLoadFailed(error) => {
                 self.refreshing = false;
                 self.loaded = true;
-                self.server_online = Some(false);
+                // A 429 is an answer: the server is there, and asked us to wait.
+                self.server_online = Some(lobby_data::note_rate_limit(&error));
                 self.load_error = Some(error);
                 true
             }
@@ -426,6 +429,12 @@ impl Component for LobbyPage {
                     }
                     Err(error) => {
                         self.notify(NoticeKind::Error, &format!("Could not leave {}: {}", name, error));
+                        // Chips may be stuck at the table; staff can release them.
+                        if !lobby_data::note_rate_limit(&error) {
+                            if let Some(notice) = self.notice.as_mut() {
+                                notice.support = true;
+                            }
+                        }
                     }
                 }
                 self.fetch_lobby(ctx);
@@ -510,8 +519,11 @@ impl Component for LobbyPage {
                     }
                     // No friends API: browser-only favourites stand in.
                     Ok(None) => self.social.server = Some(false),
-                    // Keep what is shown; the next refresh tries again.
-                    Err(_) => {}
+                    // Keep what is shown; the next refresh tries again (after
+                    // the server's Retry-After, when it asked for one).
+                    Err(error) => {
+                        lobby_data::note_rate_limit(&error);
+                    }
                 }
                 true
             }
@@ -741,7 +753,19 @@ impl Component for LobbyPage {
                         })}
                         role={ if notice.kind == NoticeKind::Error { "alert" } else { "status" } }
                     >
-                        <span class="lobby-notice-text">{&notice.text}</span>
+                        <span class="lobby-notice-text">
+                            {&notice.text}
+                            if notice.support {
+                                {" If it keeps failing, "}
+                                <Link<AppRoute, lobby_data::SupportQuery>
+                                    to={AppRoute::SupportNew}
+                                    query={Some(lobby_data::SupportQuery::help())}
+                                    classes="lobby-notice-link contact-support">
+                                    {"contact support"}
+                                </Link<AppRoute, lobby_data::SupportQuery>>
+                                {"."}
+                            }
+                        </span>
                         <button type="button" class="lobby-notice-close" aria-label="Dismiss"
                             onclick={link.callback(|_: MouseEvent| LobbyMsg::DismissNotice)}>{"×"}</button>
                     </div>
@@ -832,7 +856,11 @@ impl Component for LobbyPage {
                                         if !self.tables.is_empty() {
                                             {" Showing the last list that loaded."}
                                         }
-                                        {format!(" Trying again every {} seconds.", REFRESH_INTERVAL_MS / 1000)}
+                                        { if lobby_data::rate_limit_wait_ms(error).is_some() {
+                                            " Updates are paused until then.".to_string()
+                                        } else {
+                                            format!(" Trying again every {} seconds.", REFRESH_INTERVAL_MS / 1000)
+                                        } }
                                     </span>
                                     <button type="button" class="lobby-btn ghost small" disabled={self.refreshing}
                                         onclick={link.callback(|_: MouseEvent| LobbyMsg::RefreshRooms { manual: true })}>
@@ -962,6 +990,7 @@ impl LobbyPage {
         self.notice = Some(Notice {
             kind,
             text: text.to_string(),
+            support: false,
         });
     }
 
@@ -1001,7 +1030,9 @@ impl LobbyPage {
             match auth_service::refresh_stored_user().await {
                 Ok(user) => link.send_message(LobbyMsg::UserRefreshed(user)),
                 Err(PokerError::AuthenticationError(_)) => link.send_message(LobbyMsg::SessionExpired),
-                Err(_) => {}
+                Err(error) => {
+                    lobby_data::note_rate_limit(&error_text(error));
+                }
             }
         });
     }

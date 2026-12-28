@@ -59,6 +59,90 @@ pub fn validate_password(password: &str) -> Result<(), String> {
     }
 }
 
+pub const STRONG_PASSWORD_MIN: usize = 8;
+pub const STRONG_PASSWORD_MAX: usize = 128;
+/// The characters the server counts as punctuation in a new password.
+pub const PASSWORD_PUNCTUATION: &str = "!@#$%^&*(),.?\":{}|<>";
+/// Fragments the server refuses anywhere in a new password (any case).
+const WEAK_FRAGMENTS: [&str; 4] = ["password", "12345678", "qwerty", "admin"];
+pub const STRONG_PASSWORD_HINT: &str =
+    "8 to 128 characters with an upper-case letter, a lower-case letter, a digit and one of ! @ # $ % ^ & * ( ) , . ? \" : { } | < >";
+
+/// The rule for a password set by a reset (stricter than registration):
+/// 8-128 characters, an upper- and a lower-case ASCII letter, a digit, one
+/// of the listed punctuation characters, and none of a few common words.
+pub fn validate_strong_password(password: &str) -> Result<(), String> {
+    let length = password.chars().count();
+    let mut missing = Vec::new();
+    if !password.chars().any(|c| c.is_ascii_uppercase()) {
+        missing.push("an upper-case letter");
+    }
+    if !password.chars().any(|c| c.is_ascii_lowercase()) {
+        missing.push("a lower-case letter");
+    }
+    if !password.chars().any(|c| c.is_ascii_digit()) {
+        missing.push("a digit");
+    }
+    if !password.chars().any(|c| PASSWORD_PUNCTUATION.contains(c)) {
+        missing.push("one of ! @ # $ % ^ & * ( ) , . ? \" : { } | < >");
+    }
+    let lowered = password.to_lowercase();
+    if password.is_empty() {
+        Err("Enter a new password".to_string())
+    } else if length < STRONG_PASSWORD_MIN {
+        Err(format!("Password must be at least {} characters", STRONG_PASSWORD_MIN))
+    } else if length > STRONG_PASSWORD_MAX {
+        Err(format!("Password must be {} characters or fewer", STRONG_PASSWORD_MAX))
+    } else if !missing.is_empty() {
+        Err(format!("Password needs {}", missing.join(", ")))
+    } else if let Some(weak) = WEAK_FRAGMENTS.iter().find(|weak| lowered.contains(**weak)) {
+        Err(format!("Password is too common: it contains \"{}\"", weak))
+    } else {
+        Ok(())
+    }
+}
+
+/// An emailed code or an offline recovery key: 48 hexadecimal characters.
+/// Returns it trimmed and lower-cased, as the server expects.
+pub fn parse_security_code(code: &str) -> Result<String, String> {
+    let code: String = code.chars().filter(|c| !c.is_whitespace()).collect::<String>().to_lowercase();
+    if code.is_empty() {
+        Err("Enter the code".to_string())
+    } else if code.len() != 48 || !code.chars().all(|c| c.is_ascii_hexdigit()) {
+        Err("The code is 48 characters long and uses only 0-9 and a-f. Paste it exactly as you received it".to_string())
+    } else {
+        Ok(code)
+    }
+}
+
+pub const CASE_SUBJECT_MIN: usize = 3;
+pub const CASE_SUBJECT_MAX: usize = 120;
+pub const CASE_MESSAGE_MAX: usize = 2000;
+
+pub fn validate_case_subject(subject: &str) -> Result<(), String> {
+    let length = subject.trim().chars().count();
+    if length == 0 {
+        Err("Enter a subject".to_string())
+    } else if length < CASE_SUBJECT_MIN {
+        Err(format!("The subject needs at least {} characters", CASE_SUBJECT_MIN))
+    } else if length > CASE_SUBJECT_MAX {
+        Err(format!("The subject can be at most {} characters", CASE_SUBJECT_MAX))
+    } else {
+        Ok(())
+    }
+}
+
+pub fn validate_case_message(message: &str) -> Result<(), String> {
+    let length = message.trim().chars().count();
+    if length == 0 {
+        Err("Write a message".to_string())
+    } else if length > CASE_MESSAGE_MAX {
+        Err(format!("The message can be at most {} characters", crate::utils::format::chips(CASE_MESSAGE_MAX as i64)))
+    } else {
+        Ok(())
+    }
+}
+
 /// Display name kept only in this browser (backends without profiles).
 pub fn validate_display_name(name: &str) -> Result<(), String> {
     if name.trim().chars().count() > DISPLAY_NAME_MAX {
@@ -235,6 +319,45 @@ mod tests {
         assert!(validate_avatar_url("ftp://example.com/a.png").is_err());
         assert!(validate_avatar_url("https://").is_err());
         assert!(validate_avatar_url("example.com/a.png").is_err());
+    }
+
+    #[test]
+    fn strong_password_follows_the_reset_rule() {
+        assert!(validate_strong_password("Str0ng!pass9").is_ok());
+        assert!(validate_strong_password("").is_err());
+        assert!(validate_strong_password("Sh0rt!a").unwrap_err().contains("at least 8"));
+        assert!(validate_strong_password("alllower1!").unwrap_err().contains("upper-case"));
+        assert!(validate_strong_password("ALLUPPER1!").unwrap_err().contains("lower-case"));
+        assert!(validate_strong_password("NoDigits!!").unwrap_err().contains("a digit"));
+        // '-' and '_' are not in the server's punctuation set.
+        assert!(validate_strong_password("NoPunct-_12").unwrap_err().contains("one of"));
+        assert!(validate_strong_password("MyPassword1!").unwrap_err().contains("too common"));
+        assert!(validate_strong_password("Xqwerty12!").unwrap_err().contains("qwerty"));
+        let long = format!("Aa1!{}", "x".repeat(124));
+        assert!(validate_strong_password(&long).is_ok());
+        assert!(validate_strong_password(&format!("{}x", long)).unwrap_err().contains("128"));
+    }
+
+    #[test]
+    fn security_codes_are_48_hex_characters() {
+        let code = "0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(parse_security_code(code).as_deref(), Ok(code));
+        assert_eq!(parse_security_code(&format!("  {}\n", code.to_uppercase())).as_deref(), Ok(code));
+        assert!(parse_security_code("").is_err());
+        assert!(parse_security_code("123456").is_err());
+        assert!(parse_security_code(&code.replace('a', "g")).is_err());
+    }
+
+    #[test]
+    fn case_text_limits() {
+        assert!(validate_case_subject("ab").is_err());
+        assert!(validate_case_subject("  ab  ").is_err());
+        assert!(validate_case_subject("abc").is_ok());
+        assert!(validate_case_subject(&"s".repeat(120)).is_ok());
+        assert!(validate_case_subject(&"s".repeat(121)).is_err());
+        assert!(validate_case_message("  ").is_err());
+        assert!(validate_case_message(&"m".repeat(2000)).is_ok());
+        assert!(validate_case_message(&"m".repeat(2001)).is_err());
     }
 
     #[test]

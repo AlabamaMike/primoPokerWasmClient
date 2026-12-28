@@ -41,11 +41,11 @@ pub const SESSION_EXPIRED_NOTICE: &str = "Your session has expired. Please sign 
 // suspension ends, so neither can the client.
 
 /// Shown on the login page when the server ended a session that had not run out.
-pub const SESSION_REVOKED_NOTICE: &str = "The server ended your session before it ran out. That is what happens when staff suspend or ban an account. Try signing in again: if the correct password is refused, the account is restricted. A suspension lifts on its own when it ends.";
+pub const SESSION_REVOKED_NOTICE: &str = "The server ended this session before it ran out. That happens when the session is signed out from another device, when the password is reset, and when staff suspend or ban the account. Sign in again. If the correct password is refused, the account is restricted and you can send an appeal below.";
 /// Shown on the login page after a table socket was closed as restricted.
-pub const ACCOUNT_RESTRICTED_NOTICE: &str = "Your account has been suspended or banned by staff, and you have been signed out. A suspension lifts on its own when it ends; the server does not say when.";
+pub const ACCOUNT_RESTRICTED_NOTICE: &str = "Your account has been suspended or banned by staff, and you have been signed out. A suspension lifts on its own when it ends; the server does not say when. You can send an appeal below.";
 /// Shown when sign-in is refused right after the server ended the session.
-pub const RESTRICTED_SIGN_IN_MESSAGE: &str = "Sign-in refused. Check the password first. This account was just signed out by the server, which is what a suspension or ban does, and the server answers a restricted account exactly like a wrong password. It does not say when a suspension ends.";
+pub const RESTRICTED_SIGN_IN_MESSAGE: &str = "Sign-in refused. Check the password first. This account was just signed out by the server, and the server answers a suspended or banned account exactly like a wrong password. If the password is right, send an appeal.";
 /// WebSocket close code the table uses for a restricted account.
 pub const RESTRICTED_CLOSE_CODE: u16 = 4003;
 /// Username whose session the server ended (kept for this tab).
@@ -204,6 +204,17 @@ fn end_session_with(notice: &str) {
     clear_session();
 }
 
+/// A table socket was closed with code 4003. The reason tells a restricted
+/// account ("Account restricted") from a session that was revoked, for
+/// example from the security settings on another device ("Session expired").
+pub fn socket_refused(reason: &str) {
+    if reason.eq_ignore_ascii_case("session expired") {
+        end_session_with(SESSION_REVOKED_NOTICE);
+    } else {
+        account_restricted();
+    }
+}
+
 /// A table socket was closed with `RESTRICTED_CLOSE_CODE`: the signed-in
 /// player has been suspended or banned. Signs out; the shell then shows the
 /// login page with the reason.
@@ -260,6 +271,11 @@ fn refresh_refusal_is_revocation(status: u16, message: Option<&str>, refresh_tok
     status == 401
         && message.is_some_and(|message| message.eq_ignore_ascii_case("Session expired"))
         && jwt_expiry_ms(refresh_token).is_none_or(|expiry| expiry > now_ms + 5_000.0)
+}
+
+/// Leave a one-shot note for the login page (see `take_notice`).
+pub fn leave_notice(text: &str) {
+    let _ = SessionStorage::set(NOTICE_KEY, text);
 }
 
 /// Take the one-shot login notice, if any.
@@ -351,7 +367,11 @@ async fn request<B: Serialize, T: DeserializeOwned>(
     let succeeded = (200..300).contains(&status)
         && value.get("success").and_then(Value::as_bool).unwrap_or(true);
     if !succeeded {
-        let message = if status == 429 {
+        let stated = error_message(&value);
+        // A 429 is normally a cooldown. The daily cap on new support cases
+        // is a 429 too, but waiting a moment does not help there, so its
+        // own message is kept.
+        let message = if status == 429 && !stated.as_deref().is_some_and(is_daily_limit) {
             rate_limit_message(retry_after)
         } else {
             error_message(&value)
@@ -531,6 +551,11 @@ pub fn rate_limit_message(retry_after_seconds: Option<u32>) -> String {
     }
 }
 
+/// A 429 that is a daily allowance rather than a short cooldown.
+fn is_daily_limit(message: &str) -> bool {
+    message.to_ascii_lowercase().contains("daily")
+}
+
 /// Whether an error is the rate-limit message above.
 pub fn is_rate_limited(error: &PokerError) -> bool {
     matches!(error, PokerError::GameError(message) if message.starts_with("Too many requests"))
@@ -622,6 +647,12 @@ mod tests {
         assert!(!refresh_refusal_is_revocation(401, Some("\"exp\" claim timestamp check failed"), token, before));
         assert!(!refresh_refusal_is_revocation(500, Some("Session expired"), token, before));
         assert!(!refresh_refusal_is_revocation(401, None, token, before));
+    }
+
+    #[test]
+    fn daily_limits_are_not_cooldowns() {
+        assert!(super::is_daily_limit("Daily case limit reached"));
+        assert!(!super::is_daily_limit("Too many sign-in attempts"));
     }
 
     #[test]

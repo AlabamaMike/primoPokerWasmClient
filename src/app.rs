@@ -75,6 +75,13 @@ fn remember_return_path() {
     }
     if let Some(location) = web_sys::window().map(|window| window.location()) {
         if let Ok(path) = location.pathname() {
+            // A link to the new-case form carries its details in the query,
+            // which the route cannot hold through the sign-in redirect.
+            if path == "/support/new" {
+                if let Ok(query) = location.search() {
+                    let _ = SessionStorage::set(crate::components::support::RETURN_QUERY_KEY, query);
+                }
+            }
             let _ = SessionStorage::set(RETURN_TO_KEY, path);
         }
     }
@@ -94,6 +101,9 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Tournament { .. }
                     | AppRoute::Hands
                     | AppRoute::Hand { .. }
+                    | AppRoute::Support
+                    | AppRoute::SupportNew
+                    | AppRoute::SupportCase { .. }
             )
         })
         .unwrap_or(AppRoute::Lobby)
@@ -243,6 +253,9 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Tournament { .. }
             | AppRoute::Hands
             | AppRoute::Hand { .. }
+            | AppRoute::Support
+            | AppRoute::SupportNew
+            | AppRoute::SupportCase { .. }
     );
     if needs_session && !signed_in {
         remember_return_path();
@@ -265,6 +278,12 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Hands => html! { <crate::components::history::HandsPage /> },
         AppRoute::Hand { game_id } => html! { <crate::components::history::HandDetailPage {game_id} /> },
         AppRoute::Profile => html! { <crate::components::profile::ProfilePage /> },
+        AppRoute::Support => html! { <crate::components::support::SupportPage /> },
+        AppRoute::SupportNew => html! { <crate::components::support::SupportNewPage /> },
+        AppRoute::SupportCase { id } => html! { <crate::components::support::SupportCasePage {id} /> },
+        AppRoute::Appeal => html! { <crate::components::support::AppealPage /> },
+        AppRoute::ForgotPassword => html! { <crate::components::support::ForgotPasswordPage /> },
+        AppRoute::ResetPassword => html! { <crate::components::support::ResetPasswordPage /> },
         AppRoute::Rules => html! { <crate::components::pages::RulesPage /> },
         AppRoute::Help => html! { <crate::components::pages::HelpPage /> },
         AppRoute::Demo => html! { <crate::components::demo::ComponentDemo /> },
