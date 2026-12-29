@@ -505,6 +505,12 @@
 }
 
 /* Guide refresh: list filter, opponents, older-record notes */
+.hh-filter-bar {
+    display: flex;
+    flex-wrap: wrap;
+    column-gap: 1.5rem;
+}
+
 .hh-filters {
     display: flex;
     flex-wrap: wrap;

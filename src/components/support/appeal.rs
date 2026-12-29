@@ -33,9 +33,12 @@ fn remembered() -> Option<Remembered> {
 
 fn failure_text(error: &PokerError) -> String {
     if support_service::is_refused_login(error) {
-        "The username or password was not accepted. Use your username here, not your email address.".to_string()
+        "The username (or email) or the password was not accepted.".to_string()
     } else if support_service::is_daily_limit(error) {
-        "This account has opened 10 cases in the last 24 hours, which is the limit. Reply on the appeal you already sent, or try again tomorrow.".to_string()
+        format!(
+            "This account has opened 10 cases in the last 24 hours, which is the limit. Reply on the appeal you already sent, or try again {}.",
+            api::retry_after_seconds(error).map(support_service::wait_text).unwrap_or_else(|| "tomorrow".to_string())
+        )
     } else {
         match describe(error).as_str() {
             "Invalid case" => "The server did not accept this appeal. Check the subject and message.".to_string(),
@@ -98,9 +101,7 @@ pub fn appeal_page() -> Html {
             }
             let mut found = std::collections::HashMap::new();
             if username.trim().is_empty() {
-                found.insert("appeal-username", "Enter your username".to_string());
-            } else if username.contains('@') {
-                found.insert("appeal-username", "Use your username here, not your email address".to_string());
+                found.insert("appeal-username", "Enter your username or email".to_string());
             }
             if password.is_empty() {
                 found.insert("appeal-password", "Enter your password".to_string());
@@ -311,9 +312,9 @@ pub fn appeal_page() -> Html {
                 <form class="sp-form" onsubmit={on_submit} novalidate=true>
                     <FormField
                         id="appeal-username"
-                        label="Username"
+                        label="Username or email"
                         autocomplete="username"
-                        hint={"Your username, not your email address.".to_string()}
+                        hint={"The username or the email address of the restricted account.".to_string()}
                         value={(*username).clone()}
                         on_input={field(username.clone(), "appeal-username")}
                         error={errors.get("appeal-username").cloned()}

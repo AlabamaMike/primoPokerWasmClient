@@ -503,6 +503,34 @@ const IGNORED_TYPES: &[&str] = &[
     "state_sync_response",
 ];
 
+/// When a staff mute of our chat ends (`CHAT_MUTED`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum MuteEnd {
+    /// An older server: "Chat muted" with no code and no expiry.
+    Unknown,
+    /// `expiresAt: null`: until the staff lift it.
+    Indefinite,
+    /// `expiresAt`, Unix milliseconds.
+    At(f64),
+}
+
+/// Why the table did not deliver our chat message (`error.payload.code`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ChatRefusal {
+    /// `CHAT_FILTERED`: the content was rejected (a link, abuse).
+    Filtered,
+    /// `CHAT_RATE_LIMITED`: more than five in ten seconds on this socket;
+    /// `retryAfter` seconds until the window ends.
+    RateLimited { retry_after: Option<u64> },
+    /// `CHAT_MUTED`: a staff mute.
+    Muted(MuteEnd),
+    /// `SPECTATOR_CHAT_DISABLED`: we have no seat and a hand (or the
+    /// tournament) is running.
+    SpectatorsOff,
+    /// "Chat blocked" without a code (older servers): filter or rate limit.
+    Blocked,
+}
+
 /// Messages pushed by the table over the WebSocket.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TableEvent {
@@ -575,6 +603,29 @@ pub enum TableEvent {
     /// The server announced how a hand ended (see `HandResultDto`).
     HandResult(HandResultDto),
     Error(String),
+    /// Our chat message was not delivered.
+    ChatRefused(ChatRefusal),
+    /// This is a fifth connection for one player (`CONNECTION_LIMIT`); the
+    /// table closes it with 4008 next. Seconds to wait before trying again.
+    ConnectionLimit { retry_after: Option<u64> },
+    /// `spectate_table` named a table the event does not have
+    /// (`INVALID_TABLE_NUMBER`); the socket stays where it was.
+    UnknownBoard,
+    /// Reply to `spectate_table`: the state of the table now followed.
+    SpectatorJoined {
+        players: Vec<PlayerDto>,
+        game: Option<GameStateDto>,
+        tourney: TourneyInfo,
+    },
+    /// We were moved to another tournament table (`tournament_moved`).
+    TournamentMoved { from_table: Option<u32>, to_table: u32 },
+    /// A player is out of the tournament (`tournament_eliminated`; the
+    /// server sends it to that player's own sockets only).
+    TournamentEliminated { player_id: String, place: u32, prize: i64 },
+    /// The account was suspended or banned (`account_restricted`); the
+    /// table closes the socket with 4003 "Account restricted" next.
+    /// `kind` is "ban" or "suspension"; `expires_at` Unix milliseconds.
+    AccountRestricted { kind: String, expires_at: Option<f64> },
     /// The socket closed (code, reason).
     Closed(u16, String),
     Other(String),
@@ -684,7 +735,51 @@ impl TableEvent {
             "error" if payload.get("code").and_then(Value::as_str) == Some("RESYNC_REQUIRED") => {
                 TableEvent::ResyncRequired
             }
-            "error" => TableEvent::Error(text_field("error")),
+            "error" => Self::parse_error(&payload),
+            "spectator_joined" => {
+                let Some(table) = payload.get("tableState") else {
+                    log_unhandled(&kind, &payload);
+                    return Some(TableEvent::Other(kind));
+                };
+                TableEvent::SpectatorJoined {
+                    tourney: TourneyInfo::from_state(table),
+                    players: serde_json::from_value(table.get("players").cloned().unwrap_or(Value::Null))
+                        .unwrap_or_default(),
+                    game: table
+                        .get("gameState")
+                        .cloned()
+                        .and_then(|game| serde_json::from_value(game).ok()),
+                }
+            }
+            "tournament_moved" => match whole_number(&payload, "toTable") {
+                Some(to_table) => TableEvent::TournamentMoved {
+                    from_table: whole_number(&payload, "fromTable"),
+                    to_table,
+                },
+                None => {
+                    log_unhandled(&kind, &payload);
+                    TableEvent::Other(kind)
+                }
+            },
+            "tournament_eliminated" => match whole_number(&payload, "place") {
+                Some(place) if !text_field("playerId").is_empty() => TableEvent::TournamentEliminated {
+                    player_id: text_field("playerId"),
+                    place,
+                    prize: number_field("prize").unwrap_or(0),
+                },
+                _ => {
+                    log_unhandled(&kind, &payload);
+                    TableEvent::Other(kind)
+                }
+            },
+            "account_restricted" => TableEvent::AccountRestricted {
+                kind: payload
+                    .pointer("/restriction/type")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_ascii_lowercase(),
+                expires_at: payload.pointer("/restriction/expiresAt").and_then(Value::as_f64),
+            },
             _ if HandResultDto::is_result_type(&kind) => {
                 let result = HandResultDto::from_payload(&payload);
                 if result.is_empty() {
@@ -704,6 +799,36 @@ impl TableEvent {
     }
 }
 
+impl TableEvent {
+    /// An `error` frame. Newer servers say what kind in `payload.code`;
+    /// the text in `payload.error` is the fallback for older ones.
+    fn parse_error(payload: &Value) -> TableEvent {
+        let text = payload.get("error").and_then(Value::as_str).unwrap_or_default();
+        let retry_after = payload.get("retryAfter").and_then(Value::as_f64).map(|seconds| seconds.max(0.0).ceil() as u64);
+        match payload.get("code").and_then(Value::as_str).unwrap_or_default() {
+            "CHAT_FILTERED" => TableEvent::ChatRefused(ChatRefusal::Filtered),
+            "CHAT_RATE_LIMITED" => TableEvent::ChatRefused(ChatRefusal::RateLimited { retry_after }),
+            "CHAT_MUTED" => TableEvent::ChatRefused(ChatRefusal::Muted(
+                match payload.get("expiresAt").and_then(Value::as_f64) {
+                    Some(at) => MuteEnd::At(at),
+                    None => MuteEnd::Indefinite,
+                },
+            )),
+            "SPECTATOR_CHAT_DISABLED" => TableEvent::ChatRefused(ChatRefusal::SpectatorsOff),
+            "CONNECTION_LIMIT" => TableEvent::ConnectionLimit { retry_after },
+            "INVALID_TABLE_NUMBER" => TableEvent::UnknownBoard,
+            _ if text.eq_ignore_ascii_case("chat muted") => TableEvent::ChatRefused(ChatRefusal::Muted(MuteEnd::Unknown)),
+            _ if text.eq_ignore_ascii_case("chat blocked") => TableEvent::ChatRefused(ChatRefusal::Blocked),
+            _ => TableEvent::Error(text.to_string()),
+        }
+    }
+}
+
+/// A whole number of at least one (a table number, a place).
+fn whole_number(payload: &Value, key: &str) -> Option<u32> {
+    payload.get(key).and_then(Value::as_f64).filter(|n| *n >= 1.0 && n.fract() == 0.0).map(|n| n as u32)
+}
+
 /// Note a message type this client does not understand in the browser console
 /// (debug level), so new server messages are easy to spot.
 fn log_unhandled(kind: &str, payload: &Value) {
@@ -720,4 +845,119 @@ pub fn frame(kind: &str, payload: Value) -> String {
         "timestamp": js_sys::Date::now() as u64,
     })
     .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn event(text: &str) -> TableEvent {
+        TableEvent::parse_frame(text).1.expect("an event")
+    }
+
+    #[test]
+    fn chat_refusals_are_told_apart_by_code() {
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"Chat blocked","code":"CHAT_FILTERED","stateVersion":3}}"#),
+            TableEvent::ChatRefused(ChatRefusal::Filtered)
+        );
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"Chat blocked","code":"CHAT_RATE_LIMITED","retryAfter":9}}"#),
+            TableEvent::ChatRefused(ChatRefusal::RateLimited { retry_after: Some(9) })
+        );
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"Chat blocked","code":"SPECTATOR_CHAT_DISABLED"}}"#),
+            TableEvent::ChatRefused(ChatRefusal::SpectatorsOff)
+        );
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"Chat muted","code":"CHAT_MUTED","expiresAt":1800000000000}}"#),
+            TableEvent::ChatRefused(ChatRefusal::Muted(MuteEnd::At(1_800_000_000_000.0)))
+        );
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"Chat muted","code":"CHAT_MUTED","expiresAt":null}}"#),
+            TableEvent::ChatRefused(ChatRefusal::Muted(MuteEnd::Indefinite))
+        );
+    }
+
+    #[test]
+    fn uncoded_chat_errors_fall_back_to_the_text() {
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"Chat muted"}}"#),
+            TableEvent::ChatRefused(ChatRefusal::Muted(MuteEnd::Unknown))
+        );
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"chat blocked"}}"#),
+            TableEvent::ChatRefused(ChatRefusal::Blocked)
+        );
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"Not your turn"}}"#),
+            TableEvent::Error("Not your turn".to_string())
+        );
+        // An unknown code keeps the server's words.
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"Stand up first","code":"SOMETHING_NEW"}}"#),
+            TableEvent::Error("Stand up first".to_string())
+        );
+    }
+
+    #[test]
+    fn connection_limit_board_and_resync_codes() {
+        let text = r#"{"type":"error","payload":{"error":"Too many connections for this seat","code":"CONNECTION_LIMIT","retryAfter":10,"stateVersion":28}}"#;
+        assert_eq!(
+            TableEvent::parse_frame(text),
+            (Some(28), Some(TableEvent::ConnectionLimit { retry_after: Some(10) }))
+        );
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"Unknown board","code":"INVALID_TABLE_NUMBER"}}"#),
+            TableEvent::UnknownBoard
+        );
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"error":"Stale action","code":"RESYNC_REQUIRED","stateVersion":14}}"#),
+            TableEvent::ResyncRequired
+        );
+    }
+
+    #[test]
+    fn tournament_move_and_elimination_frames() {
+        assert_eq!(
+            event(r#"{"type":"tournament_moved","payload":{"eventId":"e","round":3,"fromTable":3,"toTable":1,"stateVersion":113}}"#),
+            TableEvent::TournamentMoved { from_table: Some(3), to_table: 1 }
+        );
+        assert_eq!(
+            event(r#"{"type":"tournament_eliminated","payload":{"eventId":"e","round":4,"tableNumber":1,"playerId":"p7","place":3,"prize":140,"stateVersion":151}}"#),
+            TableEvent::TournamentEliminated { player_id: "p7".to_string(), place: 3, prize: 140 }
+        );
+    }
+
+    #[test]
+    fn account_restricted_carries_type_and_expiry() {
+        assert_eq!(
+            event(r#"{"type":"account_restricted","payload":{"code":"ACCOUNT_RESTRICTED","appealPath":"/api/account/appeal","restriction":{"type":"suspension","expiresAt":1800000000000}}}"#),
+            TableEvent::AccountRestricted { kind: "suspension".to_string(), expires_at: Some(1_800_000_000_000.0) }
+        );
+        assert_eq!(
+            event(r#"{"type":"account_restricted","payload":{"code":"ACCOUNT_RESTRICTED","restriction":{"type":"ban","expiresAt":null}}}"#),
+            TableEvent::AccountRestricted { kind: "ban".to_string(), expires_at: None }
+        );
+    }
+
+    #[test]
+    fn spectator_joined_carries_the_table_now_followed() {
+        let text = r#"{"type":"spectator_joined","payload":{"tableId":"t","stateVersion":7,"tableState":{"tableNumber":3,"players":[{"id":"a","username":"ann","chipCount":900}],"gameState":null}}}"#;
+        let (version, joined) = TableEvent::parse_frame(text);
+        assert_eq!(version, Some(7));
+        match joined {
+            Some(TableEvent::SpectatorJoined { players, game, tourney }) => {
+                assert_eq!(players.len(), 1);
+                assert!(game.is_none());
+                assert_eq!(tourney.table_number, Some(3));
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+
+    #[test]
+    fn pong_is_a_heartbeat_answer() {
+        assert_eq!(TableEvent::parse_frame("pong"), (None, Some(TableEvent::HeartbeatAck)));
+    }
 }

@@ -206,6 +206,30 @@ fn login_failure(error: &PokerError) -> (&'static str, String) {
     }
 }
 
+/// A sign-in refused with `403 ACCOUNT_RESTRICTED`.
+fn is_restricted(error: &PokerError) -> bool {
+    api::error_code(error).as_deref() == Some("ACCOUNT_RESTRICTED")
+        || matches!(error, PokerError::GameError(message) if message == "Account restricted")
+}
+
+/// What the login page says about a restriction: which one, and until when.
+fn restriction_text(restriction: &api::Restriction) -> String {
+    let (verb, noun) = match restriction.verb() {
+        "banned" => ("banned", "ban"),
+        "suspended" => ("suspended", "suspension"),
+        _ => ("restricted", "restriction"),
+    };
+    let until = match restriction.expires_at {
+        Some(millis) => format!(
+            "The {} ends on {}.",
+            noun,
+            crate::utils::format::timestamp(&crate::services::support_service::millis_text(millis))
+        ),
+        None => format!("It stays {} until staff lift it.", verb),
+    };
+    format!("This account has been {} by staff, so you cannot sign in. {}", verb, until)
+}
+
 fn register_failure(error: &PokerError) -> (&'static str, String) {
     let message = match error {
         PokerError::GameError(message) | PokerError::AuthenticationError(message) => message.as_str(),
@@ -219,8 +243,12 @@ fn register_failure(error: &PokerError) -> (&'static str, String) {
         ("reg-email", "An account with that email already exists".to_string())
     } else if message.contains("Invalid email") {
         ("reg-email", "Enter a valid email address, like name@example.com".to_string())
-    } else if message.contains("at least 6 characters") {
-        ("reg-password", format!("Password must be at least {} characters", validation::PASSWORD_MIN))
+    } else if api::error_code(error).as_deref() == Some("PASSWORD_POLICY")
+        || api::error_field(error).as_deref() == Some("password")
+        || message.starts_with("Password must")
+    {
+        // The server names the part of the rule that failed.
+        ("reg-password", message.to_string())
     } else {
         ("form", unexpected(error))
     }
@@ -242,6 +270,9 @@ pub fn login_page() -> Html {
     let errors = use_state(HashMap::<&'static str, String>::new);
     // One-shot note such as "Your session has expired".
     let notice = use_state(api::take_notice);
+    // A restriction a table reported before signing the player out, or the
+    // one a refused sign-in states.
+    let restriction = use_state(api::take_restriction);
     let focus = use_focus_request();
 
     let on_username = {
@@ -273,6 +304,7 @@ pub fn login_page() -> Html {
     let on_submit = {
         let (username, password, remember) = (username.clone(), password.clone(), remember.clone());
         let (loading, errors, focus) = (loading.clone(), errors.clone(), focus.clone());
+        let (restriction, notice) = (restriction.clone(), notice.clone());
         Callback::from(move |event: SubmitEvent| {
             event.prevent_default();
             if *loading {
@@ -304,19 +336,26 @@ pub fn login_page() -> Html {
             loading.set(true);
             errors.set(HashMap::new());
             let secret = (*password).clone();
+            restriction.set(None);
             let (loading, errors, focus) = (loading.clone(), errors.clone(), focus.clone());
+            let (restriction, notice) = (restriction.clone(), notice.clone());
             wasm_bindgen_futures::spawn_local(async move {
                 // On success the shell's route guard leaves this page.
                 if let Err(error) = auth_service::login(&name, &secret, keep).await {
-                    let (field, mut message) = login_failure(&error);
-                    // A suspended or banned account is refused exactly like
-                    // a wrong password; say so when the server has just
-                    // ended this account's session.
-                    if message == WRONG_CREDENTIALS && api::session_was_revoked_for(&name) {
-                        message = api::RESTRICTED_SIGN_IN_MESSAGE.to_string();
-                    }
-                    errors.set(HashMap::from([(field, message)]));
                     loading.set(false);
+                    // The password was right, but staff have suspended or
+                    // banned the account.
+                    if is_restricted(&error) {
+                        restriction.set(Some(api::error_restriction(&error).unwrap_or(api::Restriction {
+                            kind: String::new(),
+                            expires_at: None,
+                        })));
+                        notice.set(None);
+                        request_focus(&focus, "login-restriction");
+                        return;
+                    }
+                    let (field, message) = login_failure(&error);
+                    errors.set(HashMap::from([(field, message)]));
                     request_focus(&focus, if field == "form" { "login-error" } else { field });
                 }
             });
@@ -331,7 +370,15 @@ pub fn login_page() -> Html {
                     <p class="auth-subtitle">{"Welcome back to Primo Poker"}</p>
                 </div>
 
-                if let Some(notice) = &*notice {
+                if let Some(restriction) = &*restriction {
+                    <div class="error-banner restriction-banner" id="login-restriction" role="alert" tabindex="-1">
+                        <p>{restriction_text(restriction)}</p>
+                        <p>
+                            <Link<AppRoute> to={AppRoute::Appeal} classes="auth-link">{"Send an appeal"}</Link<AppRoute>>
+                            {" if you think this is a mistake."}
+                        </p>
+                    </div>
+                } else if let Some(notice) = &*notice {
                     <p class="notice-banner" role="status">{notice}</p>
                 }
                 if let Some(error) = errors.get("form") {
@@ -582,7 +629,8 @@ pub fn register_page() -> Html {
                         input_type="password"
                         placeholder="Choose a strong password"
                         autocomplete="new-password"
-                        hint={format!("At least {} characters.", validation::PASSWORD_MIN)}
+                        hint={format!("{}.", validation::STRONG_PASSWORD_HINT)}
+                        maxlength={validation::STRONG_PASSWORD_MAX}
                         value={form.password.clone()}
                         on_input={edit("reg-password", |form, value| form.password = value)}
                         on_blur={blur("reg-password", |form| form.password.is_empty())}

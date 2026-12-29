@@ -7,7 +7,7 @@ use yew::prelude::*;
 use yew_router::prelude::*;
 
 use crate::components::auth::NETWORK_DOWN_MESSAGE;
-use crate::services::support_service::{self, Case, CASE_PAGE};
+use crate::services::support_service::{self, Case};
 use crate::types::{AppRoute, PokerError};
 use crate::utils::format;
 
@@ -106,6 +106,42 @@ pub(crate) fn text_area(props: &TextAreaProps) -> Html {
     }
 }
 
+#[derive(Properties, PartialEq)]
+struct ReportedPlayerProps {
+    id: String,
+    /// The hand attached to the report, which names its players.
+    #[prop_or_default]
+    game: Option<String>,
+}
+
+/// The name of the player a report is about. The case only holds the
+/// player's id; the name comes from the public profile or, for a player
+/// without one, from the attached hand.
+#[function_component(ReportedPlayer)]
+fn reported_player(props: &ReportedPlayerProps) -> Html {
+    let name = use_state(|| None::<Option<String>>);
+    {
+        let name = name.clone();
+        use_effect_with((props.id.clone(), props.game.clone()), move |(id, game)| {
+            let (id, game) = (id.clone(), game.clone());
+            name.set(None);
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut found = new::profile_name(&id).await;
+                if let (None, Some(game)) = (&found, game) {
+                    let hand = crate::services::history_service::fetch_hand(&game).await.ok().flatten();
+                    found = hand.and_then(|hand| hand.recorded_names().get(&id).cloned());
+                }
+                name.set(Some(found));
+            });
+        });
+    }
+    match &*name {
+        None => html! { <span class="sp-sub">{"Looking up the name…"}</span> },
+        Some(Some(name)) => html! { {name} },
+        Some(None) => html! { {"A player whose name could not be looked up"} },
+    }
+}
+
 /// The facts and the messages of a case, oldest first.
 pub(crate) fn thread(case: &Case) -> Html {
     html! {
@@ -115,6 +151,12 @@ pub(crate) fn thread(case: &Case) -> Html {
                 <div><dt>{"Status"}</dt><dd data-testid="case-state">{state_tag(&case.state)}</dd></div>
                 <div><dt>{"Opened"}</dt><dd>{when(case.created)}</dd></div>
                 <div><dt>{"Last update"}</dt><dd>{when(case.updated)}</dd></div>
+                if let Some(target) = case.target.clone().filter(|target| !target.trim().is_empty()) {
+                    <div>
+                        <dt>{"Reported player"}</dt>
+                        <dd data-testid="case-reported"><ReportedPlayer id={target} game={case.game.clone()} /></dd>
+                    </div>
+                }
                 if let Some(game) = &case.game {
                     <div>
                         <dt>{"About hand"}</dt>
@@ -167,12 +209,14 @@ enum ListState {
 pub fn support_page() -> Html {
     let cases = use_state(Vec::<Case>::new);
     let has_more = use_state(|| false);
+    // Where the server says the next page starts.
+    let next_offset = use_state(|| None::<u32>);
     let state = use_state(|| ListState::Loading);
 
     let load = {
-        let (cases, has_more, state) = (cases.clone(), has_more.clone(), state.clone());
+        let (cases, has_more, state, next_offset) = (cases.clone(), has_more.clone(), state.clone(), next_offset.clone());
         move |offset: u32| {
-            let (cases, has_more, state) = (cases.clone(), has_more.clone(), state.clone());
+            let (cases, has_more, state, next_offset) = (cases.clone(), has_more.clone(), state.clone(), next_offset.clone());
             let first = offset == 0;
             state.set(if first { ListState::Loading } else { ListState::LoadingMore });
             wasm_bindgen_futures::spawn_local(async move {
@@ -186,6 +230,7 @@ pub fn support_page() -> Html {
                         }
                         cases.set(all);
                         has_more.set(page.has_more);
+                        next_offset.set(page.next_offset);
                         state.set(ListState::Ready);
                     }
                     Err(error) => state.set(if first {
@@ -206,10 +251,11 @@ pub fn support_page() -> Html {
         Callback::from(move |_: MouseEvent| load(0))
     };
     let on_more = {
-        let (load, cases) = (load.clone(), cases.clone());
+        let (load, cases, next_offset) = (load.clone(), cases.clone(), next_offset.clone());
         Callback::from(move |_: MouseEvent| {
-            // Whole pages only, so a case that moved up is not skipped.
-            load((cases.len() as u32).div_ceil(CASE_PAGE) * CASE_PAGE)
+            // The server's `nextOffset`; rows already shown are skipped when
+            // a case moved between the two requests.
+            load((*next_offset).unwrap_or(cases.len() as u32))
         })
     };
 

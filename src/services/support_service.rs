@@ -1,16 +1,19 @@
 // Support cases, the signed-out appeal, account security and email
 // preferences (`/api/cases`, `/api/account/*`).
 //
-// Shapes recorded from the staging server (release 730c577d2c11):
+// Shapes recorded from the staging server (release 1cb168ac7b59):
 //
 // * `POST /cases {kind, subject, message, target?, game?}` answers
 //   `{id, revision: 1, state: "open"}`. 400 "A different player is required"
 //   (a report without `target`, or about yourself), 404 "Player not found",
-//   400 "Invalid case", 429 "Daily case limit reached" (ten a rolling day).
-// * `GET /cases?limit=&offset=` answers a bare list of
-//   `{id, kind, subject, game, state, created, revision, updated}` (times in
-//   Unix milliseconds), most recently updated first, with no "has more"
-//   marker and without the reported player.
+//   400 "Invalid case", 429 `DAILY_CASE_LIMIT` "Daily case limit reached"
+//   (ten a rolling day) with `Retry-After`/`error.retryAfter`: the seconds
+//   until the oldest of the ten is a day old.
+// * `GET /cases?limit=&offset=` answers a list of
+//   `{id, kind, subject, game, target?, state, created, revision, updated}`
+//   (times in Unix milliseconds; `target`, the reported player's id, only
+//   on reports), most recently updated first, and next to `data` the
+//   member `pagination: {limit, offset, hasMore, nextOffset}`.
 // * `GET /cases/{id}` adds `events: [{revision, created, state, message,
 //   author: "player" | "support"}]` in order. 404 "Case not found", 400
 //   "Invalid case query" for an id that is not a UUID.
@@ -18,13 +21,19 @@
 //   answers `{id, revision, state}`; 409 "Refresh this case" when the
 //   revision is stale, when replying to a resolved case or reopening an
 //   open one.
-// * `POST /account/appeal` takes `{username, password}` (the username, not
-//   the email) plus `{subject, message}` to open an appeal, `{id}` to read
+// * `POST /account/appeal` takes `{username, password}` (`username` may be
+//   the username or the email) plus `{subject, message}` to open an appeal, `{id}` to read
 //   it, `{id, revision, message}` to reply. 401 "Authentication required".
 // * `GET /account/sessions` answers `{sessions: [{id, createdAt, expiresAt,
-//   current}], emailVerified, recoveryKeySet, emailAvailable}` with times as
-//   "YYYY-MM-DD HH:MM:SS" in UTC.
-// * Emailed codes and recovery keys are 48 hexadecimal characters.
+//   device, browser, current}], emailVerified, recoveryKeySet,
+//   emailAvailable, emailRestricted}` with times as "YYYY-MM-DD HH:MM:SS" in
+//   UTC. `device` (Desktop, Mobile, Tablet, Unknown) and `browser` (Chrome,
+//   Firefox, Safari, Edge, Unknown) are what the signing-in browser claimed
+//   about itself: hints, not facts.
+// * Emailed codes and recovery keys are 48 hexadecimal characters. A code
+//   that is not is refused with `INVALID_CODE_FORMAT`; a wrong, used or
+//   expired one with `INVALID_OR_EXPIRED_CODE`; a weak new password with
+//   `PASSWORD_POLICY` and the part of the rule that failed as the message.
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -118,6 +127,9 @@ pub struct Case {
     /// The hand the case is about, if one was attached.
     #[serde(default)]
     pub game: Option<String>,
+    /// The reported player's id (reports only).
+    #[serde(default)]
+    pub target: Option<String>,
     #[serde(default)]
     pub state: String,
     #[serde(default)]
@@ -143,28 +155,43 @@ pub fn millis_text(millis: f64) -> String {
         .unwrap_or_default()
 }
 
-/// One page of the list. The server gives no "has more" marker, so one row
-/// more than the page is requested and dropped again.
+/// One page of the list.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct CasePage {
     pub cases: Vec<Case>,
     pub has_more: bool,
+    /// The `offset` of the next page, when there is one.
+    pub next_offset: Option<u32>,
 }
 
-fn page_from(value: Value, page: usize) -> Result<CasePage, PokerError> {
+/// Build a page from the list and the envelope's `pagination` member
+/// (`{limit, offset, hasMore, nextOffset}`). A server that sends no
+/// `pagination` is taken to have more exactly when the page came back full.
+fn page_from(value: Value, pagination: Option<&Value>, offset: u32, page: usize) -> Result<CasePage, PokerError> {
     let list = match value.get("cases") {
         Some(list) if list.is_array() => list.clone(),
         _ => value,
     };
-    let mut cases: Vec<Case> = serde_json::from_value(list).map_err(PokerError::SerializationError)?;
-    let has_more = cases.len() > page;
-    cases.truncate(page);
-    Ok(CasePage { cases, has_more })
+    let cases: Vec<Case> = serde_json::from_value(list).map_err(PokerError::SerializationError)?;
+    let following = offset.saturating_add(cases.len() as u32);
+    let (has_more, next_offset) = match pagination {
+        Some(pagination) => {
+            let next = pagination.get("nextOffset").and_then(Value::as_u64).map(|next| next as u32);
+            let more = pagination.get("hasMore").and_then(Value::as_bool).unwrap_or(next.is_some());
+            (more, more.then(|| next.unwrap_or(following)))
+        }
+        None => {
+            let more = !cases.is_empty() && cases.len() >= page;
+            (more, more.then_some(following))
+        }
+    };
+    Ok(CasePage { cases, has_more, next_offset })
 }
 
 pub async fn list_cases(offset: u32) -> Result<CasePage, PokerError> {
-    let path = format!("/api/cases?limit={}&offset={}", CASE_PAGE + 1, offset);
-    page_from(api::get(&path, Auth::Bearer).await?, CASE_PAGE as usize)
+    let path = format!("/api/cases?limit={}&offset={}", CASE_PAGE, offset);
+    let (list, pagination) = api::get_paged::<Value>(&path, Auth::Bearer).await?;
+    page_from(list, pagination.as_ref(), offset, CASE_PAGE as usize)
 }
 
 fn is_missing_case(error: &PokerError) -> bool {
@@ -258,13 +285,28 @@ pub fn is_stale(error: &PokerError) -> bool {
 
 /// The ten-a-day allowance of new cases is used up (429).
 pub fn is_daily_limit(error: &PokerError) -> bool {
-    matches!(error, PokerError::GameError(message) if message.contains("Daily case limit"))
+    api::error_code(error).as_deref() == Some("DAILY_CASE_LIMIT")
+        || matches!(error, PokerError::GameError(message) if message.contains("Daily case limit"))
 }
 
-/// Username and password for the signed-out appeal. Held in memory by the
-/// open page only; never stored.
+/// When the next case can be opened, from the server's retry time:
+/// "in about 3 hours", "in about 25 minutes", "in less than a minute".
+pub fn wait_text(seconds: u64) -> String {
+    let plural = |count: u64, unit: &str| format!("in about {} {}{}", count, unit, if count == 1 { "" } else { "s" });
+    if seconds < 60 {
+        "in less than a minute".to_string()
+    } else if seconds < 90 * 60 {
+        plural(seconds.div_ceil(60), "minute")
+    } else {
+        plural(seconds.div_ceil(3600), "hour")
+    }
+}
+
+/// Username (or email) and password for the signed-out appeal. Held in
+/// memory by the open page only; never stored.
 #[derive(Clone, PartialEq, Default)]
 pub struct AppealLogin {
+    /// The username or the email address; the server takes either here.
     pub username: String,
     pub password: String,
 }
@@ -315,9 +357,33 @@ pub struct SessionInfo {
     pub created_at: String,
     #[serde(default)]
     pub expires_at: String,
+    /// Desktop, Mobile, Tablet or Unknown: what the browser claimed when it
+    /// signed in. A hint only.
+    #[serde(default)]
+    pub device: String,
+    /// Chrome, Firefox, Safari, Edge or Unknown. A hint only.
+    #[serde(default)]
+    pub browser: String,
     /// The session this browser is using.
     #[serde(default)]
     pub current: bool,
+}
+
+impl SessionInfo {
+    /// "Chrome on Desktop", "Firefox", "Mobile", or `None` when the server
+    /// recognised neither (sessions from before it kept these, and clients
+    /// it does not know).
+    pub fn client_hint(&self) -> Option<String> {
+        let known = |text: &str| {
+            let text = text.trim();
+            (!text.is_empty() && !text.eq_ignore_ascii_case("unknown")).then(|| text.to_string())
+        };
+        match (known(&self.browser), known(&self.device)) {
+            (Some(browser), Some(device)) => Some(format!("{} on {}", browser, device)),
+            (Some(one), None) | (None, Some(one)) => Some(one),
+            (None, None) => None,
+        }
+    }
 }
 
 /// The server's "YYYY-MM-DD HH:MM:SS" (UTC) as RFC 3339, for
@@ -341,6 +407,10 @@ pub struct AccountSecurity {
     /// Whether this server can send email at all.
     #[serde(default)]
     pub email_available: bool,
+    /// The server sends email only to approved test mailboxes (staging), so
+    /// a code asked for here will probably never arrive.
+    #[serde(default)]
+    pub email_restricted: bool,
 }
 
 pub async fn account_security() -> Result<AccountSecurity, PokerError> {
@@ -395,10 +465,24 @@ pub async fn confirm_email(code: &str) -> Result<(), PokerError> {
         .map(|_| ())
 }
 
-/// The code (or recovery key) was wrong, used or expired, or the new
-/// password was not accepted: the server gives one answer for all of them.
+/// The code (or recovery key) was wrong, used or expired
+/// (`INVALID_OR_EXPIRED_CODE`), or not 48 hexadecimal characters
+/// (`INVALID_CODE_FORMAT`). The message texts are the fallback for an answer
+/// without a code, including the single sentence older servers gave.
 pub fn is_invalid_code(error: &PokerError) -> bool {
-    matches!(error, PokerError::GameError(message) if message.contains("Invalid request or expired code"))
+    matches!(api::error_code(error).as_deref(), Some("INVALID_OR_EXPIRED_CODE" | "INVALID_CODE_FORMAT"))
+        || matches!(error, PokerError::GameError(message)
+            if message.contains("Invalid or expired code")
+                || message.contains("Expected 48 lowercase hexadecimal characters")
+                || message.contains("Invalid request or expired code"))
+}
+
+/// The new password broke the server's rule (`PASSWORD_POLICY`); the
+/// message names the part that failed.
+pub fn is_password_policy(error: &PokerError) -> bool {
+    api::error_code(error).as_deref() == Some("PASSWORD_POLICY")
+        || (api::error_field(error).as_deref() == Some("password")
+            && matches!(error, PokerError::GameError(message) if message.starts_with("Password must")))
 }
 
 /// This server cannot send email (503).
@@ -451,15 +535,34 @@ mod tests {
         let rows: Vec<Value> = (0..3)
             .map(|n| json!({"id": format!("id-{n}"), "kind": "report", "subject": "pt probe report",
                 "game": if n == 0 { json!("6db7daa2-269b-402e-a62c-c8b57f2a1bdf") } else { Value::Null },
+                "target": "0c5a8a9e-3f39-4a5e-9d0c-0c9d2f3f6a11",
                 "state": "open", "created": 1798488327288i64, "revision": 1, "updated": 1798488327288i64}))
             .collect();
-        let page = page_from(Value::Array(rows.clone()), 2).unwrap();
-        assert_eq!((page.cases.len(), page.has_more), (2, true));
+        // The server says whether there is more, and where it starts.
+        let more = json!({"limit": 3, "offset": 20, "hasMore": true, "nextOffset": 23});
+        let page = page_from(Value::Array(rows.clone()), Some(&more), 20, 3).unwrap();
+        assert_eq!((page.cases.len(), page.has_more, page.next_offset), (3, true, Some(23)));
         assert_eq!(page.cases[0].game.as_deref(), Some("6db7daa2-269b-402e-a62c-c8b57f2a1bdf"));
         assert_eq!(page.cases[1].game, None);
-        let page = page_from(Value::Array(rows), 3).unwrap();
-        assert_eq!((page.cases.len(), page.has_more), (3, false));
-        assert!(page_from(json!([]), 20).unwrap().cases.is_empty());
+        assert_eq!(page.cases[0].target.as_deref(), Some("0c5a8a9e-3f39-4a5e-9d0c-0c9d2f3f6a11"));
+        let last = json!({"limit": 3, "offset": 0, "hasMore": false, "nextOffset": null});
+        let page = page_from(Value::Array(rows.clone()), Some(&last), 0, 3).unwrap();
+        assert_eq!((page.cases.len(), page.has_more, page.next_offset), (3, false, None));
+        // Without `pagination`: a full page may have more, a short one has not.
+        let page = page_from(Value::Array(rows.clone()), None, 6, 3).unwrap();
+        assert_eq!((page.has_more, page.next_offset), (true, Some(9)));
+        let page = page_from(Value::Array(rows), None, 0, 20).unwrap();
+        assert_eq!((page.cases.len(), page.has_more, page.next_offset), (3, false, None));
+        assert!(!page_from(json!([]), None, 0, 20).unwrap().has_more);
+    }
+
+    #[test]
+    fn words_the_wait_for_the_next_case() {
+        assert_eq!(wait_text(1), "in less than a minute");
+        assert_eq!(wait_text(61), "in about 2 minutes");
+        assert_eq!(wait_text(60), "in about 1 minute");
+        assert_eq!(wait_text(3 * 3600 - 5), "in about 3 hours");
+        assert_eq!(wait_text(86_400), "in about 24 hours");
     }
 
     #[test]
@@ -490,11 +593,17 @@ mod tests {
     #[test]
     fn reads_account_security() {
         let security: AccountSecurity = serde_json::from_value(json!({"sessions":[
-            {"id":"99403dfc-4dc8-44ff-bf9c-e41752c492ef","createdAt":"2026-12-28 20:05:25","expiresAt":"2027-01-04 20:05:25","current":true},
-            {"id":"1a835fc8-7881-4396-8535-5cc74912a007","createdAt":"2026-12-28 12:47:24","expiresAt":"2027-01-04 12:47:24","current":false}],
-            "emailVerified":false,"recoveryKeySet":true,"emailAvailable":true})).unwrap();
+            {"id":"99403dfc-4dc8-44ff-bf9c-e41752c492ef","createdAt":"2026-12-28 20:05:25","expiresAt":"2027-01-04 20:05:25","device":"Desktop","browser":"Chrome","current":true},
+            {"id":"1a835fc8-7881-4396-8535-5cc74912a007","createdAt":"2026-12-28 12:47:24","expiresAt":"2027-01-04 12:47:24","device":"Unknown","browser":"Unknown","current":false},
+            {"id":"5b835fc8-7881-4396-8535-5cc74912a007","createdAt":"2026-12-28 12:47:24","expiresAt":"2027-01-04 12:47:24","device":"Mobile","browser":"Unknown","current":false},
+            {"id":"6c835fc8-7881-4396-8535-5cc74912a007","createdAt":"2026-12-28 12:47:24","expiresAt":"2027-01-04 12:47:24","current":false}],
+            "emailVerified":false,"recoveryKeySet":true,"emailAvailable":true,"emailRestricted":true})).unwrap();
         assert!(security.sessions[0].current && !security.sessions[1].current);
-        assert!(!security.email_verified && security.recovery_key_set && security.email_available);
+        assert!(!security.email_verified && security.recovery_key_set && security.email_available && security.email_restricted);
+        assert_eq!(security.sessions[0].client_hint().as_deref(), Some("Chrome on Desktop"));
+        assert_eq!(security.sessions[1].client_hint(), None);
+        assert_eq!(security.sessions[2].client_hint().as_deref(), Some("Mobile"));
+        assert_eq!(security.sessions[3].client_hint(), None);
         assert_eq!(sql_time_text(&security.sessions[0].created_at), "2026-12-28T20:05:25Z");
         assert_eq!(sql_time_text("2026-12-28T20:05:25Z"), "2026-12-28T20:05:25Z");
     }
@@ -506,7 +615,11 @@ mod tests {
         assert!(is_daily_limit(&game("Daily case limit reached")));
         assert!(needs_verified_email(&game("Verify your email first")));
         assert!(is_wrong_password(&game("Password required")));
+        assert!(is_invalid_code(&game("Invalid or expired code")));
+        assert!(is_invalid_code(&game("Expected 48 lowercase hexadecimal characters")));
         assert!(is_invalid_code(&game("Invalid request or expired code")));
+        assert!(!is_invalid_code(&game("Password must contain at least one special character")));
+        assert!(!is_password_policy(&game("Invalid or expired code")));
         assert!(is_email_unavailable(&game("Email delivery unavailable. Use a saved recovery key.")));
         assert!(is_refused_login(&PokerError::AuthenticationError("Authentication required".to_string())));
         assert!(!is_stale(&game("Case not found")));

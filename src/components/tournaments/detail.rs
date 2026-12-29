@@ -109,7 +109,7 @@ fn friendly(action: &Action, message: String) -> (String, bool) {
             "Registration is paused or closed. Nothing was taken from your bankroll."
         }
         (Action::JoinWaitlist, "Waitlist unavailable") => {
-            "The waiting list is not open right now: registration is paused, or a place has just opened."
+            "The waiting list is not open right now: registration is paused, a place has just opened, or the waiting list is full."
         }
         (_, "Only the creator can manage registration") => "Only the organiser can do that.",
         (Action::Register, text) if text.to_lowercase().contains("insufficient") => {
@@ -559,7 +559,7 @@ impl Component for TournamentPage {
                             {" The organiser has stopped new entries for now. Check back shortly."}
                         </p>
                     }
-                } else if t.is_full() && t.is_scheduled() {
+                } else if t.takes_waitlist() {
                     html! {
                         <>
                             <p class="tournament-state-line warn">
@@ -590,6 +590,13 @@ impl Component for TournamentPage {
                                 }
                             </div>
                         </>
+                    }
+                } else if t.is_full() && t.is_scheduled() {
+                    html! {
+                        <p class="tournament-state-line warn tournament-queue-full">
+                            <strong>{"The field and its waiting list are full."}</strong>
+                            {" A place on the waiting list opens when someone ahead leaves it or is registered."}
+                        </p>
                     }
                 } else if t.is_full() {
                     html! {

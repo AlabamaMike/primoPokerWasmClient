@@ -139,6 +139,56 @@ impl FormatFilter {
             FormatFilter::Tournament => hand.is_tournament(),
         }
     }
+
+    /// The server's `format=` value.
+    fn wire(self) -> Option<&'static str> {
+        match self {
+            FormatFilter::All => None,
+            FormatFilter::Cash => Some("cash"),
+            FormatFilter::Tournament => Some("tournament"),
+        }
+    }
+}
+
+/// Which game the list shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GameFilter {
+    #[default]
+    All,
+    Holdem,
+    Omaha,
+}
+
+impl GameFilter {
+    /// The server's `gameType=` value.
+    fn wire(self) -> Option<&'static str> {
+        match self {
+            GameFilter::All => None,
+            GameFilter::Holdem => Some("texas_holdem"),
+            GameFilter::Omaha => Some("omaha"),
+        }
+    }
+
+    pub fn admits(self, hand: &HandRecord) -> bool {
+        self.wire().is_none_or(|wire| hand.game_type == wire)
+    }
+}
+
+/// The list request. The server refuses the whole query (400 "Invalid
+/// activity query") for a parameter it does not know or one given twice, so
+/// each of `limit`, `offset`, `format` and `gameType` appears at most once
+/// and nothing else is sent.
+fn hands_path(limit: u32, offset: u32, format: FormatFilter, game: GameFilter) -> String {
+    let mut path = format!("/api/players/me/hands?limit={}&offset={}", limit.clamp(1, 50), offset);
+    if let Some(format) = format.wire() {
+        path.push_str("&format=");
+        path.push_str(format);
+    }
+    if let Some(game) = game.wire() {
+        path.push_str("&gameType=");
+        path.push_str(game);
+    }
+    path
 }
 
 /// One completed hand.
@@ -452,10 +502,10 @@ fn page_from(value: &Value, offset: u32) -> Result<HandPage, PokerError> {
     Ok(HandPage { hands, has_more: has_more && next_offset.is_some(), next_offset })
 }
 
-/// Completed hands dealt to the signed-in player, newest first.
-pub async fn fetch_hands(limit: u32, offset: u32) -> Result<HandPage, PokerError> {
-    let path = format!("/api/players/me/hands?limit={}&offset={}", limit.clamp(1, 50), offset);
-    let value: Value = api::get(&path, Auth::Bearer).await?;
+/// Completed hands dealt to the signed-in player, newest first, filtered by
+/// the server.
+pub async fn fetch_hands(limit: u32, offset: u32, format: FormatFilter, game: GameFilter) -> Result<HandPage, PokerError> {
+    let value: Value = api::get(&hands_path(limit, offset, format, game), Auth::Bearer).await?;
     page_from(&value, offset)
 }
 
@@ -644,6 +694,14 @@ mod tests {
     fn format_filter() {
         let cash: HandRecord = serde_json::from_value(named_hand()).unwrap();
         let tournament = HandRecord { format: "tournament".to_string(), ..cash.clone() };
+        assert!(GameFilter::All.admits(&cash) && GameFilter::Holdem.admits(&cash) && !GameFilter::Omaha.admits(&cash));
+        assert_eq!(hands_path(20, 0, FormatFilter::All, GameFilter::All), "/api/players/me/hands?limit=20&offset=0");
+        assert_eq!(hands_path(99, 40, FormatFilter::Cash, GameFilter::All), "/api/players/me/hands?limit=50&offset=40&format=cash");
+        assert_eq!(
+            hands_path(20, 0, FormatFilter::Tournament, GameFilter::Omaha),
+            "/api/players/me/hands?limit=20&offset=0&format=tournament&gameType=omaha"
+        );
+        assert_eq!(hands_path(20, 0, FormatFilter::All, GameFilter::Holdem), "/api/players/me/hands?limit=20&offset=0&gameType=texas_holdem");
         assert!(FormatFilter::All.admits(&cash) && FormatFilter::All.admits(&tournament));
         assert!(FormatFilter::Cash.admits(&cash) && !FormatFilter::Cash.admits(&tournament));
         assert!(FormatFilter::Tournament.admits(&tournament) && !FormatFilter::Tournament.admits(&cash));
