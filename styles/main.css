@@ -16,6 +16,7 @@
 @import url('./support.css');
 @import url('./notifications.css');
 @import url('./clubs.css');
+@import url('./progression.css');
 /* Import visual enhancements last to ensure they override base styles */
 @import url('./visual-enhancements.css');
 /* CSS Reset and Base Styles */

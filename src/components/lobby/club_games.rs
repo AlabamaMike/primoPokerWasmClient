@@ -329,6 +329,9 @@ pub fn club_games(props: &ClubGamesProps) -> Html {
                                                 if event.status == TournamentStatus::Registering && event.paused {
                                                     <span class="tournament-badge paused">{"Registration paused"}</span>
                                                 }
+                                                if event.season_id.is_some() {
+                                                    <span class="tournament-badge club league" title="Opened by a league season; its result counts toward the season's standings">{"League game"}</span>
+                                                }
                                             </span>
                                         </div>
                                         <dl class="club-game-facts">

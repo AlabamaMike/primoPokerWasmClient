@@ -353,6 +353,10 @@ impl GamePage {
             // Settled: the prizes have reached the wallets.
             auth_service::forget_wallet();
         }
+        if event.status == TournamentStatus::Completed {
+            // Finishes are recorded (and progress credited) now.
+            self.progress_event_done();
+        }
         let ended = event.status.is_over() || event.status == TournamentStatus::Settling;
         if ended && !std::mem::replace(&mut self.tourney.completed_noted, true) {
             if event.status != TournamentStatus::Cancelled {
@@ -791,6 +795,9 @@ impl GamePage {
                         if running {
                             <span>{" You can keep watching."}</span>
                         }
+                        if event.status == TournamentStatus::Completed {
+                            {" "}{ self.view_progress_link() }
+                        }
                     </div>
                 }
                 if can_pick {
@@ -930,6 +937,9 @@ impl GamePage {
                         } else {
                             format!("Prize pool {}. Prizes are in the winners' wallets.", money(event.prize_pool))
                         } }
+                        if event.status == TournamentStatus::Completed && self.my_finish().is_some() {
+                            {" "}{ self.view_progress_link() }
+                        }
                     </p>
                     <div class="pp-notice-actions">
                         { self.event_link(ctx, "pp-btn", "Event page") }

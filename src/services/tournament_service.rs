@@ -129,6 +129,10 @@ pub struct Tournament {
     /// active members only (anyone else gets 404) and are left out of the
     /// public list.
     pub club_id: Option<String>,
+    /// The league season this club game belongs to (a game the season's
+    /// schedule opened). Absent for any other tournament.
+    #[serde(default)]
+    pub season_id: Option<String>,
     /// `canManage`: the reader may manage registration. Sent with the event,
     /// its registrations and the club lobby row; false for anyone else and
     /// in the public list. Absent from servers before release 5B.1.

@@ -1142,3 +1142,374 @@
     color: var(--lb-muted);
     font-size: 0.9rem;
 }
+
+/* ---------- level summary (lobby header) and featured badges (profile dialog) ---------- */
+
+.lobby-page .lobby-level-summary {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.6rem;
+    max-width: 100%;
+    margin-top: 0.3rem;
+    color: var(--lb-muted);
+    font-size: 0.85rem;
+    text-decoration: none;
+    flex-wrap: wrap;
+}
+
+.lobby-page .lobby-level-summary:hover .lobby-level-text,
+.lobby-page .lobby-level-summary:focus-visible .lobby-level-text {
+    color: var(--lb-text);
+    text-decoration: underline;
+}
+
+.lobby-page .lobby-level-bar {
+    display: inline-block;
+    width: 6rem;
+    max-width: 40vw;
+    height: 0.35rem;
+    border-radius: 999px;
+    background: rgba(148, 163, 184, 0.25);
+    overflow: hidden;
+}
+
+.lobby-page .lobby-level-fill {
+    display: block;
+    height: 100%;
+    border-radius: 999px;
+    background: #7dd3fc;
+}
+
+.lobby-page .profile-badges {
+    margin-bottom: 0.9rem;
+    min-width: 0;
+}
+
+.lobby-page .profile-badges-note {
+    margin: 0.4rem 0 0;
+    color: var(--lb-muted);
+    font-size: 0.8rem;
+}
+
+/* ---------- club leagues (club page) ---------- */
+
+.lobby-page .club-leagues {
+    display: flex;
+    flex-direction: column;
+    gap: 0.9rem;
+    min-width: 0;
+}
+
+.lobby-page .club-leagues h4 {
+    margin: 0 0 0.4rem;
+    font-size: 0.95rem;
+    color: var(--lb-text);
+}
+
+.lobby-page .league-head-actions {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.lobby-page .league-intro {
+    margin: 0;
+}
+
+.lobby-page .league-panel,
+.lobby-page .league-block,
+.lobby-page .league-controls {
+    border: 1px solid var(--lb-border);
+    border-radius: 12px;
+    padding: 0.9rem 1rem;
+    background: rgba(15, 23, 42, 0.35);
+    min-width: 0;
+}
+
+.lobby-page .league-panel .club-games-head h4 {
+    margin: 0;
+}
+
+.lobby-page .league-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+    min-width: 0;
+}
+
+.lobby-page .league-form .lobby-fieldset {
+    min-width: 0;
+}
+
+.lobby-page .league-form legend {
+    font-weight: 600;
+    color: var(--lb-text);
+    padding: 0;
+    margin-bottom: 0.4rem;
+}
+
+.lobby-page .league-form select.lobby-input {
+    width: 100%;
+}
+
+.lobby-page .league-form-actions,
+.lobby-page .league-control-buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    justify-content: flex-end;
+}
+
+.lobby-page .league-control-buttons {
+    justify-content: flex-start;
+    margin-bottom: 0.5rem;
+}
+
+.lobby-page .league-scoring-preview,
+.lobby-page .league-scoring-list,
+.lobby-page .league-confirm ul {
+    margin: 0.3rem 0 0;
+    padding-left: 1.2rem;
+    color: var(--lb-muted);
+    font-size: 0.88rem;
+    line-height: 1.5;
+}
+
+.lobby-page .league-scoring-list {
+    color: var(--lb-text);
+}
+
+.lobby-page .league-badge {
+    display: inline-block;
+    padding: 0.12rem 0.55rem;
+    border-radius: 999px;
+    border: 1px solid var(--lb-border);
+    font-size: 0.72rem;
+    font-weight: 700;
+    letter-spacing: 0.03em;
+    text-transform: uppercase;
+    color: var(--lb-muted);
+    white-space: nowrap;
+}
+
+.lobby-page .league-badge.active,
+.lobby-page .league-badge.registering { color: #86efac; border-color: rgba(134, 239, 172, 0.5); }
+.lobby-page .league-badge.running { color: #7dd3fc; border-color: rgba(125, 211, 252, 0.5); }
+.lobby-page .league-badge.paused,
+.lobby-page .league-badge.retrying { color: #fcd34d; border-color: rgba(252, 211, 77, 0.5); }
+.lobby-page .league-badge.missed,
+.lobby-page .league-badge.cancelled { color: #fca5a5; border-color: rgba(252, 165, 165, 0.5); }
+.lobby-page .league-badge.finalized,
+.lobby-page .league-badge.completed { color: #e2e8f0; border-color: rgba(226, 232, 240, 0.45); }
+
+.lobby-page .league-season {
+    display: flex;
+    flex-direction: column;
+    gap: 0.8rem;
+    min-width: 0;
+}
+
+.lobby-page .league-back {
+    align-self: flex-start;
+}
+
+.lobby-page .league-season-head {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+}
+
+.lobby-page .league-season-head .league-season-title {
+    margin: 0;
+    font-size: 1.1rem;
+    overflow-wrap: anywhere;
+}
+
+.lobby-page .league-state-line,
+.lobby-page .league-schedule-words,
+.lobby-page .league-template-line,
+.lobby-page .league-champion {
+    margin: 0 0 0.3rem;
+    color: var(--lb-text);
+    overflow-wrap: anywhere;
+}
+
+.lobby-page .league-state-line {
+    color: #fcd34d;
+}
+
+.lobby-page .league-template-line {
+    color: var(--lb-muted);
+    font-size: 0.88rem;
+}
+
+.lobby-page .league-champion {
+    padding: 0.5rem 0.7rem;
+    border-radius: 10px;
+    border: 1px solid rgba(252, 211, 77, 0.45);
+    background: rgba(252, 211, 77, 0.08);
+}
+
+.lobby-page .league-champion.none {
+    border-color: var(--lb-border);
+    background: none;
+    color: var(--lb-muted);
+}
+
+.lobby-page .league-confirm {
+    margin-top: 0.6rem;
+    padding: 0.7rem 0.8rem;
+    border-radius: 10px;
+    border: 1px solid rgba(252, 165, 165, 0.5);
+    background: rgba(127, 29, 29, 0.18);
+}
+
+.lobby-page .league-confirm-title {
+    margin: 0;
+}
+
+.lobby-page .league-confirm .league-form-actions {
+    margin-top: 0.6rem;
+}
+
+.lobby-page .league-event-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.lobby-page .league-event {
+    border: 1px solid var(--lb-border);
+    border-radius: 10px;
+    padding: 0.6rem 0.75rem;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+    min-width: 0;
+}
+
+.lobby-page .league-event.cancelled,
+.lobby-page .league-event.missed {
+    opacity: 0.75;
+}
+
+.lobby-page .league-event-head,
+.lobby-page .league-event-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.8rem;
+}
+
+.lobby-page .league-event-number {
+    font-weight: 700;
+}
+
+.lobby-page .league-event-when {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.15rem 1rem;
+}
+
+.lobby-page .league-zone,
+.lobby-page .league-when-yours,
+.lobby-page .league-event-note,
+.lobby-page .league-event-registered,
+.lobby-page .league-breakdown {
+    color: var(--lb-muted);
+    font-size: 0.85rem;
+}
+
+.lobby-page .league-event-note {
+    margin: 0;
+}
+
+.lobby-page .league-event-mine {
+    color: #86efac;
+    font-size: 0.88rem;
+}
+
+.lobby-page .league-event-foot a.lobby-btn {
+    margin-left: auto;
+    text-decoration: none;
+}
+
+.lobby-page .league-results summary {
+    cursor: pointer;
+    color: var(--lb-muted);
+    font-size: 0.88rem;
+}
+
+.lobby-page .league-table-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+}
+
+.lobby-page .league-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9rem;
+}
+
+.lobby-page .league-table th,
+.lobby-page .league-table td {
+    padding: 0.35rem 0.5rem;
+    text-align: left;
+    border-bottom: 1px solid var(--lb-border);
+}
+
+.lobby-page .league-table th {
+    color: var(--lb-muted);
+    font-size: 0.75rem;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.lobby-page .league-table .num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.lobby-page .league-table .league-player {
+    overflow-wrap: anywhere;
+}
+
+.lobby-page .league-table tr.me td {
+    background: rgba(125, 211, 252, 0.08);
+}
+
+.lobby-page .league-you {
+    color: var(--lb-muted);
+}
+
+.lobby-page .league-past {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    align-items: flex-start;
+}
+
+.lobby-page .league-past .club-game-list {
+    align-self: stretch;
+}
+
+@media (max-width: 480px) {
+    .lobby-page .league-table th,
+    .lobby-page .league-table td {
+        padding: 0.3rem 0.3rem;
+    }
+
+    .lobby-page .league-table {
+        font-size: 0.82rem;
+    }
+
+    .lobby-page .league-panel,
+    .lobby-page .league-block,
+    .lobby-page .league-controls {
+        padding: 0.7rem 0.7rem;
+    }
+}

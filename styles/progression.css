@@ -1,0 +1,413 @@
+/* Player progression: /progress, the badge showcase and the badge chips
+   other pages reuse. Builds on the support page styles. Rarity is always
+   written out next to a medallion; shape and colour only repeat it. */
+.pg-page {
+    max-width: 1100px;
+}
+
+.pg-card {
+    margin: 0 0 1.25rem;
+    padding: 1.1rem 1.25rem 1.25rem;
+    background: rgba(0, 0, 0, 0.25);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 14px;
+    min-width: 0;
+}
+
+.pg-card h2 {
+    margin: 0 0 0.5rem;
+    font-size: 1.2rem;
+}
+
+.pg-card h3,
+.pg-showcase-card h3 {
+    margin: 0.9rem 0 0.5rem;
+    font-size: 1rem;
+    color: #e2e8f0;
+}
+
+.pg-top {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+    gap: 1.25rem;
+    align-items: start;
+}
+
+.pg-note {
+    margin: 0.5rem 0 0;
+    color: #cbd5e1;
+    font-size: 0.9rem;
+    overflow-wrap: anywhere;
+}
+
+.pg-note a,
+.pg-state a {
+    color: var(--accent-gold, #fbbf24);
+    text-decoration: underline;
+}
+
+.pg-state {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.6rem;
+    color: #fecaca;
+}
+
+.pg-state p {
+    margin: 0;
+}
+
+/* Level */
+.pg-level {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 0.4rem 1rem;
+    margin: 0 0 0.6rem;
+}
+
+.pg-level-number {
+    font-family: var(--font-primary);
+    font-size: 2rem;
+    font-weight: 700;
+    color: #ffffff;
+    line-height: 1.1;
+}
+
+.pg-level-xp {
+    color: #cbd5e1;
+}
+
+.pg-bar {
+    position: relative;
+    height: 0.6rem;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.12);
+    border: 1px solid rgba(255, 255, 255, 0.25);
+    overflow: hidden;
+}
+
+.pg-bar-level {
+    height: 0.9rem;
+}
+
+.pg-bar-fill {
+    display: block;
+    height: 100%;
+    max-width: 100%;
+    background: #38bdf8;
+    border-radius: 999px 0 0 999px;
+}
+
+.pg-level-caption {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 0.25rem 1rem;
+    margin: 0.4rem 0 0;
+    color: #cbd5e1;
+    font-size: 0.9rem;
+}
+
+.pg-rules {
+    margin-top: 0.9rem;
+    color: #cbd5e1;
+    font-size: 0.9rem;
+}
+
+.pg-rules summary {
+    cursor: pointer;
+    min-height: 44px;
+    display: flex;
+    align-items: center;
+    color: #e2e8f0;
+    font-weight: 600;
+}
+
+.pg-rules ul {
+    margin: 0.25rem 0 0;
+    padding-left: 1.2rem;
+}
+
+.pg-rules li {
+    margin: 0.2rem 0;
+}
+
+/* Lifetime counts */
+.pg-totals {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(9.5rem, 1fr));
+    gap: 0.5rem 1rem;
+    margin: 0;
+}
+
+.pg-totals div {
+    min-width: 0;
+}
+
+.pg-totals dt {
+    color: #94a3b8;
+    font-size: 0.8rem;
+}
+
+.pg-totals dd {
+    margin: 0;
+    color: #ffffff;
+    font-size: 1.15rem;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+}
+
+/* Medallions */
+.pg-medal {
+    flex: 0 0 auto;
+    width: 28px;
+    height: 28px;
+    fill: currentColor;
+    stroke: rgba(255, 255, 255, 0.85);
+    stroke-width: 1.2;
+    stroke-linejoin: round;
+}
+
+.pg-medal.pg-rarity-common { color: #94a3b8; }
+.pg-medal.pg-rarity-rare { color: #3b82f6; }
+.pg-medal.pg-rarity-epic { color: #a855f7; }
+.pg-medal.pg-rarity-legendary { color: #f59e0b; }
+.pg-medal.pg-rarity-other { color: #64748b; }
+
+.pg-medal.pg-medal-locked {
+    fill: none;
+    stroke: currentColor;
+    stroke-dasharray: 2.5 2;
+    opacity: 0.9;
+}
+
+/* Chips and rows */
+.pg-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    max-width: 100%;
+    padding: 0.3rem 0.7rem 0.3rem 0.4rem;
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.35);
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    color: #f1f5f9;
+    vertical-align: middle;
+}
+
+.pg-chip-text {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.15;
+    text-align: left;
+}
+
+.pg-chip-name {
+    font-weight: 600;
+    font-size: 0.9rem;
+    overflow-wrap: anywhere;
+}
+
+.pg-chip-rarity,
+.pg-rarity-word {
+    color: #cbd5e1;
+    font-size: 0.72rem;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.pg-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+    list-style: none;
+    margin: 0.6rem 0 0;
+    padding: 0;
+}
+
+.pg-row li {
+    min-width: 0;
+    max-width: 100%;
+}
+
+/* Milestones and the collection */
+.pg-milestones,
+.pg-badges {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr));
+    gap: 0.75rem;
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.pg-milestones li,
+.pg-badge {
+    min-width: 0;
+    padding: 0.75rem 0.85rem;
+    border-radius: 12px;
+    background: rgba(0, 0, 0, 0.28);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.pg-badge-earned,
+.pg-badge-imported {
+    border-color: rgba(52, 211, 153, 0.55);
+    background: rgba(6, 78, 59, 0.3);
+}
+
+.pg-badge-locked {
+    border-style: dashed;
+}
+
+.pg-milestone-head {
+    display: flex;
+    align-items: center;
+    gap: 0.55rem;
+}
+
+.pg-milestone-name {
+    display: flex;
+    flex-direction: column;
+    min-width: 0;
+    line-height: 1.2;
+    overflow-wrap: anywhere;
+    color: #ffffff;
+}
+
+.pg-badge-description {
+    margin: 0.45rem 0 0.5rem;
+    color: #cbd5e1;
+    font-size: 0.88rem;
+}
+
+.pg-badge-count {
+    margin: 0.4rem 0 0;
+    color: #cbd5e1;
+    font-size: 0.85rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.pg-state-word {
+    font-weight: 700;
+    color: #e2e8f0;
+}
+
+.pg-state-word.earned {
+    color: #6ee7b7;
+}
+
+.pg-group + .pg-group {
+    margin-top: 0.5rem;
+}
+
+.pg-group-note {
+    margin: 0 0 0.6rem;
+}
+
+.pg-group-count {
+    color: #94a3b8;
+    font-weight: 400;
+    font-size: 0.85rem;
+}
+
+/* Showcase editor */
+.pg-showcase,
+.pg-available {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+}
+
+.pg-showcase li,
+.pg-available li {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem 0.75rem;
+    min-width: 0;
+    padding: 0.5rem 0.6rem;
+    border-radius: 12px;
+    background: rgba(0, 0, 0, 0.22);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.pg-showcase-place {
+    flex: 0 0 auto;
+    width: 1.6rem;
+    height: 1.6rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    border-radius: 50%;
+    background: rgba(255, 255, 255, 0.14);
+    color: #ffffff;
+    font-size: 0.85rem;
+    font-weight: 700;
+}
+
+.pg-showcase-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin-left: auto;
+}
+
+.pg-available li .btn {
+    margin-left: auto;
+}
+
+.pg-showcase .btn,
+.pg-available .btn,
+.pg-actions .btn,
+#showcase-retry {
+    min-height: 44px;
+}
+
+.pg-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.9rem;
+}
+
+.pg-showcase-card .form-status {
+    margin-top: 0.75rem;
+}
+
+/* The copy on the profile page sits inside the profile grid. */
+.profile-card.pg-showcase-card .sp-sub {
+    color: #a8b8c8;
+}
+
+.profile-identity .pg-row {
+    margin-top: 0.6rem;
+}
+
+@media (max-width: 720px) {
+    .pg-card {
+        padding: 0.9rem 0.85rem 1rem;
+    }
+
+    .pg-showcase-actions,
+    .pg-available li .btn {
+        margin-left: 0;
+    }
+
+    .pg-showcase-actions {
+        flex: 1 0 100%;
+    }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+    .pg-bar-fill {
+        transition: width 0.4s ease;
+    }
+}

@@ -58,6 +58,7 @@ src/
 │   ├── common.rs          # header, footer, component gallery widgets
 │   ├── auth.rs            # sign-in and registration pages, form field
 │   ├── profile.rs         # profile: account, bankroll, transactions
+│   ├── progression/       # /progress, badge showcase, badge chips
 │   ├── pages.rs           # home, rules, help, 404
 │   ├── lobby/             # lobby
 │   ├── game/              # poker table
@@ -157,8 +158,10 @@ assets/                    # logos and textures
   is sent only when the tab becomes visible, at most six times a minute. REST:
   `GET /api/notifications?limit=20[&before=]`, `POST /api/notifications/read`
   (`{ids}` or `{through}`), `GET`/`POST /api/notifications/preferences`
-  (always the complete `{inApp:{six categories}, quietUntil}`; the form is on
-  the profile at `#notification-preferences`). Window events for other parts
+  (always the complete `{inApp:{six categories}, quietUntil}`, plus
+  `inApp.progression` when the server sent that member: its switch is shown
+  only then, and the member is never sent to a server that did not send it;
+  the form is on the profile at `#notification-preferences`). Window events for other parts
   of the app: `primo-presence` (CustomEvent, detail `{playerId, online}`),
   `primo-notify-reconnect` (each connect: re-read `/api/friends`),
   `primo-notify-social` (a friend item arrived or left the list, or
@@ -203,6 +206,46 @@ assets/                    # logos and textures
   online state is as fresh as the last read. Coded refusals:
   `CLUB_OWNERSHIP_LIMIT`, `CLUB_GAMES_OPEN`, `CLUB_ROSTER_FULL`. At phone widths the header's page links, with
   "Clubs", sit in a "Menu" disclosure (`#nav-toggle`, `#nav-menu`).
+- **Club leagues** (lobby: `services::league_service`,
+  `components::lobby::ClubLeagues`, mounted on the club page under the
+  games): seasons of scheduled club tournaments with a calendar, standings
+  in points (never chips) and, for managers, templates and the season
+  controls. A league game is a club tournament: its `club_game` inbox item
+  links to `/tournaments/:id` (the item's `detail.tournamentId`, else
+  `detail.tableId` when the detail has a `startsAt`; a tournament's room
+  carries the tournament's id), while a club cash table or an open seat
+  still links to `/clubs/:id`.
+- **Progress** (`services::progression_service`, `components/progression/`,
+  `/progress`): level, experience and badges. They are decoration only and
+  are never shown as chips, value or standing. `GET /api/achievements`
+  (public, read once) is the catalog and the rules: experience per event,
+  the level step and how many badges a profile may feature all come from
+  it, nothing is hard-coded. `GET /api/players/me/progression` is the
+  player's level, experience, lifetime counts, every badge with its
+  progress, and the next milestone of each metric; the level bar is
+  `(xp - levelStartXp) / (nextLevelXp - levelStartXp)`, full when the span
+  is zero. A badge is earned when `unlocked` says so, never because a time
+  is present: an entry with `imported: true` reads "Earned before tracking
+  began" with no date. The showcase (on `/progress` and on the profile)
+  sends the whole ordered list with `PUT /api/profiles/me/badges
+  {badgeIds}` (`[]` clears); the selection is checked locally first, and
+  `INVALID_BADGES`, `BADGE_LOCKED`, `PROFILE_NOT_FOUND` ("create your
+  profile first", with a link) and 503 (read progress again, then retry)
+  each have their own message. `GET /api/profiles/:playerId/achievements`
+  is another player's showcase (`featured_badges_of`; a private profile
+  answers an empty list). Inbox items of kind `progression` read "You
+  reached level 2. You earned the badge …", link to `/progress`, and obey
+  the `inApp.progression` switch. The window event `primo-progress` means
+  "progress may have changed": it fires for a new `progression` item, after
+  a showcase change, on sign-in and sign-out, and when a part of the app
+  calls `progression_service::announce()` (the table does after a hand it
+  played). Listeners call `my_progression()`, which is shared: concurrent
+  callers get one request and an answer younger than 3 s is reused unless
+  `announce()` marked it out of date; `latest()` is the kept answer without
+  a request. Nothing private is kept past a sign-out or a change of
+  account. `BadgeChip`, `BadgeRow` and `Medallion` draw a badge: the server
+  sends no art, so each rarity has a simple shape, always next to the name
+  and the rarity in words.
 - **Password recovery** (`/forgot-password`, `/reset-password`): the same
   confirmation whatever the address; a reset takes the 48-character emailed
   code or recovery key and a password of 8-128 characters with upper case,

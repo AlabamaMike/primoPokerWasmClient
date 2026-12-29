@@ -1067,6 +1067,7 @@ impl GamePage {
         html! {
             <section class="pp-panel pp-log" aria-labelledby="pp-log-title">
                 <h2 id="pp-log-title" class="pp-panel-title">{"Hand history"}</h2>
+                { self.view_progress_moment() }
                 <div class="pp-lines" ref={self.log_ref.clone()} role="log" aria-label="Hand history" tabindex="0">
                     if self.log.is_empty() {
                         <p class="pp-empty">{"Bets, folds and new cards are listed here as they happen."}</p>

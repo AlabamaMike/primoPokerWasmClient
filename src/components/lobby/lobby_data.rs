@@ -36,7 +36,7 @@ const FILTER_KEY: &str = "primo_poker_room_filters_v2";
 const SORT_KEY: &str = "primo_poker_room_sort";
 /// Tables asked for per listing request, and how many pages are followed.
 const LISTING_PAGE_SIZE: usize = 100;
-const LISTING_MAX_PAGES: usize = 4;
+const LISTING_MAX_PAGES: usize = 10;
 /// Occupied tables the browser does not remember whose players are looked up
 /// per refresh.
 const EXTRA_DETAIL_LOOKUPS: usize = 6;
@@ -1534,11 +1534,32 @@ impl SocialAction {
 #[derive(Debug, Clone, PartialEq)]
 pub enum ProfileInfo {
     /// The player has made their profile public.
-    Public { display_name: String, bio: String },
+    /// `featured_badge_ids`: the badges the player chose to show, in their
+    /// order (`featuredBadgeIds`; ids of the public achievement catalog).
+    Public { display_name: String, bio: String, featured_badge_ids: Vec<String> },
     /// The player has no public profile (private, or never set one up).
     Private,
     /// The server has no profiles, or could not be asked.
     Unavailable,
+}
+
+/// `featuredBadgeIds` of a public profile: non-empty text ids, in order,
+/// without repeats. Absent on servers before player progression.
+fn featured_badge_ids(profile: &Value) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    for id in profile
+        .get("featuredBadgeIds")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+    {
+        if !id.is_empty() && !ids.iter().any(|known| known == id) {
+            ids.push(id.to_string());
+        }
+    }
+    ids
 }
 
 pub async fn fetch_profile(player_id: &str) -> ProfileInfo {
@@ -1551,6 +1572,7 @@ pub async fn fetch_profile(player_id: &str) -> ProfileInfo {
                 .unwrap_or_default()
                 .trim()
                 .to_string(),
+            featured_badge_ids: featured_badge_ids(&profile),
         },
         // 404 "Profile unavailable" (private) or "Profile not found" (never set up).
         Err(PokerError::GameError(message))
@@ -2074,6 +2096,14 @@ mod release_5a1_tests {
         assert!(watch_refusal(Some("TABLE_UNAVAILABLE"), None, "Table unavailable").contains("no longer in the public list"));
         assert!(watch_refusal(Some("WATCH_LIMIT"), None, "Seat watch limit reached").contains("already watching 20"));
         assert!(watch_refusal(None, None, "Table unavailable or watch limit reached").contains("either"));
+    }
+
+    #[test]
+    fn featured_badges_are_read_in_order() {
+        let profile = json!({"displayName": "x", "featuredBadgeIds": ["first-win", "", "first-hand", "first-win", 7]});
+        assert_eq!(featured_badge_ids(&profile), ["first-win", "first-hand"]);
+        assert!(featured_badge_ids(&json!({"displayName": "x"})).is_empty());
+        assert!(featured_badge_ids(&json!({"featuredBadgeIds": null})).is_empty());
     }
 
     #[test]

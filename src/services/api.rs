@@ -95,6 +95,8 @@ struct ErrorDetails {
     /// `error.resetAt`: when a daily allowance starts again (Unix ms).
     reset_at: Option<f64>,
     restriction: Option<Restriction>,
+    /// The HTTP status of the refusal (set for answers of this module).
+    status: Option<u16>,
 }
 
 impl ErrorDetails {
@@ -195,6 +197,11 @@ pub fn error_limit(error: &PokerError) -> Option<u64> {
 /// refusal is about starts again (`DAILY_DEPOSIT_LIMIT`).
 pub fn error_reset_at(error: &PokerError) -> Option<f64> {
     details_of(error)?.reset_at
+}
+
+/// The HTTP status of a refusal, e.g. `404` for an answer without a code.
+pub fn error_status(error: &PokerError) -> Option<u16> {
+    details_of(error)?.status
 }
 
 /// The restriction a refused sign-in states (`403 ACCOUNT_RESTRICTED`).
@@ -565,7 +572,9 @@ async fn request_envelope<B: Serialize>(
             error_message(&value)
                 .unwrap_or_else(|| format!("Request failed with status {}", status))
         };
-        remember_details(&message, error_details(&value, retry_after.map(u64::from)));
+        let mut details = error_details(&value, retry_after.map(u64::from));
+        details.status = Some(status);
+        remember_details(&message, details);
         return Err(if status == 401 {
             PokerError::AuthenticationError(message)
         } else {

@@ -1028,6 +1028,7 @@ impl Component for LobbyPage {
                                     </span>
                                 }
                             </p>
+                            <super::level_summary::LevelSummary />
                             if !self.social.incoming.is_empty() {
                                 <button type="button" class="lobby-requests-btn"
                                     onclick={link.callback(|_: MouseEvent| LobbyMsg::ShowRequests)}>
