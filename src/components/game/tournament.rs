@@ -504,6 +504,11 @@ impl GamePage {
     /// `spectate_table` named a table the event does not have (it closed
     /// between the event we hold and the click): back to table one.
     pub(super) fn board_unknown(&mut self) -> bool {
+        if !self.opened {
+            // Refused at the connection itself (`&table=N` in the socket
+            // URL): close 4000 follows; see `board_refused`.
+            return self.board_refused();
+        }
         let Some((number, _)) = self.tourney.switch.take() else { return false };
         self.tourney.chosen = None;
         if number == 1 {
@@ -514,6 +519,21 @@ impl GamePage {
             self.spectate(1);
         }
         true
+    }
+
+    /// The socket was opened on a table the event no longer has (it closed
+    /// while we were away): forget the choice; the next connection follows
+    /// table one. True the first time (frame and close both report it).
+    pub(super) fn board_refused(&mut self) -> bool {
+        let Some(number) = self.tourney.chosen.take() else { return false };
+        self.tourney.switch = None;
+        self.system(format!("Table {} is no longer in play; showing table 1", number));
+        true
+    }
+
+    /// The table a spectator's new connection should open on.
+    pub(super) fn connect_board(&self) -> Option<u32> {
+        self.tourney.chosen.filter(|_| self.is_tournament() && !self.in_event())
     }
 
     /// Ask the socket to follow a table. False without a connection.
@@ -529,7 +549,8 @@ impl GamePage {
     /// spectator had chosen.
     pub(super) fn resume_spectating(&mut self) {
         if let Some(number) = self.tourney.chosen {
-            if self.is_tournament() && !self.in_event() {
+            // (Not needed when the connection was opened on that table.)
+            if self.is_tournament() && !self.in_event() && self.socket_board != Some(number) {
                 self.spectate(number);
             }
         }

@@ -364,7 +364,12 @@ impl Component for CreateRoomModal {
                 wasm_bindgen_futures::spawn_local(async move {
                     match lobby_data::create_table(&config, betting, club_id.as_deref()).await {
                         Ok(room) => link.send_message(CreateRoomMsg::Created(room)),
-                        Err(error) => link.send_message(CreateRoomMsg::Failed(error_text(error))),
+                        Err(error) => {
+                            let code = crate::services::api::error_code(&error);
+                            let text = error_text(error);
+                            let text = crate::services::tournament_service::club_hosting_refusal(code.as_deref(), &text).unwrap_or(text);
+                            link.send_message(CreateRoomMsg::Failed(text));
+                        }
                     }
                 });
                 true
@@ -377,9 +382,7 @@ impl Component for CreateRoomModal {
             }
             CreateRoomMsg::Failed(error) => {
                 self.creating = false;
-                self.server_error = Some(
-                    crate::services::tournament_service::club_hosting_refusal(&error).unwrap_or(error),
-                );
+                self.server_error = Some(error);
                 true
             }
             CreateRoomMsg::Close => {

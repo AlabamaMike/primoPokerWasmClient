@@ -51,9 +51,15 @@ pub fn read_auth() -> Auth {
 /// we may host (owner or manager: they can close an empty cash table).
 /// From the club's lobby (`club_service::club_lobby`), which only active
 /// members can read.
-pub async fn club_of_game(club_id: &str) -> Result<(String, bool), PokerError> {
-    let club = crate::services::club_service::club_lobby(club_id).await?;
-    Ok((club.name, club.role.can_host()))
+///
+/// `Err(true)`: the club answers "not found", which is what it tells
+/// anyone who is not (or no longer) an active member. `Err(false)`: the
+/// read failed for another reason and says nothing about membership.
+pub async fn club_of_game(club_id: &str) -> Result<(String, bool), bool> {
+    match crate::services::club_service::club_lobby(club_id).await {
+        Ok(club) => Ok((club.name, club.role.can_host())),
+        Err(error) => Err(crate::services::club_service::is_unavailable(&error)),
+    }
 }
 
 /// Current state of one table, or `None` when no such table exists.

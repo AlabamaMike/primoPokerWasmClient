@@ -6,6 +6,9 @@
 // `CONNECTION_LIMIT` in an `error` frame and closed with 4008, instead of
 // being refused with an HTTP 429 that a browser cannot read) and only accepts players who have already taken a seat through
 // `POST /api/tables/:id/join`.
+use std::cell::Cell;
+use std::rc::Rc;
+
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::future::{AbortHandle, Abortable};
 use futures::{SinkExt, StreamExt};
@@ -41,25 +44,36 @@ impl TableSocket {
     pub fn connect(
         table_id: &str,
         player_id: &str,
+        board: Option<u32>,
         on_event: Callback<TableEvent>,
     ) -> Result<Self, PokerError> {
         let token = api::access_token()
             .ok_or_else(|| PokerError::AuthenticationError("Please sign in again".to_string()))?;
+        // `&table=N`: the tournament table a spectator wants to follow from
+        // the start. A number the event does not have is answered (with
+        // `browser=1`) by an `error` frame with `INVALID_TABLE_NUMBER` and
+        // close 4000.
         let url = format!(
-            "{}/ws?token={}&tableId={}&browser=1",
+            "{}/ws?token={}&tableId={}&browser=1{}",
             config::ws_base(),
             token,
-            table_id
+            table_id,
+            board.filter(|number| *number > 1).map(|number| format!("&table={}", number)).unwrap_or_default()
         );
         let socket = WebSocket::open(&url)
             .map_err(|e| PokerError::WebSocketError(format!("Could not open connection: {}", e)))?;
         let (mut sink, mut stream) = socket.split();
 
         // Writer: forwards queued frames until the handle is dropped.
+        // Nothing is written once the reader has seen the close: a frame
+        // queued in that instant (a heartbeat, a click) would only log a
+        // browser error about a closing socket.
+        let closed = Rc::new(Cell::new(false));
         let (outgoing, mut queue) = unbounded::<String>();
+        let writer_closed = closed.clone();
         wasm_bindgen_futures::spawn_local(async move {
             while let Some(text) = queue.next().await {
-                if sink.send(Message::Text(text)).await.is_err() {
+                if writer_closed.get() || sink.send(Message::Text(text)).await.is_err() {
                     break;
                 }
             }
@@ -70,6 +84,9 @@ impl TableSocket {
         let (reader, registration) = AbortHandle::new_pair();
         let read_loop = async move {
             while let Some(message) = stream.next().await {
+                if message.is_err() {
+                    closed.set(true);
+                }
                 match message {
                     Ok(Message::Text(text)) => {
                         let (version, event) = TableEvent::parse_frame(&text);
@@ -91,6 +108,7 @@ impl TableSocket {
                     }
                 }
             }
+            closed.set(true);
             on_event.emit(TableEvent::Closed(1000, String::new()));
         };
         wasm_bindgen_futures::spawn_local(async move {

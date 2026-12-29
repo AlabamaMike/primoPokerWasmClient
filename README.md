@@ -128,26 +128,43 @@ assets/                    # logos and textures
   `services::support_service` holds all of these.
 - **Notifications** (`services::notification_service`, `components/notifications.rs`,
   `/notifications`): one socket for the whole app at
-  `wss://<api>/api/notifications/socket`, opened with the subprotocols
+  `wss://<api>/api/notifications/socket?browser=1`, opened with the subprotocols
   `["primo.notifications.v1", <access token>]` (the token is never in the URL
   or a log). It opens when a player is signed in, stays across pages, and is
   closed with all inbox state cleared when the session ends or the account
   changes. `notification_sync` frames replace the latest page and are
   reconciled by id (only ids above the highest seen raise a toast, never on
   the first load, during quiet time, for a disabled kind or on the inbox
-  page). Reconnects use jittered backoff from 500 ms to 8 s; a `4003` close
-  gets one token refresh (a second `4003` straight after signs out as a
-  restricted account); `1008` and repeatedly refused handshakes (most likely
-  the eight-connection limit, which a browser cannot tell from other
-  refusals) wait a minute. The literal `sync` is sent only when the tab
-  becomes visible or quiet time ends, at most six times a minute. REST:
+  page). The link counts as live only after the first snapshot of a
+  connection. With `browser=1` a refusal is readable: the socket opens for
+  one `{"type":"error","payload":{"code","error","retryAfter"?}}` frame and
+  closes, and `notification_service::ending` decides from the code first and
+  the close code second: `CONNECTION_LIMIT` (4008) shows the limit and
+  retries after `retryAfter` seconds (once a minute after three tries);
+  `AUTH_REQUIRED` (4001) renews the token once, which signs out when the
+  session is over; `TOKEN_EXPIRED` (4003) renews and reconnects;
+  `SESSION_REVOKED` (4003) clears the session and goes to sign-in with the
+  "ended by the server" notice. A browser can lose the last frame, so a bare
+  `4003` only renews the token and an unexplained refused handshake is
+  worked out with one ordinary request: neither is read as a ban or a
+  password reset. Other losses reconnect with jittered backoff from 500 ms
+  to 8 s; `1008` waits a minute. Three silent frames never raise a toast and
+  replace the badge with their `unread`: `club_changed {clubId, action}`,
+  `friendship_changed {ref}` (also drops that friendship's items from the
+  list) and `preferences_changed` (settings are read again; the form on the
+  profile follows). The server sends the held items itself when quiet time
+  ends or is cleared, so the client no longer asks then; the literal `sync`
+  is sent only when the tab becomes visible, at most six times a minute. REST:
   `GET /api/notifications?limit=20[&before=]`, `POST /api/notifications/read`
   (`{ids}` or `{through}`), `GET`/`POST /api/notifications/preferences`
   (always the complete `{inApp:{six categories}, quietUntil}`; the form is on
   the profile at `#notification-preferences`). Window events for other parts
   of the app: `primo-presence` (CustomEvent, detail `{playerId, online}`),
   `primo-notify-reconnect` (each connect: re-read `/api/friends`),
-  `primo-notify-social` (a friend item arrived or left the list) and
+  `primo-notify-social` (a friend item arrived or left the list, or
+  `friendship_changed`), `primo-friendship` (CustomEvent, detail `{ref}`),
+  `primo-club` (CustomEvent, detail `{clubId, action}`; `action` is `inbox`
+  when only a club item arrived or left), `primo-preferences` and
   `primo-inbox` (the module's own UI). Items link to `/lobby?panel=friends`,
   `/clubs/:id`,
   `/game/:id` (after looking at the table again), `/tournaments/:id`,
@@ -176,9 +193,15 @@ assets/                    # logos and textures
   output, and is masked on screen until a manager chooses "Show code".
   Inbox kinds `club_invite`, `club_request`, `club_joined`,
   `club_announcement`, `club_game` and `club_seat` (`ref` = club id) link to
-  `/clubs/<ref>`; when one arrives or is withdrawn the window event
-  `primo-club` (CustomEvent, detail `{clubId}`) makes an open club page or
-  club list read again. At phone widths the header's page links, with
+  `/clubs/<ref>`. The window event `primo-club` (CustomEvent, detail
+  `{clubId, action}`), fired for the socket's `club_changed` frame and when
+  a club item arrives or is withdrawn, makes the club list and an open club
+  page read again; for an action that can end access (`remove`, `ban`,
+  `leave`, `reject`, `decline`, `archive`, `suspend`) the open page is
+  cleared before the read. The page also reads again when live updates
+  reconnect and when the tab is shown again; it does not poll, so members'
+  online state is as fresh as the last read. Coded refusals:
+  `CLUB_OWNERSHIP_LIMIT`, `CLUB_GAMES_OPEN`, `CLUB_ROSTER_FULL`. At phone widths the header's page links, with
   "Clubs", sit in a "Menu" disclosure (`#nav-toggle`, `#nav-menu`).
 - **Password recovery** (`/forgot-password`, `/reset-password`): the same
   confirmation whatever the address; a reset takes the 48-character emailed

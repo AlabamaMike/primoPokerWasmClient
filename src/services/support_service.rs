@@ -130,6 +130,9 @@ pub struct Case {
     /// The reported player's id (reports only).
     #[serde(default)]
     pub target: Option<String>,
+    /// The reported player's username, as the server names them.
+    #[serde(default, rename = "targetUsername")]
+    pub target_username: Option<String>,
     #[serde(default)]
     pub state: String,
     #[serde(default)]
@@ -436,9 +439,11 @@ pub async fn revoke(which: &Revoke) -> Result<u32, PokerError> {
     Ok(value.get("revoked").and_then(Value::as_u64).unwrap_or(0) as u32)
 }
 
-/// The current password was not accepted (403 "Password required").
+/// The current password was not accepted (`403 PASSWORD_REQUIRED`, field
+/// `password`). The words are only the fallback for an answer without a code.
 pub fn is_wrong_password(error: &PokerError) -> bool {
-    matches!(error, PokerError::GameError(message) if message.contains("Password required"))
+    api::error_code(error).as_deref() == Some("PASSWORD_REQUIRED")
+        || matches!(error, PokerError::GameError(message) if message.contains("Password required"))
 }
 
 /// Issue a new offline recovery key (replacing any earlier one). The key is
@@ -521,9 +526,11 @@ pub async fn save_email_preferences(preferences: EmailPreferences) -> Result<Ema
     api::post("/api/account/notifications", &body, Auth::Bearer).await
 }
 
-/// The address has not been verified yet (409).
+/// The address has not been verified yet (`409 EMAIL_VERIFICATION_REQUIRED`).
+/// The words are only the fallback for an answer without a code.
 pub fn needs_verified_email(error: &PokerError) -> bool {
-    matches!(error, PokerError::GameError(message) if message.contains("Verify your email first"))
+    api::error_code(error).as_deref() == Some("EMAIL_VERIFICATION_REQUIRED")
+        || matches!(error, PokerError::GameError(message) if message.contains("Verify your email first"))
 }
 
 #[cfg(test)]
@@ -545,6 +552,12 @@ mod tests {
         assert_eq!(page.cases[0].game.as_deref(), Some("6db7daa2-269b-402e-a62c-c8b57f2a1bdf"));
         assert_eq!(page.cases[1].game, None);
         assert_eq!(page.cases[0].target.as_deref(), Some("0c5a8a9e-3f39-4a5e-9d0c-0c9d2f3f6a11"));
+        assert_eq!(page.cases[0].target_username, None);
+        let named: Case = serde_json::from_value(json!({"id": "c", "kind": "report", "subject": "s", "game": null,
+            "target": "0c5a8a9e-3f39-4a5e-9d0c-0c9d2f3f6a11", "targetUsername": "pt_bob", "state": "open",
+            "created": 1.0, "revision": 1, "updated": 1.0}))
+        .unwrap();
+        assert_eq!(named.target_username.as_deref(), Some("pt_bob"));
         let last = json!({"limit": 3, "offset": 0, "hasMore": false, "nextOffset": null});
         let page = page_from(Value::Array(rows.clone()), Some(&last), 0, 3).unwrap();
         assert_eq!((page.cases.len(), page.has_more, page.next_offset), (3, false, None));

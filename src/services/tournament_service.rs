@@ -129,6 +129,11 @@ pub struct Tournament {
     /// active members only (anyone else gets 404) and are left out of the
     /// public list.
     pub club_id: Option<String>,
+    /// `canManage`: the reader may manage registration. Sent with the event,
+    /// its registrations and the club lobby row; false for anyone else and
+    /// in the public list. Absent from servers before release 5B.1.
+    #[serde(default, rename = "canManage")]
+    pub can_manage_flag: Option<bool>,
     /// `texas_holdem` or `omaha`.
     pub game_type: String,
     /// `no_limit` or `pot_limit`.
@@ -231,10 +236,13 @@ impl Tournament {
 
     /// The signed-in player may manage registration (pause, remove, start,
     /// cancel): the creator, and for a club event every manager of the club.
-    /// The server does not name the managers; it shows them by sending the
-    /// queue (`waitlist`) with `/registrations`, as it does for the creator.
+    /// The server says so with `canManage`. Only a server that does not send
+    /// the field is second-guessed: the creator, or a club event whose
+    /// `/registrations` came with the queue (`waitlist`).
     pub fn can_manage(&self, player_id: &str) -> bool {
-        self.is_creator(player_id) || (self.club_id.is_some() && self.waitlist.is_some())
+        self.can_manage_flag.unwrap_or_else(|| {
+            self.is_creator(player_id) || (self.club_id.is_some() && self.waitlist.is_some())
+        })
     }
 
     /// The creator may start it now: on-demand, registering, minimum met.
@@ -300,20 +308,44 @@ pub struct NewTournament {
     pub club_id: Option<String>,
 }
 
-/// What the server answers (403) when a club game cannot be created: the
-/// player may not host there, or the club is at its limit of open rooms.
-pub const CLUB_HOSTING_REFUSED: &str = "Club hosting permission required or game limit reached";
+/// What a server before release 5B.1 answers (403) when a club game cannot
+/// be created, for both causes at once.
+const CLUB_HOSTING_REFUSED: &str = "Club hosting permission required or game limit reached";
 /// Open tables and tournaments a club may have at once.
 pub const CLUB_MAX_OPEN_ROOMS: u32 = 20;
 
-/// The plain text for a refused club game, when `message` is that refusal.
-pub fn club_hosting_refusal(message: &str) -> Option<String> {
-    message.contains(CLUB_HOSTING_REFUSED).then(|| {
-        format!(
+/// The plain text for a refused club game, from `error.code`:
+/// `CLUB_FORBIDDEN` (403, not a manager or owner), `CLUB_GAME_LIMIT` (409,
+/// 20 open rooms) and `CLUB_PASSWORD_UNSUPPORTED` (400). `None` for any
+/// other refusal.
+pub fn club_hosting_refusal(code: Option<&str>, message: &str) -> Option<String> {
+    match code {
+        Some("CLUB_FORBIDDEN") => Some("Not created. Only a manager or the owner of this club can open its games, and you are no longer one.".to_string()),
+        Some("CLUB_GAME_LIMIT") => Some(format!(
+            "Not created. The club already has its {} open tables and tournaments. Close an empty table or wait for a tournament to finish, then try again.",
+            CLUB_MAX_OPEN_ROOMS
+        )),
+        Some("CLUB_PASSWORD_UNSUPPORTED") => Some("Not created. Club games are for members and cannot have a password.".to_string()),
+        // A server that does not tell the causes apart.
+        _ if message.contains(CLUB_HOSTING_REFUSED) => Some(format!(
             "Not created. Either you are no longer a manager or owner of this club, or the club already has its {} open tables and tournaments. Close an empty table or wait for a tournament to finish, then try again.",
             CLUB_MAX_OPEN_ROOMS
-        )
-    })
+        )),
+        _ => None,
+    }
+}
+
+/// What a club member who is not a manager is told when they try to manage
+/// a club event (`403 CLUB_FORBIDDEN`).
+pub const CLUB_MANAGER_ONLY: &str = "Only a manager or the owner of the club can do that.";
+
+/// The message of a failed tournament action, with the coded refusals that
+/// have their own wording already put in the player's terms.
+pub fn action_error_text(error: PokerError) -> String {
+    match api::error_code(&error).as_deref() {
+        Some("CLUB_FORBIDDEN") => CLUB_MANAGER_ONLY.to_string(),
+        _ => error_text(error),
+    }
 }
 
 /// One page of the public list.
@@ -669,9 +701,23 @@ mod tests {
     }
 
     #[test]
+    fn can_manage_field_wins_over_the_inference() {
+        assert!(event(json!({"clubId": "c1", "canManage": true})).can_manage("someone"));
+        // A demoted manager: the queue may still be on screen, the field says no.
+        assert!(!event(json!({"clubId": "c1", "canManage": false, "waitlist": []})).can_manage("someone"));
+        assert!(!event(json!({"canManage": false})).can_manage("host"));
+        assert_eq!(event(json!({})).can_manage_flag, None);
+    }
+
+    #[test]
     fn club_hosting_refusal_is_explained() {
-        assert!(club_hosting_refusal("Club hosting permission required or game limit reached").unwrap().contains("20 open"));
-        assert_eq!(club_hosting_refusal("Invalid tournament settings"), None);
+        assert!(club_hosting_refusal(Some("403"), "Club hosting permission required or game limit reached").unwrap().contains("Either"));
+        let forbidden = club_hosting_refusal(Some("CLUB_FORBIDDEN"), "Club owner or manager required").unwrap();
+        assert!(forbidden.contains("no longer one") && !forbidden.contains("20"));
+        let limit = club_hosting_refusal(Some("CLUB_GAME_LIMIT"), "Close an open club game first").unwrap();
+        assert!(limit.contains("20 open") && !limit.contains("manager"));
+        assert!(club_hosting_refusal(Some("CLUB_PASSWORD_UNSUPPORTED"), "x").unwrap().contains("password"));
+        assert_eq!(club_hosting_refusal(None, "Invalid tournament settings"), None);
     }
 
     #[test]

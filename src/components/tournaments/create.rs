@@ -399,7 +399,12 @@ impl Component for CreateTournamentModal {
                 wasm_bindgen_futures::spawn_local(async move {
                     match tournaments::create_tournament(&settings).await {
                         Ok(tournament) => link.send_message(Msg::Created(tournament)),
-                        Err(error) => link.send_message(Msg::Failed(error_text(error))),
+                        Err(error) => {
+                            let code = crate::services::api::error_code(&error);
+                            let text = error_text(error);
+                            let text = tournaments::club_hosting_refusal(code.as_deref(), &text).unwrap_or(text);
+                            link.send_message(Msg::Failed(text));
+                        }
                     }
                 });
                 true
@@ -440,7 +445,7 @@ impl Component for CreateTournamentModal {
                 self.server_error = Some(if error.contains("Invalid tournament settings") {
                     "The server did not accept these settings. Check the values and try again.".to_string()
                 } else {
-                    tournaments::club_hosting_refusal(&error).unwrap_or(error)
+                    error
                 });
                 true
             }

@@ -509,13 +509,37 @@ pub async fn fetch_hands(limit: u32, offset: u32, format: FormatFilter, game: Ga
     page_from(&value, offset)
 }
 
+/// What to say when the server refuses the list's query
+/// (`400 INVALID_ACTIVITY_QUERY`, `field` = the parameter it rejects).
+/// `None` for any other error.
+pub fn query_refusal(error: &PokerError) -> Option<String> {
+    if api::error_code(error).as_deref() != Some("INVALID_ACTIVITY_QUERY") {
+        return None;
+    }
+    Some(query_refusal_text(api::error_field(error).as_deref()))
+}
+
+fn query_refusal_text(field: Option<&str>) -> String {
+    let what = match field {
+        Some("format") => "the cash or tournament filter".to_string(),
+        Some("gameType") => "the game filter".to_string(),
+        Some("tableId") => "the table filter".to_string(),
+        Some("limit") | Some("offset") => "the page position".to_string(),
+        Some(other) if !other.is_empty() => format!("the setting \"{}\"", other),
+        _ => "one of the filters".to_string(),
+    };
+    format!("The server did not accept {} of this list. Choose the filter again, or reload the page.", what)
+}
+
 /// Whether text looks like a game id (a UUID), which is all the server accepts.
 pub fn is_game_id(text: &str) -> bool {
     uuid::Uuid::parse_str(text.trim()).is_ok()
 }
 
 fn is_not_available(error: &PokerError) -> bool {
-    matches!(error, PokerError::GameError(message)
+    // `400 INVALID_ACTIVITY_QUERY` for an id the server does not accept.
+    api::error_code(error).as_deref() == Some("INVALID_ACTIVITY_QUERY")
+        || matches!(error, PokerError::GameError(message)
         if message.contains("Hand not found")
             || message.contains("Invalid activity query")
             || message.starts_with("Request failed with status 404")
@@ -818,6 +842,10 @@ mod tests {
         assert!(!is_game_id("nope"));
         assert!(is_not_available(&PokerError::GameError("Hand not found".to_string())));
         assert!(is_not_available(&PokerError::GameError("Invalid activity query".to_string())));
+        assert!(query_refusal_text(Some("format")).contains("the cash or tournament filter"));
+        assert!(query_refusal_text(Some("bogus")).contains("the setting \"bogus\""));
+        assert!(query_refusal_text(None).contains("one of the filters"));
+        assert_eq!(query_refusal(&PokerError::GameError("Hand not found".to_string())), None);
         assert!(!is_not_available(&PokerError::GameError("Too many requests. Wait a moment and try again.".to_string())));
         assert!(!is_not_available(&PokerError::NetworkError("down".to_string())));
     }

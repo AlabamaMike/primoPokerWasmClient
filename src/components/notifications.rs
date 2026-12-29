@@ -331,7 +331,14 @@ pub fn notifications_page() -> Html {
         },
         LiveLink::Limited => html! {
             <p class="nt-status" id="nt-status" role="status">
-                {"Live updates could not connect in this tab. An account can have eight tabs or devices connected at once: close one you are not using and this tab connects within a minute or so. Until then the list updates when you open or refresh it. "}
+                { match view.limit_retry {
+                    // The server said so (`CONNECTION_LIMIT`).
+                    Some(seconds) => format!(
+                        "This account already has eight tabs or devices connected for live updates, which is the limit. Close one you are not using: this tab tries again in about {} second{}. Until then the list updates when you open or refresh it. ",
+                        seconds, if seconds == 1 { "" } else { "s" }
+                    ),
+                    None => "Live updates could not connect in this tab. An account can have eight tabs or devices connected at once: close one you are not using and this tab connects within a minute or so. Until then the list updates when you open or refresh it. ".to_string(),
+                } }
                 <button type="button" class="nt-link" onclick={on_refresh.clone()} disabled={*busy}>{"Refresh now"}</button>
             </p>
         },
@@ -443,21 +450,87 @@ pub fn notification_preferences_form() -> Html {
     let note = use_state(|| None::<Result<String, String>>);
     let saving = use_state(|| false);
 
+    // Bumped when another tab or device saved the settings
+    // (`preferences_changed` on the notification socket).
+    let elsewhere = use_state(|| 0u32);
     {
-        let (stored, chosen, quiet, load_error) = (stored.clone(), chosen.clone(), quiet.clone(), load_error.clone());
+        let elsewhere = elsewhere.clone();
         use_effect_with((), move |_| {
-            wasm_bindgen_futures::spawn_local(async move {
-                match service::fetch_preferences().await {
-                    Ok(preferences) => {
-                        let preferences = preferences.normalized(js_sys::Date::now());
-                        chosen.set(preferences.in_app);
-                        quiet.set(if preferences.quiet_until > 0 { Quiet::Keep } else { Quiet::Off });
-                        stored.set(Some(preferences));
-                        load_error.set(None);
-                    }
-                    Err(error) => load_error.set(Some(describe_error(&error))),
-                }
+            let count = std::rc::Rc::new(std::cell::Cell::new(0u32));
+            let listener = web_sys::window().map(|window| {
+                EventListener::new(&window, service::PREFERENCES_EVENT, move |_| {
+                    count.set(count.get() + 1);
+                    elsewhere.set(count.get());
+                })
             });
+            move || drop(listener)
+        });
+    }
+    // A read that failed is tried again by itself (bumping `retry`), so a
+    // passing network or server hiccup never leaves the form disabled.
+    let retry = use_state(|| 0u32);
+    {
+        let (stored, chosen, quiet, load_error, note, saving, retry) = (
+            stored.clone(),
+            chosen.clone(),
+            quiet.clone(),
+            load_error.clone(),
+            note.clone(),
+            saving.clone(),
+            retry.clone(),
+        );
+        use_effect_with((*elsewhere, *retry), move |(elsewhere, attempt)| {
+            let (again, attempt) = (*elsewhere > 0, *attempt);
+            let show = {
+                let (stored, chosen, quiet) = (stored.clone(), chosen.clone(), quiet.clone());
+                move |preferences: Preferences| {
+                    let preferences = preferences.normalized(js_sys::Date::now());
+                    chosen.set(preferences.in_app);
+                    quiet.set(if preferences.quiet_until > 0 { Quiet::Keep } else { Quiet::Off });
+                    stored.set(Some(preferences));
+                }
+            };
+            // What the tab already knows makes the form usable at once.
+            if stored.is_none() {
+                if let Some(known) = service::known_preferences() {
+                    show(known);
+                }
+            }
+            let mut timer = None;
+            // This tab's own save comes back as the same frame: its answer
+            // is already on screen.
+            if !(again && *saving) {
+                let pending = std::rc::Rc::new(std::cell::RefCell::new(None::<gloo_timers::callback::Timeout>));
+                timer = Some(pending.clone());
+                wasm_bindgen_futures::spawn_local(async move {
+                    match service::fetch_preferences().await {
+                        Ok(preferences) => {
+                            let fresh = preferences.normalized(js_sys::Date::now());
+                            if again && stored.is_some() && *stored != Some(fresh) {
+                                note.set(Some(Ok("Updated: these settings were changed in another tab or on another device.".to_string())));
+                            }
+                            show(preferences);
+                            load_error.set(None);
+                        }
+                        Err(error) => {
+                            // Only an empty form reports the failure.
+                            if stored.is_none() && service::known_preferences().is_none() {
+                                load_error.set(Some(describe_error(&error)));
+                            }
+                            if let Some(wait) = service::preferences_retry_ms(attempt) {
+                                *pending.borrow_mut() =
+                                    Some(gloo_timers::callback::Timeout::new(wait, move || retry.set(attempt + 1)));
+                            }
+                        }
+                    }
+                });
+            }
+            // Leaving the page cancels a waiting retry.
+            move || drop(timer)
+        });
+    }
+    {
+        use_effect_with((), move |_| {
             // Arriving from the inbox page's link: bring the section into view.
             let wanted = web_sys::window()
                 .and_then(|window| window.location().hash().ok())

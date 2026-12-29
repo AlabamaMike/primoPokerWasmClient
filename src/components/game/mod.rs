@@ -28,11 +28,11 @@ use yew::prelude::*;
 use yew_router::scope_ext::RouterScopeExt;
 
 use crate::services::protocol::{
-    CardDto, ChatRefusal, GameStateDto, HandResultDto, MuteEnd, PlayerDto, TableConfig, TableEvent, TableSnapshot,
+    CardDto, ChatRefusal, CloseCause, GameStateDto, HandResultDto, MuteEnd, PlayerDto, TableConfig, TableEvent, TableSnapshot,
 };
 use crate::services::websocket_service::{self, TableSocket};
 use crate::services::tournament_service::{Tournament, TournamentStatus};
-use crate::services::{api, auth_service, table_service, tournament_service};
+use crate::services::{api, auth_service, notification_service, table_service, tournament_service};
 use crate::types::{AppRoute, PokerError, User};
 
 /// Reconnection attempts before giving up: with the backoff below that is
@@ -67,11 +67,6 @@ const CONNECTION_LIMIT_TEXT: &str =
     "This table is already open in four tabs or devices for your account, which is the most a table allows. Close one of them.";
 /// Tries after `CONNECTION_LIMIT` before reconnecting is given up.
 const MAX_LIMIT_RETRIES: u32 = 6;
-/// Fallback for a server that refuses the fifth connection before it opens.
-const TOO_MANY_SOCKETS_TEXT: &str =
-    "The table is not accepting a connection from this browser. A table allows four connections per player: if this table is open in other tabs or on other devices, close one of them.";
-/// Close code of a connection over the per-player limit.
-const LIMIT_CLOSE_CODE: u16 = 4008;
 const MAX_RESEAT_ATTEMPTS: u8 = 3;
 const MAX_REPAIR_ATTEMPTS: u8 = 3;
 /// Presence repairs allowed over the whole life of the page.
@@ -361,8 +356,10 @@ pub struct GamePage {
     action_note: Option<(&'static str, f64)>,
     /// This connection got as far as `connection_established`.
     opened: bool,
-    /// Connections in a row that were refused before opening.
-    failed_opens: u32,
+    /// The tournament table the current connection was opened on
+    /// (`&table=N`), when a spectator had chosen one.
+    socket_board: Option<u32>,
+    _club_events: EventListener,
     /// Credential rechecks after `4003` closes since the last state reply.
     session_rechecks: u32,
     /// When the table last closed the connection for sending too much.
@@ -460,7 +457,10 @@ pub struct GamePage {
 
 pub enum GameMsg {
     /// The club of this game was read: (club id, name and whether we host).
-    ClubLoaded(String, Result<(String, bool), String>),
+    /// `Err(true)`: the club says we are not a member (any more).
+    ClubLoaded(String, Result<(String, bool), bool>),
+    /// A club changed (`primo-club` window event, with its club id).
+    ClubChanged(String),
     /// A manager asks to close the empty club table (true), or backs out.
     AskClose(bool),
     CloseTable,
@@ -608,6 +608,16 @@ impl Component for GamePage {
                 EventListener::new(&window, "online", move |_| online.emit(())),
             ]
         };
+        // The notification socket's silent `club_changed` frames, passed on
+        // by the app shell: our role or membership in a club changed.
+        let club_events = {
+            let link = ctx.link().clone();
+            let window = web_sys::window().expect("the page runs in a browser window");
+            EventListener::new(&window, notification_service::CLUB_EVENT, move |event| {
+                let club_id = crate::components::clubs::event_club(event).unwrap_or_default();
+                link.send_message(GameMsg::ClubChanged(club_id));
+            })
+        };
         let visibility = {
             let document = web_sys::window()
                 .and_then(|window| window.document())
@@ -663,7 +673,8 @@ impl Component for GamePage {
             action_in_doubt: false,
             action_note: None,
             opened: false,
-            failed_opens: 0,
+            socket_board: None,
+            _club_events: club_events,
             session_rechecks: 0,
             rate_closed_at: None,
             halted: false,
@@ -748,11 +759,33 @@ impl Component for GamePage {
         match msg {
             GameMsg::ClubLoaded(id, result) => {
                 let Some(club) = self.club.as_mut().filter(|club| club.id == id) else { return false };
-                // (A failure leaves the plain "Club game" label.)
-                let Ok((name, can_host)) = result else { return false };
-                club.name = name;
-                club.can_host = can_host;
+                match result {
+                    Ok((name, can_host)) => {
+                        club.name = name;
+                        club.can_host = can_host;
+                        if !can_host {
+                            self.close_confirm = false;
+                        }
+                    }
+                    // The club is closed to us; so are its games, whether
+                    // or not the table's socket has said so yet.
+                    Err(true) if matches!(self.stage, Stage::Live | Stage::BuyIn | Stage::Joining) => {
+                        self.end_club(ClubGone::Revoked);
+                    }
+                    // (Any other failure leaves the label as it is.)
+                    Err(_) => return false,
+                }
                 true
+            }
+            GameMsg::ClubChanged(id) => {
+                // Our role may have changed (the Close table control), or
+                // our membership ended: read the club again.
+                if self.club.as_ref().is_some_and(|club| id.is_empty() || club.id == id)
+                    && !matches!(self.stage, Stage::ClubGone(_))
+                {
+                    self.read_club(ctx);
+                }
+                false
             }
             GameMsg::AskClose(open) => {
                 self.close_confirm = open && self.can_close_table();
@@ -1656,10 +1689,15 @@ impl GamePage {
             return;
         }
         self.club = Some(ClubRef { id: id.to_string(), name: String::new(), can_host: false });
-        let (id, link) = (id.to_string(), ctx.link().clone());
+        self.read_club(ctx);
+    }
+
+    fn read_club(&self, ctx: &Context<Self>) {
+        let Some(id) = self.club.as_ref().map(|club| club.id.clone()) else { return };
+        let link = ctx.link().clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result = table_service::club_of_game(&id).await;
-            link.send_message(GameMsg::ClubLoaded(id, result.map_err(error_text)));
+            link.send_message(GameMsg::ClubLoaded(id, result));
         });
     }
 
@@ -1749,9 +1787,11 @@ impl GamePage {
         self.last_ack = None;
         self.repairing = false;
         self.repair_timer = None;
+        self.socket_board = self.connect_board();
         match TableSocket::connect(
             &ctx.props().room_id,
             &self.my_id(),
+            self.socket_board,
             ctx.link().callback(GameMsg::Event),
         ) {
             Ok(socket) => self.socket = Some(socket),
@@ -1935,7 +1975,6 @@ impl GamePage {
             TableEvent::Connected => {
                 let reconnected = self.reconnects > 0 || self.hand_open;
                 self.opened = true;
-                self.failed_opens = 0;
                 self.limit_refusals = 0;
                 self.limit_hit = None;
                 self.connected = true;
@@ -2264,8 +2303,31 @@ impl GamePage {
                 if self.leaving {
                     return false;
                 }
+                // What the close means: the frame the table sent before it
+                // decides (`limit_hit`, `club_revoked`, `restriction`);
+                // the close code with its reason is the fallback for a
+                // lost frame. A bare 4003 or a 1006 is never read as a
+                // ban, a removal or an ended session: it only leads to a
+                // check of the sign-in or to a reconnect.
+                let cause = CloseCause::of(code, &reason);
                 let limit = self.limit_hit.take();
-                if code == LIMIT_CLOSE_CODE || limit.is_some() {
+                if cause == CloseCause::UnknownBoard || (!opened && self.socket_board.is_some() && code == 4000) {
+                    // The table a spectator had chosen is gone; connect
+                    // again on table one, without counting a failure.
+                    self.board_refused();
+                    self.retry = None;
+                    self.reconnect_in(ctx, 300);
+                    return true;
+                }
+                if cause == CloseCause::EventEnded {
+                    // A club tournament is over and its sockets are closed
+                    // for good. One lookup shows the final result in case
+                    // `tournament_complete` was lost.
+                    self.retry = None;
+                    self.load_table(ctx);
+                    return true;
+                }
+                if cause == CloseCause::ConnectionLimit || limit.is_some() {
                     // One connection too many for this player; the four
                     // already open are untouched. Try again when the table
                     // says (a tab may have been closed by then), a few times.
@@ -2284,18 +2346,18 @@ impl GamePage {
                     }
                     return true;
                 }
-                if self.club_revoked || reason.eq_ignore_ascii_case("club access revoked") {
+                if self.club_revoked || cause == CloseCause::ClubRevoked {
                     // The same close code as a restricted account or an
                     // expired session, but it is neither: the sign-in is
                     // fine, only this club's games are closed to us.
                     self.end_club(ClubGone::Revoked);
                     return true;
                 }
-                if self.club.is_some() && code == 1000 && reason.eq_ignore_ascii_case("table closed") {
+                if self.club.is_some() && cause == CloseCause::TableClosed {
                     self.end_club(ClubGone::Closed);
                     return true;
                 }
-                let restricted = self.restriction.is_some() || reason.eq_ignore_ascii_case("account restricted");
+                let restricted = self.restriction.is_some() || cause == CloseCause::AccountRestricted;
                 if code == api::RESTRICTED_CLOSE_CODE && !restricted {
                     // "Session expired": the session this socket was opened
                     // with has run out or been revoked. Ask the server once
@@ -2362,15 +2424,6 @@ impl GamePage {
                     } else {
                         format!("The table closed the connection: {}", reason)
                     });
-                }
-                if !opened && !self.offline {
-                    // Refused before it opened. The browser does not say
-                    // why; a fifth connection for one player is refused
-                    // this way (HTTP 429 "Too many connections for this seat").
-                    self.failed_opens += 1;
-                    if self.failed_opens >= 2 {
-                        self.error = Some(TOO_MANY_SOCKETS_TEXT.to_string());
-                    }
                 }
                 if code == api::RESTRICTED_CLOSE_CODE || restricted {
                     // Suspended or banned by the staff: the server has ended

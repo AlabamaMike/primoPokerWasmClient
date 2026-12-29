@@ -532,9 +532,19 @@ pub fn failure_text(error: &PokerError) -> String {
         Some("CLUB_CONFLICT") => {
             return "That no longer applies: the club changed in the meantime. It has been reloaded; check and try again.".to_string()
         }
+        Some("CLUB_OWNERSHIP_LIMIT") => {
+            return format!("You already own {} clubs, which is the limit. Archive or transfer one first.", OWNED_MAX)
+        }
+        Some("CLUB_GAMES_OPEN") => {
+            return "Close every game of the club first. A club with an open table or tournament cannot be archived.".to_string()
+        }
+        Some("CLUB_ROSTER_FULL") => {
+            return "This club's roster is full (100 people, counting invitations, requests and bans).".to_string()
+        }
         Some("INVALID_CLUB_INPUT") => return "The server did not accept that. Check what you entered.".to_string(),
         _ => {}
     }
+    // Answers without a code (an older server): the same wording by message.
     match message {
         "Club ownership limit reached" => format!("You already own {} clubs, which is the limit. Archive or transfer one first.", OWNED_MAX),
         "Club roster full" => "This club's roster is full (100 people, counting invitations, requests and bans).".to_string(),

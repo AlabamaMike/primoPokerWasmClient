@@ -28,6 +28,9 @@ pub struct RoomCardProps {
     /// The player asked to be told when a seat opens here.
     #[prop_or_default]
     pub watching: bool,
+    /// When that watch runs out on the server (Unix ms).
+    #[prop_or_default]
+    pub watch_until: Option<f64>,
     /// A watch request for this table is in flight.
     #[prop_or_default]
     pub watch_busy: bool,
@@ -159,9 +162,15 @@ pub fn room_card(props: &RoomCardProps) -> Html {
                 <p class="room-note">
                     if table.waiting > 0 { {format!("{} waiting. ", table.waiting)} }
                     { if props.watching {
-                        "Every seat is taken. You will get a notification when a seat opens (the watch ends after 24 hours). It does not hold the seat for you."
+                        match props.watch_until {
+                            Some(until) => format!(
+                                "Every seat is taken. You will get a notification when a seat opens. The watch ends {} and does not hold the seat for you.",
+                                crate::components::tournaments::util::local_time(until)
+                            ),
+                            None => "Every seat is taken. You will get a notification when a seat opens (the watch ends after 24 hours). It does not hold the seat for you.".to_string(),
+                        }
                     } else {
-                        "Every seat is taken. A seat opens when a player leaves."
+                        "Every seat is taken. A seat opens when a player leaves.".to_string()
                     } }
                 </p>
             } else if too_expensive {
