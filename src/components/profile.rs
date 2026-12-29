@@ -373,7 +373,34 @@ struct ChipsFormProps {
     on_done: Callback<MouseEvent>,
 }
 
+/// The refusal of a deposit that would pass the daily allowance
+/// (`DAILY_DEPOSIT_LIMIT` with `limit` and `resetAt`). `until_reset_ms` is
+/// how long until the allowance starts again, when the server said.
+fn deposit_limit_text(limit: Option<u64>, until_reset_ms: Option<f64>) -> String {
+    let limit = limit.map_or(validation::DEPOSIT_MAX, |limit| limit as i64);
+    let again = match until_reset_ms.map(|ms| (ms / 60_000.0).ceil().max(1.0) as u64) {
+        Some(minutes) if minutes < 60 => {
+            format!("The allowance starts again in about {} minute{} (midnight UTC).", minutes, if minutes == 1 { "" } else { "s" })
+        }
+        Some(minutes) => {
+            let hours = (minutes + 30) / 60;
+            format!("The allowance starts again in about {} hour{} (midnight UTC).", hours, if hours == 1 { "" } else { "s" })
+        }
+        None => "Try a smaller amount or come back tomorrow.".to_string(),
+    };
+    format!(
+        "This would take you past the daily deposit limit of {} chips. Nothing was added. {}",
+        format::chips(limit),
+        again
+    )
+}
+
 fn chips_failure(error: &PokerError, adding: bool) -> String {
+    let code = crate::services::api::error_code(error);
+    if code.as_deref() == Some("DAILY_DEPOSIT_LIMIT") {
+        let until = crate::services::api::error_reset_at(error).map(|at| at - js_sys::Date::now());
+        return deposit_limit_text(crate::services::api::error_limit(error), until);
+    }
     match error {
         PokerError::GameError(message) if message.contains("Endpoint not found") => {
             "This server does not support adding or removing chips.".to_string()
@@ -381,10 +408,8 @@ fn chips_failure(error: &PokerError, adding: bool) -> String {
         PokerError::GameError(message)
             if message.contains("Daily deposit limit") =>
         {
-            format!(
-                "This would take you past the daily deposit limit of {} chips. Try a smaller amount or come back tomorrow.",
-                format::chips(validation::DEPOSIT_MAX)
-            )
+            // An answer without the code: the same words, without the time.
+            deposit_limit_text(None, None)
         }
         PokerError::GameError(message) if message.contains("Idempotency key already used") => {
             "The server has already handled a different request with this reference, so nothing was changed. Refresh to see your chips, then try again.".to_string()
@@ -1137,6 +1162,12 @@ mod tests {
     fn chip_errors_use_the_standard_envelope_messages() {
         let limit = PokerError::GameError("Daily deposit limit exceeded".to_string());
         assert!(chips_failure(&limit, true).contains("daily deposit limit of 50,000"));
+        assert!(chips_failure(&limit, true).ends_with("come back tomorrow."));
+        // With the server's numbers: its limit and how long until midnight UTC.
+        let text = deposit_limit_text(Some(40_000), Some(11.0 * 3_600_000.0 + 60_000.0));
+        assert!(text.contains("limit of 40,000 chips") && text.contains("in about 11 hours (midnight UTC)"), "{text}");
+        assert!(deposit_limit_text(Some(50_000), Some(90_000.0)).contains("in about 2 minutes"));
+        assert!(deposit_limit_text(None, Some(1.0)).contains("in about 1 minute "));
         let replay = PokerError::GameError("Idempotency key already used".to_string());
         assert!(chips_failure(&replay, true).contains("nothing was changed"));
     }

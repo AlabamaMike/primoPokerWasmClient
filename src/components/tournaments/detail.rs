@@ -61,6 +61,8 @@ pub enum Msg {
     ReminderSaved(Result<EmailPreferences, String>),
     Do(Action),
     Done(Action, Result<(), String>),
+    /// `primo-club` with the club it is about, when the event names one.
+    ClubChanged(Option<String>),
     SetConsent(bool),
     ConfirmCancel(bool),
     ConfirmRemove(Option<String>),
@@ -94,6 +96,8 @@ pub struct TournamentPage {
     now: f64,
     _poll: Interval,
     _clock: Interval,
+    /// `primo-club`: the player's role or membership in a club changed.
+    _club_listener: Option<gloo_events::EventListener>,
 }
 
 /// A backend refusal in the player's terms.
@@ -111,7 +115,8 @@ fn friendly(action: &Action, message: String) -> (String, bool) {
         (Action::JoinWaitlist, "Waitlist unavailable") => {
             "The waiting list is not open right now: registration is paused, a place has just opened, or the waiting list is full."
         }
-        (_, "Only the creator can manage registration") => "Only the organiser, or a manager of the club for a club event, can do that.",
+        (_, "Only the creator can manage registration") => "Only the organiser can do that.",
+        (_, tournaments::CLUB_MANAGER_ONLY) => tournaments::CLUB_MANAGER_ONLY,
         (_, "Club membership required") => "Only active members of the club can do that. You are no longer one.",
         (_, "Tournament closed") => "This club tournament has ended.",
         (_, "Table not found") => "This tournament is no longer available to you. If it is a club event, you may no longer be a member of the club.",
@@ -216,6 +221,16 @@ impl Component for TournamentPage {
             now: now_ms(),
             _poll: poll,
             _clock: clock,
+            _club_listener: web_sys::window().map(|window| {
+                let link = ctx.link().clone();
+                gloo_events::EventListener::new(&window, crate::services::notification_service::CLUB_EVENT, move |event| {
+                    let club = js_sys::Reflect::get(event, &"detail".into())
+                        .ok()
+                        .and_then(|detail| js_sys::Reflect::get(&detail, &"clubId".into()).ok())
+                        .and_then(|club| club.as_string());
+                    link.send_message(Msg::ClubChanged(club));
+                })
+            }),
         };
         page.load(ctx);
         page.refresh_bankroll(ctx, false);
@@ -235,6 +250,22 @@ impl Component for TournamentPage {
 
     fn update(&mut self, ctx: &Context<Self>, msg: Msg) -> bool {
         match msg {
+            Msg::ClubChanged(club) => {
+                // The player's role or membership changed in a club. For this
+                // event's club (or when the page could not be opened, which a
+                // new membership may have fixed) read the event again now:
+                // `canManage` and access itself may be different.
+                let ours = match &self.tournament {
+                    Some(t) => t.club_id.is_some() && (club.is_none() || t.club_id == club),
+                    None => self.not_found,
+                };
+                if ours {
+                    self.not_found = false;
+                    self.loading = false;
+                    self.load(ctx);
+                }
+                false
+            }
             Msg::Tick => {
                 let settled = self.not_found
                     || self.tournament.as_ref().is_some_and(|t| t.status.is_over());
@@ -293,6 +324,9 @@ impl Component for TournamentPage {
                     }
                     Err(error) => {
                         if error.to_lowercase().contains("not found") {
+                            // Gone, or a club event the player may no longer
+                            // see: nothing of it stays on screen.
+                            self.tournament = None;
                             self.not_found = true;
                         } else {
                             // A 429 pauses the poll for the server's Retry-After.
@@ -363,7 +397,7 @@ impl Component for TournamentPage {
                         Action::Remove(player_id) => tournaments::remove_player(&id, player_id).await,
                         Action::Cancel => tournaments::cancel(&id).await,
                     };
-                    link.send_message(Msg::Done(action, result.map(|_| ()).map_err(error_text)));
+                    link.send_message(Msg::Done(action, result.map(|_| ()).map_err(tournaments::action_error_text)));
                 });
                 true
             }

@@ -92,6 +92,8 @@ struct ErrorDetails {
     field: Option<String>,
     retry_after: Option<u64>,
     limit: Option<u64>,
+    /// `error.resetAt`: when a daily allowance starts again (Unix ms).
+    reset_at: Option<f64>,
     restriction: Option<Restriction>,
 }
 
@@ -134,6 +136,7 @@ fn error_details(value: &Value, retry_after_header: Option<u64>) -> ErrorDetails
     details.field = error.get("field").and_then(Value::as_str).map(str::to_string).or(nested.field);
     details.retry_after = details.retry_after.or_else(|| number("retryAfter")).or(nested.retry_after);
     details.limit = number("limit").or(nested.limit);
+    details.reset_at = error.get("resetAt").and_then(Value::as_f64).filter(|at| *at > 0.0).or(nested.reset_at);
     details.restriction = error.get("restriction").and_then(restriction_from).or(nested.restriction);
     details
 }
@@ -186,6 +189,12 @@ pub fn retry_after_seconds(error: &PokerError) -> Option<u64> {
 /// The server's `error.limit`, e.g. the longest note it stores.
 pub fn error_limit(error: &PokerError) -> Option<u64> {
     details_of(error)?.limit
+}
+
+/// The server's `error.resetAt` in Unix milliseconds: when the allowance a
+/// refusal is about starts again (`DAILY_DEPOSIT_LIMIT`).
+pub fn error_reset_at(error: &PokerError) -> Option<f64> {
+    details_of(error)?.reset_at
 }
 
 /// The restriction a refused sign-in states (`403 ACCOUNT_RESTRICTED`).
@@ -317,6 +326,13 @@ fn expire_session() {
 /// by something other than a REST request (the notification socket).
 pub fn session_expired() {
     expire_session();
+}
+
+/// The notification socket said `SESSION_REVOKED`: the server ended this
+/// session (signed out elsewhere, password reset, or a staff restriction;
+/// the frame does not say which, and the next sign-in does).
+pub fn session_revoked() {
+    end_session_with(SESSION_REVOKED_NOTICE);
 }
 
 /// End the session for a reason other than its natural expiry.

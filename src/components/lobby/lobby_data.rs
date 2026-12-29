@@ -338,8 +338,10 @@ async fn fetch_listing() -> Result<Option<Vec<LobbyTable>>, PokerError> {
             .and_then(Value::as_bool)
             .unwrap_or(false);
         cursor = pagination.and_then(|p| p.get("cursor")).and_then(|c| match c {
-            Value::String(text) => Some(text.clone()),
-            Value::Number(number) => Some(number.to_string()),
+            // The server takes a non-negative whole number as the cursor
+            // and answers 400 INVALID_LOBBY_QUERY for anything else.
+            Value::String(text) if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) => Some(text.clone()),
+            Value::Number(number) if number.is_u64() => Some(number.to_string()),
             _ => None,
         });
         if !has_more || cursor.is_none() || entries.is_empty() {
@@ -980,36 +982,14 @@ pub struct SocialSnapshot {
     pub sent: Option<Vec<SentRequest>>,
 }
 
-thread_local! {
-    /// Public display names learned from player search and profile reads,
-    /// by player id. The friends list repeats the username as `displayName`
-    /// even for a player with a public display name, so a name already seen
-    /// elsewhere is preferred there. Nothing is looked up to fill this.
-    static DISPLAY_NAMES: std::cell::RefCell<std::collections::HashMap<String, String>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// Note a player's public display name (ignored when blank).
-pub fn remember_display_name(player_id: &str, display_name: &str) {
-    let name = display_name.trim();
-    if !player_id.is_empty() && !name.is_empty() {
-        DISPLAY_NAMES.with(|names| names.borrow_mut().insert(player_id.to_string(), name.to_string()));
-    }
-}
-
-fn remembered_display_name(player_id: &str) -> Option<String> {
-    DISPLAY_NAMES.with(|names| names.borrow().get(player_id).cloned())
-}
-
 fn friend_from(entry: &Value) -> Option<Friend> {
     let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
     let username = text("username").or_else(|| text("displayName"))?;
     let user_id = text("userId").or_else(|| text("playerId"))?;
-    // A display name of its own wins; one that only repeats the username
-    // gives way to a public display name already seen for the player.
+    // The list carries the public display name itself (the username when
+    // the player has none or keeps the profile private).
     let display_name = text("displayName")
-        .filter(|name| !name.trim().is_empty() && *name != username)
-        .or_else(|| remembered_display_name(&user_id))
+        .filter(|name| !name.trim().is_empty())
         .unwrap_or_else(|| username.clone());
     Some(Friend {
         friendship_id: entry
@@ -1092,18 +1072,31 @@ fn friend_refusal(code: Option<&str>, message: &str) -> Result<SocialOutcome, St
             Err("Friend requests between you and this player are blocked.".to_string())
         }
         Some("INVALID_FRIEND") => Err("You cannot send a friend request to yourself.".to_string()),
-        // Uncoded answers (older servers, and "Player not found" today).
-        _ if lower.contains("already exists") || lower.contains("already friends") => {
+        Some("PLAYER_NOT_FOUND") => Err("This player's account no longer exists.".to_string()),
+        Some("INVALID_INPUT") => Err("The server did not recognise that player. Reload the page and try again.".to_string()),
+        Some(_) => Err(message.to_string()),
+        // A server that sends no code at all (before release 5A.1).
+        None if lower.contains("already exists") || lower.contains("already friends") => {
             Ok(SocialOutcome::AlreadyLinked)
         }
-        _ if lower.contains("friend request not found") => Ok(SocialOutcome::AlreadyGone),
-        _ => Err(message.to_string()),
+        None if lower.contains("friend request not found") => Ok(SocialOutcome::AlreadyGone),
+        None => Err(message.to_string()),
     }
 }
 
 fn friend_failure(error: PokerError) -> Result<SocialOutcome, String> {
     let code = api::error_code(&error);
     friend_refusal(code.as_deref(), &error_text(error))
+}
+
+/// The text for a refused block or unblock, from `error.code`.
+fn block_refusal(code: Option<&str>, message: &str) -> String {
+    match code {
+        Some("PLAYER_NOT_FOUND") => "This player's account no longer exists.".to_string(),
+        Some("INVALID_PLAYER") => "You cannot block yourself.".to_string(),
+        Some("INVALID_BLOCK_REASON") => "The server did not accept the reason given for the block.".to_string(),
+        _ => message.to_string(),
+    }
 }
 
 /// Ask a player to be friends.
@@ -1139,14 +1132,6 @@ pub async fn accept_friend_request(friendship_id: i64) -> Result<SocialOutcome, 
 
 pub async fn reject_friend_request(friendship_id: i64) -> Result<SocialOutcome, String> {
     answer_friend_request(friendship_id, "reject").await
-}
-
-/// A DELETE request through the shared client (token refresh included).
-async fn delete_request(path: &str) -> Result<(), String> {
-    api::delete::<Value>(path, Auth::Bearer)
-        .await
-        .map(|_| ())
-        .map_err(error_text)
 }
 
 /// What `DELETE /api/friends/:id` did, from `data.outcome` (`withdrawn` for
@@ -1212,12 +1197,26 @@ pub async fn block_player(user_id: &str) -> Result<SocialOutcome, String> {
     api::post::<Value, Value>("/api/blocks", &json!({ "blockedId": user_id }), Auth::Bearer)
         .await
         .map(|_| SocialOutcome::Done)
-        .map_err(error_text)
+        .map_err(|error| {
+            let code = api::error_code(&error);
+            block_refusal(code.as_deref(), &error_text(error))
+        })
 }
 
 /// `DELETE /api/blocks/:playerId`.
 pub async fn unblock_player(user_id: &str) -> Result<SocialOutcome, String> {
-    delete_request(&format!("/api/blocks/{}", user_id)).await.map(|_| SocialOutcome::Done)
+    match api::delete::<Value>(&format!("/api/blocks/{}", user_id), Auth::Bearer).await {
+        Ok(_) => Ok(SocialOutcome::Done),
+        Err(error) => {
+            let code = api::error_code(&error);
+            match code.as_deref() {
+                // Not blocked any more (unblocked from another device): the
+                // lists on screen were out of date, which a reload fixes.
+                Some("BLOCK_NOT_FOUND") => Ok(SocialOutcome::AlreadyGone),
+                code => Err(block_refusal(code, &error_text(error))),
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1239,7 +1238,18 @@ fn note_refusal(code: Option<&str>, limit: Option<u64>, message: &str) -> String
             "The note is too long. Notes can be up to {} characters.",
             limit.unwrap_or(NOTE_MAX_CHARS as u64)
         ),
+        Some("INVALID_NOTE") => "The server did not accept this note. A note cannot be empty or about yourself.".to_string(),
+        Some("PLAYER_NOT_FOUND") => "This player's account no longer exists, so no note can be kept about them.".to_string(),
         _ => message.to_string(),
+    }
+}
+
+/// The answer says there is no note: `NOTE_NOT_FOUND`, or its message from
+/// a server that sends no code.
+fn no_note(error: &PokerError) -> bool {
+    match api::error_code(error).as_deref() {
+        Some(code) => code == "NOTE_NOT_FOUND",
+        None => matches!(error, PokerError::GameError(message) if message.contains("Note not found")),
     }
 }
 
@@ -1250,7 +1260,10 @@ pub async fn search_players(query: &str) -> Result<Vec<(String, String, Option<S
     let encoded: String = js_sys::encode_uri_component(query.trim()).into();
     let data: Value = api::get(&format!("/api/players/search?q={}&limit=20", encoded), Auth::Bearer)
         .await
-        .map_err(error_text)?;
+        .map_err(|error| match api::error_code(&error).as_deref() {
+            Some("INVALID_SEARCH") => "The server did not accept that search. Use 1 to 50 letters, digits or spaces.".to_string(),
+            _ => error_text(error),
+        })?;
     Ok(data
         .get("players")
         .and_then(Value::as_array)
@@ -1266,9 +1279,6 @@ pub async fn search_players(query: &str) -> Result<Vec<(String, String, Option<S
                         .filter(|name| !name.is_empty() && *name != username)
                         .map(str::to_string);
                     let player_id = player.get("playerId")?.as_str()?.to_string();
-                    if let Some(name) = &display_name {
-                        remember_display_name(&player_id, name);
-                    }
                     Some((player_id, username, display_name))
                 })
                 .collect()
@@ -1282,7 +1292,7 @@ pub async fn search_players(query: &str) -> Result<Vec<(String, String, Option<S
 pub async fn fetch_note(subject_id: &str) -> Result<Option<String>, String> {
     match api::get::<Value>(&format!("/api/notes/{}", subject_id), Auth::Bearer).await {
         Ok(note) => Ok(note.get("note").and_then(Value::as_str).map(str::to_string)),
-        Err(PokerError::GameError(message)) if message.contains("Note not found") => Ok(None),
+        Err(error) if no_note(&error) => Ok(None),
         Err(error) => Err(error_text(error)),
     }
 }
@@ -1290,8 +1300,8 @@ pub async fn fetch_note(subject_id: &str) -> Result<Option<String>, String> {
 /// Save (create or replace) the note about a player; an empty note deletes it.
 pub async fn save_note(subject_id: &str, note: &str) -> Result<(), String> {
     if note.trim().is_empty() {
-        return match delete_request(&format!("/api/notes/{}", subject_id)).await {
-            Err(message) if !message.contains("Note not found") => Err(message),
+        return match api::delete::<Value>(&format!("/api/notes/{}", subject_id), Auth::Bearer).await {
+            Err(error) if !no_note(&error) => Err(error_text(error)),
             _ => Ok(()),
         };
     }
@@ -1534,11 +1544,7 @@ pub enum ProfileInfo {
 pub async fn fetch_profile(player_id: &str) -> ProfileInfo {
     match api::get::<Value>(&format!("/api/profiles/{}", player_id), Auth::Bearer).await {
         Ok(profile) => ProfileInfo::Public {
-            display_name: {
-                let name = profile.get("displayName").and_then(Value::as_str).unwrap_or_default();
-                remember_display_name(player_id, name);
-                name.to_string()
-            },
+            display_name: profile.get("displayName").and_then(Value::as_str).unwrap_or_default().to_string(),
             bio: profile
                 .get("bio")
                 .and_then(Value::as_str)
@@ -1757,13 +1763,72 @@ pub const WATCH_HOURS: u32 = 24;
 /// Most tables one player can watch at once.
 pub const WATCH_MAX_TABLES: usize = 20;
 
+/// "in 42 seconds" / "in 4 minutes" for a server `retryAfter`.
+fn wait_text(seconds: u64) -> String {
+    if seconds < 90 {
+        format!("in {} second{}", seconds.max(1), if seconds == 1 { "" } else { "s" })
+    } else {
+        format!("in about {} minutes", (seconds + 59) / 60)
+    }
+}
+
+/// The text for a refused invitation, from `error.code`:
+/// `SELF_INVITE`, `DUPLICATE_INVITE` and `INVITE_COOLDOWN` (both with
+/// `retryAfter` seconds), `INVITE_UNAVAILABLE` (not friends, blocked or
+/// table alerts off: the server keeps which one private),
+/// `TABLE_UNAVAILABLE` (not a public cash table, e.g. a club table) and
+/// `NOTIFICATION_RATE_LIMIT`.
+fn invite_refusal(code: Option<&str>, retry_after: Option<u64>, message: &str) -> String {
+    let again = |fallback: &str| retry_after.map(wait_text).unwrap_or_else(|| fallback.to_string());
+    match code {
+        Some("SELF_INVITE") => "You cannot invite yourself.".to_string(),
+        Some("DUPLICATE_INVITE") => format!(
+            "You already invited this friend to this table. You can invite them here again {}.",
+            again("in a few minutes")
+        ),
+        Some("INVITE_COOLDOWN") => format!(
+            "You invited this friend a moment ago. You can send them another invitation {}.",
+            again("in a minute")
+        ),
+        Some("INVITE_UNAVAILABLE") => "The invitation could not be delivered. You may no longer be friends, or they are not taking table invitations.".to_string(),
+        Some("TABLE_UNAVAILABLE") => "Only tables in the public list can be shared by invitation. For a private table, copy its invite link instead.".to_string(),
+        Some("NOTIFICATION_RATE_LIMIT") => format!(
+            "Too many invitations and seat watches in a minute. Try again {}.",
+            again("in a minute")
+        ),
+        // A server that sends no code (before release 5B.1).
+        None if message == "Invitation unavailable or already sent" => "The invitation was not sent. You can invite the same friend once a minute (and to the same table once every five minutes); it also fails if you are no longer friends or they have turned table alerts off.".to_string(),
+        None if message == "Table unavailable or watch limit reached" => "Only tables in the public list can be shared by invitation. For a private table, copy its invite link instead.".to_string(),
+        _ => message.to_string(),
+    }
+}
+
+/// The text for a refused seat watch: `TABLE_UNAVAILABLE`, `WATCH_LIMIT`
+/// (already watching 20 other tables) or `NOTIFICATION_RATE_LIMIT`.
+fn watch_refusal(code: Option<&str>, retry_after: Option<u64>, message: &str) -> String {
+    match code {
+        Some("TABLE_UNAVAILABLE") => "This table is no longer in the public list, so it cannot be watched.".to_string(),
+        Some("WATCH_LIMIT") => format!(
+            "You are already watching {} tables, which is the most allowed. Cancel one of your watches first.",
+            WATCH_MAX_TABLES
+        ),
+        Some("NOTIFICATION_RATE_LIMIT") => format!(
+            "Too many invitations and seat watches in a minute. Try again {}.",
+            retry_after.map(wait_text).unwrap_or_else(|| "in a minute".to_string())
+        ),
+        // A server that sends no code (before release 5B.1): one message for two causes.
+        None if message == "Table unavailable or watch limit reached" => format!(
+            "The watch was not set: either this table has left the public list, or you are already watching {} tables.",
+            WATCH_MAX_TABLES
+        ),
+        _ => message.to_string(),
+    }
+}
+
 /// Invite an accepted friend to a listed public cash table
 /// (`POST /api/notifications/invite {tableId, playerId}`). The friend gets a
 /// notification linking to the table; no seat, chips or password are held or
-/// sent. `Err` carries text for the player: the server refuses with one
-/// message for "not friends / blocked / they turned table alerts off / you
-/// invited them within the last minute", and another for a table that is
-/// not in the public list.
+/// sent. `Err` carries text for the player (see `invite_refusal`).
 pub async fn invite_friend(table_id: &str, player_id: &str) -> Result<(), String> {
     let result: Result<Value, PokerError> = api::post(
         "/api/notifications/invite",
@@ -1774,13 +1839,10 @@ pub async fn invite_friend(table_id: &str, player_id: &str) -> Result<(), String
     match result {
         Ok(_) => Ok(()),
         Err(error) => {
+            let (code, retry_after) = (api::error_code(&error), api::retry_after_seconds(&error));
             let message = error_text(error);
             note_rate_limit(&message);
-            Err(match message.as_str() {
-                "Invitation unavailable or already sent" => "The invitation was not sent. You can invite the same friend once a minute (and to the same table once every five minutes); it also fails if you are no longer friends or they have turned table alerts off.".to_string(),
-                "Table unavailable or watch limit reached" => "Only tables in the public list can be shared by invitation. For a private table, copy its invite link instead.".to_string(),
-                _ => message,
-            })
+            Err(invite_refusal(code.as_deref(), retry_after, &message))
         }
     }
 }
@@ -1817,49 +1879,46 @@ pub async fn watch_table(table_id: &str, enabled: bool) -> Result<WatchAnswer, S
             })
         }
         Err(error) => {
+            let (code, retry_after) = (api::error_code(&error), api::retry_after_seconds(&error));
             let message = error_text(error);
             note_rate_limit(&message);
-            Err(match message.as_str() {
-                // One message for two causes; the server does not say which.
-                "Table unavailable or watch limit reached" => format!(
-                    "The watch was not set: either this table has left the public list, or you are already watching {} tables.",
-                    WATCH_MAX_TABLES
-                ),
-                _ => message,
-            })
+            Err(watch_refusal(code.as_deref(), retry_after, &message))
         }
     }
 }
 
-// The server has no way to read back which tables a player is watching, so
-// this browser remembers what it asked for: table id -> when the watch ends.
-
-const WATCHES_KEY: &str = "primo_poker_seat_watches";
-
-fn watches_key(my_id: &str) -> String {
-    format!("{}:{}", WATCHES_KEY, my_id)
+/// Read `data.watches` of `GET /api/notifications/watch`:
+/// table id -> when the watch runs out (Unix ms). Entries that have already
+/// run out, or lack an id, are left out.
+fn watches_from(data: &Value, now: f64) -> std::collections::HashMap<String, f64> {
+    data.get("watches")
+        .and_then(Value::as_array)
+        .map(|watches| {
+            watches
+                .iter()
+                .filter_map(|watch| {
+                    let table_id = watch.get("tableId")?.as_str()?.to_string();
+                    // A watch without an expiry is still a watch.
+                    let until = watch.get("expiresAt").and_then(Value::as_f64).unwrap_or(f64::INFINITY);
+                    (until > now && !table_id.is_empty()).then_some((table_id, until))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
-/// Tables this browser set a watch on that has not run out.
-pub fn watched_tables(my_id: &str) -> std::collections::HashMap<String, f64> {
-    let now = js_sys::Date::now();
-    let mut watches = LocalStorage::get::<std::collections::HashMap<String, f64>>(watches_key(my_id))
-        .unwrap_or_default();
-    watches.retain(|_, until| *until > now);
-    watches
+/// The player's active seat watches, from the server
+/// (`GET /api/notifications/watch`): the same on every device, and gone once
+/// a watch is fulfilled, cancelled or expired.
+pub async fn fetch_watches() -> Result<std::collections::HashMap<String, f64>, String> {
+    let data: Value = api::get("/api/notifications/watch", Auth::Bearer).await.map_err(error_text)?;
+    Ok(watches_from(&data, js_sys::Date::now()))
 }
 
-/// Record that a watch was set (`on`) or has ended.
-pub fn remember_watch(my_id: &str, table_id: &str, on: bool) -> std::collections::HashMap<String, f64> {
-    let mut watches = watched_tables(my_id);
-    if on {
-        let until = js_sys::Date::now() + f64::from(WATCH_HOURS) * 3_600_000.0;
-        watches.insert(table_id.to_string(), until);
-    } else {
-        watches.remove(table_id);
-    }
-    let _ = LocalStorage::set(watches_key(my_id), &watches);
-    watches
+/// Earlier versions kept the watches in this browser because the server
+/// could not list them; that copy is no longer read and is removed.
+pub fn drop_browser_watches(my_id: &str) {
+    LocalStorage::delete(format!("primo_poker_seat_watches:{}", my_id));
 }
 
 // ---------------------------------------------------------------------------
@@ -1991,9 +2050,49 @@ mod release_5a1_tests {
     fn uncoded_friend_refusals_fall_back_to_the_message() {
         assert_eq!(friend_refusal(None, "Friend request already exists"), Ok(SocialOutcome::AlreadyLinked));
         assert_eq!(friend_refusal(None, "Friend request not found"), Ok(SocialOutcome::AlreadyGone));
-        assert_eq!(friend_refusal(None, "Player not found"), Err("Player not found".to_string()));
-        // A numeric code from the router is not a friends code.
-        assert_eq!(friend_refusal(Some("404"), "Endpoint not found"), Err("Endpoint not found".to_string()));
+        // With a code, the message is never interpreted.
+        assert_eq!(friend_refusal(Some("SOMETHING_NEW"), "Friend request already exists"), Err("Friend request already exists".to_string()));
+        assert!(friend_refusal(Some("PLAYER_NOT_FOUND"), "Player not found").unwrap_err().contains("no longer exists"));
+        assert!(friend_refusal(Some("INVALID_INPUT"), "Invalid receiverId").unwrap_err().contains("did not recognise"));
+    }
+
+    #[test]
+    fn invite_refusals_have_their_own_text_and_wait() {
+        assert!(invite_refusal(Some("SELF_INVITE"), None, "Cannot invite yourself").contains("yourself"));
+        assert!(invite_refusal(Some("DUPLICATE_INVITE"), Some(219), "Invitation already sent").contains("again in about 4 minutes"));
+        assert!(invite_refusal(Some("INVITE_COOLDOWN"), Some(42), "Wait before inviting again").contains("in 42 seconds"));
+        assert!(invite_refusal(Some("INVITE_COOLDOWN"), None, "Wait before inviting again").contains("in a minute"));
+        assert!(invite_refusal(Some("INVITE_UNAVAILABLE"), None, "Invitation unavailable").contains("could not be delivered"));
+        assert!(invite_refusal(Some("TABLE_UNAVAILABLE"), None, "Table unavailable").contains("public list"));
+        assert!(invite_refusal(Some("NOTIFICATION_RATE_LIMIT"), Some(1), "Too many").contains("in 1 second."));
+        assert!(invite_refusal(None, None, "Invitation unavailable or already sent").contains("once a minute"));
+        assert_eq!(invite_refusal(Some("INVALID_INPUT"), None, "Invalid notification request"), "Invalid notification request");
+    }
+
+    #[test]
+    fn watch_refusals_tell_the_two_causes_apart() {
+        assert!(watch_refusal(Some("TABLE_UNAVAILABLE"), None, "Table unavailable").contains("no longer in the public list"));
+        assert!(watch_refusal(Some("WATCH_LIMIT"), None, "Seat watch limit reached").contains("already watching 20"));
+        assert!(watch_refusal(None, None, "Table unavailable or watch limit reached").contains("either"));
+    }
+
+    #[test]
+    fn watches_come_from_the_server_list() {
+        let data = json!({"watches": [{"tableId": "t1", "expiresAt": 2000.0}, {"tableId": "old", "expiresAt": 500.0}, {"expiresAt": 9000.0}, {"tableId": "t2"}]});
+        let watches = watches_from(&data, 1000.0);
+        assert_eq!(watches.len(), 2);
+        assert_eq!(watches.get("t1"), Some(&2000.0));
+        assert!(watches.contains_key("t2"));
+        assert!(watches_from(&json!({}), 0.0).is_empty());
+    }
+
+    #[test]
+    fn block_and_note_refusals_are_read_from_the_code() {
+        assert!(block_refusal(Some("PLAYER_NOT_FOUND"), "Player not found").contains("no longer exists"));
+        assert!(block_refusal(Some("INVALID_PLAYER"), "Invalid player").contains("yourself"));
+        assert_eq!(block_refusal(None, "Block failed"), "Block failed");
+        assert!(note_refusal(Some("INVALID_NOTE"), None, "Invalid note or subject").contains("cannot be empty"));
+        assert!(note_refusal(Some("PLAYER_NOT_FOUND"), None, "Player not found").contains("no longer exists"));
     }
 
     #[test]
@@ -2007,17 +2106,14 @@ mod release_5a1_tests {
     fn long_note_names_the_servers_limit() {
         assert_eq!(note_refusal(Some("NOTE_TOO_LONG"), Some(1200), "Note must be at most 1200 characters"), "The note is too long. Notes can be up to 1200 characters.");
         assert!(note_refusal(Some("NOTE_TOO_LONG"), None, "x").contains("1000"));
-        assert_eq!(note_refusal(None, None, "Invalid note or subject"), "Invalid note or subject");
+        assert_eq!(note_refusal(None, None, "Note failed"), "Note failed");
     }
 
     #[test]
-    fn friends_list_prefers_a_known_display_name() {
-        let row = json!({"friendshipId": 1, "userId": "p1", "username": "pt_ab", "displayName": "pt_ab"});
-        assert_eq!(friend_from(&row).unwrap().display_name, "pt_ab");
-        remember_display_name("p1", "pt Zebra");
+    fn friends_list_uses_its_own_display_name() {
+        let row = json!({"friendshipId": 1, "userId": "p1", "username": "pt_ab", "displayName": "pt Zebra"});
         assert_eq!(friend_from(&row).unwrap().display_name, "pt Zebra");
-        // A display name of its own from the friends list still wins.
-        let own = json!({"friendshipId": 1, "userId": "p1", "username": "pt_ab", "displayName": "Ace"});
-        assert_eq!(friend_from(&own).unwrap().display_name, "Ace");
+        let bare = json!({"friendshipId": 1, "userId": "p1", "username": "pt_ab"});
+        assert_eq!(friend_from(&bare).unwrap().display_name, "pt_ab");
     }
 }

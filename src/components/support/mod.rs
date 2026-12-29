@@ -106,42 +106,6 @@ pub(crate) fn text_area(props: &TextAreaProps) -> Html {
     }
 }
 
-#[derive(Properties, PartialEq)]
-struct ReportedPlayerProps {
-    id: String,
-    /// The hand attached to the report, which names its players.
-    #[prop_or_default]
-    game: Option<String>,
-}
-
-/// The name of the player a report is about. The case only holds the
-/// player's id; the name comes from the public profile or, for a player
-/// without one, from the attached hand.
-#[function_component(ReportedPlayer)]
-fn reported_player(props: &ReportedPlayerProps) -> Html {
-    let name = use_state(|| None::<Option<String>>);
-    {
-        let name = name.clone();
-        use_effect_with((props.id.clone(), props.game.clone()), move |(id, game)| {
-            let (id, game) = (id.clone(), game.clone());
-            name.set(None);
-            wasm_bindgen_futures::spawn_local(async move {
-                let mut found = new::profile_name(&id).await;
-                if let (None, Some(game)) = (&found, game) {
-                    let hand = crate::services::history_service::fetch_hand(&game).await.ok().flatten();
-                    found = hand.and_then(|hand| hand.recorded_names().get(&id).cloned());
-                }
-                name.set(Some(found));
-            });
-        });
-    }
-    match &*name {
-        None => html! { <span class="sp-sub">{"Looking up the name…"}</span> },
-        Some(Some(name)) => html! { {name} },
-        Some(None) => html! { {"A player whose name could not be looked up"} },
-    }
-}
-
 /// The facts and the messages of a case, oldest first.
 pub(crate) fn thread(case: &Case) -> Html {
     html! {
@@ -151,10 +115,16 @@ pub(crate) fn thread(case: &Case) -> Html {
                 <div><dt>{"Status"}</dt><dd data-testid="case-state">{state_tag(&case.state)}</dd></div>
                 <div><dt>{"Opened"}</dt><dd>{when(case.created)}</dd></div>
                 <div><dt>{"Last update"}</dt><dd>{when(case.updated)}</dd></div>
-                if let Some(target) = case.target.clone().filter(|target| !target.trim().is_empty()) {
+                if case.target.as_deref().is_some_and(|target| !target.trim().is_empty()) {
                     <div>
                         <dt>{"Reported player"}</dt>
-                        <dd data-testid="case-reported"><ReportedPlayer id={target} game={case.game.clone()} /></dd>
+                        // The server names the player (`targetUsername`).
+                        <dd data-testid="case-reported">
+                            { match case.target_username.as_deref().map(str::trim).filter(|name| !name.is_empty()) {
+                                Some(name) => name.to_string(),
+                                None => "A player whose account no longer exists".to_string(),
+                            } }
+                        </dd>
                     </div>
                 }
                 if let Some(game) = &case.game {

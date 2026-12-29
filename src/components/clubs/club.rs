@@ -8,12 +8,12 @@ use gloo_events::EventListener;
 use yew::prelude::*;
 use yew_router::prelude::*;
 
-use super::{event_club, note_line, role_tag, Note};
+use super::{ends_access, event_action, event_club, note_line, role_tag, Note};
 use crate::components::auth::{use_focus_request, FormField};
 use crate::components::lobby::ClubGames;
 use crate::components::support::TextArea;
 use crate::services::club_service::{self, ClubAction, ClubLobby, ClubMember, ClubRole, ClubSummary};
-use crate::services::notification_service::CLUB_EVENT;
+use crate::services::notification_service::{CLUB_EVENT, RECONNECT_EVENT};
 use crate::services::support_service::millis_text;
 use crate::services::auth_service;
 use crate::types::AppRoute;
@@ -61,6 +61,8 @@ pub struct ClubPageProps {
 #[function_component(ClubPage)]
 pub fn club_page(props: &ClubPageProps) -> Html {
     let loaded = use_state(|| Loaded::Loading);
+    // This player is leaving or archiving the club from this page.
+    let left = use_mut_ref(|| false);
     let attempt = use_state(|| 0u32);
     let busy = use_state(|| false);
     let note = use_state(|| Note::None);
@@ -70,7 +72,7 @@ pub fn club_page(props: &ClubPageProps) -> Html {
     let me = use_memo((), |_| auth_service::stored_user().map(|user| user.id.to_string()).unwrap_or_default());
 
     {
-        let loaded = loaded.clone();
+        let (loaded, left) = (loaded.clone(), left.clone());
         use_effect_with((props.id.clone(), *attempt), move |(id, attempt)| {
             let id = id.clone();
             // A reload keeps the club on screen until the answer is in.
@@ -90,7 +92,7 @@ pub fn club_page(props: &ClubPageProps) -> Html {
                     Err(error) => Loaded::Failed(club_service::failure_text(&error)),
                 };
                 // A farewell message stays until the player moves on.
-                if !matches!((&*loaded, &next), (Loaded::Gone(_), Loaded::Outside(_))) {
+                if !(*left.borrow() && matches!(next, Loaded::Outside(_))) {
                     loaded.set(next);
                 }
             });
@@ -105,14 +107,21 @@ pub fn club_page(props: &ClubPageProps) -> Html {
             attempt.set(*counter);
         })
     };
-    // A notification about this club arrived or was withdrawn.
+    // The club changed (`club_changed` on the notification socket), or a
+    // notification about it arrived or was withdrawn. When the change can
+    // have ended this player's access, what is on screen is cleared at once
+    // and the answer to the new read decides what is shown.
     {
-        let bump = bump.clone();
+        let (bump, loaded, left) = (bump.clone(), loaded.clone(), left.clone());
         use_effect_with(props.id.clone(), move |id| {
             let id = id.clone();
             let listener = web_sys::window().map(|window| {
                 EventListener::new(&window, CLUB_EVENT, move |event| {
                     if event_club(event).as_deref() == Some(id.as_str()) {
+                        // After leaving or archiving here, the farewell stays.
+                        if ends_access(&event_action(event)) && !*left.borrow() {
+                            loaded.set(Loaded::Loading);
+                        }
                         bump.emit(());
                     }
                 })
@@ -121,38 +130,45 @@ pub fn club_page(props: &ClubPageProps) -> Html {
         });
     }
 
-    // Removal, a ban, a role change by someone else and members' online
-    // state are not announced to the page, so it also reads the club again
-    // once a minute while the tab is showing.
+    // Changes are pushed, so the page no longer re-reads on a timer. It does
+    // read again when live updates reconnect and when the tab is shown again:
+    // a frame sent while this tab was not connected is not sent twice.
+    // Members' online state is only as fresh as the last read.
     {
         let bump = bump.clone();
         use_effect_with(props.id.clone(), move |_| {
-            let interval = gloo_timers::callback::Interval::new(60_000, move || {
-                let showing = web_sys::window()
-                    .and_then(|window| window.document())
-                    .map(|document| !document.hidden())
-                    .unwrap_or(true);
-                if showing {
-                    bump.emit(());
-                }
+            let window = web_sys::window();
+            let reconnected = window.as_ref().map(|window| {
+                let bump = bump.clone();
+                EventListener::new(window, RECONNECT_EVENT, move |_| bump.emit(()))
             });
-            move || drop(interval)
+            let shown = window.and_then(|window| window.document()).map(|document| {
+                let watched = document.clone();
+                EventListener::new(&document, "visibilitychange", move |_| {
+                    if !watched.hidden() {
+                        bump.emit(());
+                    }
+                })
+            });
+            move || drop((reconnected, shown))
         });
     }
 
     // Send one change. Nothing on screen changes until the club has been
     // read again; a conflict reloads before the player tries again.
     let send = {
-        let (busy, note, loaded, accepted, bump, id) =
-            (busy.clone(), note.clone(), loaded.clone(), accepted.clone(), bump.clone(), props.id.clone());
+        let (busy, note, loaded, accepted, bump, id, left) =
+            (busy.clone(), note.clone(), loaded.clone(), accepted.clone(), bump.clone(), props.id.clone(), left.clone());
         Callback::from(move |request: Request| {
             if *busy {
                 return;
             }
             busy.set(true);
             note.set(Note::None);
-            let (busy, note, loaded, accepted, bump, id) =
-                (busy.clone(), note.clone(), loaded.clone(), accepted.clone(), bump.clone(), id.clone());
+            let farewell = matches!(request.action, ClubAction::Leave | ClubAction::Archive);
+            *left.borrow_mut() = farewell;
+            let (busy, note, loaded, accepted, bump, id, left) =
+                (busy.clone(), note.clone(), loaded.clone(), accepted.clone(), bump.clone(), id.clone(), left.clone());
             wasm_bindgen_futures::spawn_local(async move {
                 match club_service::act(&id, &request.action).await {
                     Ok(receipt) => {
@@ -169,6 +185,7 @@ pub fn club_page(props: &ClubPageProps) -> Html {
                         }
                     }
                     Err(error) => {
+                        *left.borrow_mut() = false;
                         note.set(Note::Bad(club_service::failure_text(&error)));
                         // What is on screen may be out of date: read it again.
                         if club_service::is_conflict(&error) || club_service::is_unavailable(&error) || club_service::is_forbidden(&error) {

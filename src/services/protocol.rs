@@ -507,6 +507,47 @@ const IGNORED_TYPES: &[&str] = &[
     "state_sync_response",
 ];
 
+/// Why the table closed (or refused) the socket, from the close code and
+/// reason alone. The table says more in the frame before some of these
+/// (`account_restricted`, `club_access_revoked`, `error` with a code), and
+/// that frame decides when it arrived; this is for when it was lost. A bare
+/// 4003 or a 1006 says nothing about the account and is `Other`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CloseCause {
+    /// 4008: a fifth connection for one player.
+    ConnectionLimit,
+    /// 4000 "INVALID_TABLE_NUMBER": the socket URL named a table (`&table=N`)
+    /// the event does not have.
+    UnknownBoard,
+    /// 4003 "Club access revoked".
+    ClubRevoked,
+    /// 4003 "Account restricted".
+    AccountRestricted,
+    /// 4003 "Session expired".
+    SessionExpired,
+    /// 1000 "Table closed": a club manager closed the empty table.
+    TableClosed,
+    /// 1000 "Club event ended".
+    EventEnded,
+    Other,
+}
+
+impl CloseCause {
+    pub fn of(code: u16, reason: &str) -> CloseCause {
+        let reason = reason.trim().to_ascii_lowercase();
+        match (code, reason.as_str()) {
+            (4008, _) => CloseCause::ConnectionLimit,
+            (4000, "invalid_table_number") => CloseCause::UnknownBoard,
+            (_, "club access revoked") => CloseCause::ClubRevoked,
+            (_, "account restricted") => CloseCause::AccountRestricted,
+            (4003, "session expired") => CloseCause::SessionExpired,
+            (1000, "table closed") => CloseCause::TableClosed,
+            (1000, "club event ended") => CloseCause::EventEnded,
+            _ => CloseCause::Other,
+        }
+    }
+}
+
 /// When a staff mute of our chat ends (`CHAT_MUTED`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MuteEnd {
@@ -978,6 +1019,33 @@ mod tests {
         assert_eq!(snapshot.club_id.as_deref(), Some("c1"));
         let public: TableSnapshot = serde_json::from_str(r#"{"tableId":"t","players":[]}"#).unwrap();
         assert_eq!(public.club_id, None);
+    }
+
+    #[test]
+    fn a_refused_board_at_connect_is_read_from_the_frame() {
+        // What a browser socket opened with `&table=9&browser=1` gets
+        // before close 4000 (no `stateVersion`: no table was joined).
+        assert_eq!(
+            TableEvent::parse_frame(r#"{"type":"error","payload":{"code":"INVALID_TABLE_NUMBER","error":"Invalid table number"}}"#),
+            (None, Some(TableEvent::UnknownBoard))
+        );
+    }
+
+    #[test]
+    fn close_causes_come_from_code_and_reason_never_from_a_bare_code() {
+        assert_eq!(CloseCause::of(4008, "Too many connections for this seat"), CloseCause::ConnectionLimit);
+        assert_eq!(CloseCause::of(4008, ""), CloseCause::ConnectionLimit);
+        assert_eq!(CloseCause::of(4000, "INVALID_TABLE_NUMBER"), CloseCause::UnknownBoard);
+        assert_eq!(CloseCause::of(4003, "Club access revoked"), CloseCause::ClubRevoked);
+        assert_eq!(CloseCause::of(4003, "Account restricted"), CloseCause::AccountRestricted);
+        assert_eq!(CloseCause::of(4003, "Session expired"), CloseCause::SessionExpired);
+        assert_eq!(CloseCause::of(1000, "Table closed"), CloseCause::TableClosed);
+        assert_eq!(CloseCause::of(1000, "Club event ended"), CloseCause::EventEnded);
+        // Nothing is read into a code without its reason, or a lost close.
+        assert_eq!(CloseCause::of(4003, ""), CloseCause::Other);
+        assert_eq!(CloseCause::of(1006, ""), CloseCause::Other);
+        assert_eq!(CloseCause::of(4000, ""), CloseCause::Other);
+        assert_eq!(CloseCause::of(1000, ""), CloseCause::Other);
     }
 
     #[test]

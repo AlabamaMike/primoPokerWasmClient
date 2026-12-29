@@ -27,6 +27,24 @@ pub(crate) fn event_club(event: &Event) -> Option<String> {
         .and_then(|club| club.as_string())
 }
 
+/// What happened, when the event comes from a `club_changed` frame
+/// (`detail.action`, e.g. "role", "remove", "ban", "archive"); "inbox" when
+/// only a club item arrived or went away.
+pub(crate) fn event_action(event: &Event) -> String {
+    js_sys::Reflect::get(event, &"detail".into())
+        .ok()
+        .and_then(|detail| js_sys::Reflect::get(&detail, &"action".into()).ok())
+        .and_then(|action| action.as_string())
+        .unwrap_or_default()
+}
+
+/// Whether a `club_changed` action can end the receiver's access to the
+/// club. The frame for "remove", "ban", "leave", "reject" and "decline" only
+/// goes to the player concerned; "archive" and "suspend" go to every member.
+pub(crate) fn ends_access(action: &str) -> bool {
+    matches!(action, "remove" | "ban" | "leave" | "reject" | "decline" | "archive" | "suspend")
+}
+
 pub(crate) fn role_tag(role: ClubRole) -> Html {
     html! { <span class={classes!("cl-role", role.wire())} data-testid="club-role">{role.label()}</span> }
 }

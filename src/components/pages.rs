@@ -283,6 +283,7 @@ pub fn help_page() -> Html {
                     <li>{"The owner cannot leave without first making another member the owner. Archiving a club is permanent and is refused while any of its games is still open."}</li>
                     <li>{"Club standings count only that club's games: cash hands played and won, the cash result, tournaments played and won, prizes, and the tournament result (prizes minus buy-ins). Net chips is the cash result plus the tournament result. Club games do not count towards the public rankings."}</li>
                     <li>{"Staff can suspend a club. Its games are then closed and its page is unavailable to everyone until staff restore it."}</li>
+                    <li>{"If you are removed or banned, the club is archived, or your role changes while its page is open, the page updates by itself: what you may no longer see is cleared at once."}</li>
                     <li>{"Club changes are limited to 30 a minute per player. If a change is refused because the club changed in the meantime, the page is read again and you can retry."}</li>
                 </ul>
             </section>
@@ -325,8 +326,8 @@ pub fn help_page() -> Html {
                     <li>{"New items also pop up briefly in a corner while you are signed in. They never take the keyboard, can be closed with the cross, and are held back while it is your turn to act at a table. Everything that pops up is also in the list."}</li>
                     <li>{"An invitation or an open seat is not a reservation. The table is looked at again when you follow the item: if it has closed or filled up in the meantime you are told so, and no chips are held for you."}</li>
                     <li>{"Marking an item read, or everything read, applies to all your tabs and devices at once."}</li>
-                    <li>{"On your profile, under Notifications in the app, choose which kinds are delivered and set quiet time (one hour, eight hours or until tomorrow morning). During quiet time nothing pops up and friends' online status is not pushed to you; items are kept and listed afterwards. Security alerts cannot be turned off. These choices are separate from the optional emails."}</li>
-                    <li>{"An account can keep eight tabs or devices connected for live updates. In a ninth the list still works, but only updates when you open or refresh it."}</li>
+                    <li>{"On your profile, under Notifications in the app, choose which kinds are delivered and set quiet time (one hour, eight hours or until tomorrow morning). During quiet time nothing pops up and friends' online status is not pushed to you; items are kept and delivered when quiet time ends or you switch it off. Things that only change what you may do (a friend request being withdrawn, your role in a club changing, settings saved on another device) still update the page quietly during quiet time, without a pop-up. Security alerts cannot be turned off. These choices are separate from the optional emails."}</li>
+                    <li>{"An account can keep eight tabs or devices connected for live updates. A ninth is told so and tries again by itself every few seconds; until one of the others is closed its list only updates when you open or refresh it."}</li>
                 </ul>
             </section>
 

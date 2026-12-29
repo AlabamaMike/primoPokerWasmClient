@@ -214,11 +214,10 @@ pub fn hands_page() -> Html {
                             }
                         }
                     }
-                    Err(error) => state.set(if first {
-                        ListState::Failed(describe(&error))
-                    } else {
-                        ListState::MoreFailed(describe(&error))
-                    }),
+                    Err(error) => {
+                        let text = history_service::query_refusal(&error).unwrap_or_else(|| describe(&error));
+                        state.set(if first { ListState::Failed(text) } else { ListState::MoreFailed(text) })
+                    }
                 }
             });
         }

@@ -1,14 +1,27 @@
 // Player inbox and live notifications (`/api/notifications`).
 //
 // One socket for the whole app:
-//   wss://<host>/api/notifications/socket
+//   wss://<host>/api/notifications/socket?browser=1
 // opened with the subprotocols ["primo.notifications.v1", <access JWT>]. The
 // token travels only in that header: never in the URL and never in a log.
+// `browser=1` makes a refusal readable: the socket opens just long enough for
+// `{"type":"error","payload":{"code","error","retryAfter"?}}` and a close
+// (4001 INVALID_PROTOCOL / AUTH_REQUIRED, 4008 CONNECTION_LIMIT). An
+// established socket ends with the same frame and 4003 (TOKEN_EXPIRED:
+// refresh and reconnect; SESSION_REVOKED: the session is over). A browser can
+// lose that last frame, so a bare 4003 or 1006 is never read as a ban or a
+// password reset: the token refresh and one ordinary request decide.
+// The link counts as live only once the first snapshot has arrived.
 // The server sends `{"type":"notification_sync","items":[..],"unread":n,
 // "nextBefore":id|null}` on connect, after every change, and in answer to the
 // literal text `sync` (at most 10 a minute per socket; anything else closes
 // the socket with 1008). `{"type":"friend_presence","playerId","online"}`
 // frames are passed on as window events for the lobby.
+// Three silent frames carry no items and never raise a toast, also during
+// quiet time; each replaces the badge with its `unread`:
+//   {"type":"club_changed","clubId","action","unread","silent":true}
+//   {"type":"friendship_changed","ref","unread","silent":true}
+//   {"type":"preferences_changed","unread","silent":true}
 //
 // The socket is opened when a player is signed in, kept across pages, and
 // closed with every piece of state cleared when the session ends or changes
@@ -16,8 +29,13 @@
 //   `primo-presence`          CustomEvent, detail `{playerId, online}`
 //   `primo-notify-reconnect`  each time the socket (re)connects
 //   `primo-notify-social`     a friend_* item arrived or went away
-//   `primo-club`              CustomEvent, detail `{clubId}`: a club_* item for
-//                             that club arrived or went away
+//   `primo-notify-social`     also on `friendship_changed`
+//   `primo-friendship`        CustomEvent, detail `{ref}` (the friendship id)
+//   `primo-club`              CustomEvent, detail `{clubId, action}`: the club
+//                             or the player's place in it changed
+//                             (`club_changed`; `action` is "inbox" when it is
+//                             only a club_* item arriving or going away)
+//   `primo-preferences`       the notification settings changed elsewhere
 //   `primo-inbox`             the inbox, toasts or link state changed
 use std::cell::RefCell;
 
@@ -45,6 +63,10 @@ pub const SOCIAL_EVENT: &str = "primo-notify-social";
 /// Fired on `window` (CustomEvent, detail `{clubId}`) when a `club_*` item
 /// arrives or goes away: that club changed and should be read again.
 pub const CLUB_EVENT: &str = "primo-club";
+/// A friendship changed (`friendship_changed`); detail `{ref}`.
+pub const FRIENDSHIP_EVENT: &str = "primo-friendship";
+/// The notification settings were changed on another tab or device.
+pub const PREFERENCES_EVENT: &str = "primo-preferences";
 /// Inbox, toasts or connection state changed (for this module's own UI).
 pub const INBOX_EVENT: &str = "primo-inbox";
 
@@ -62,7 +84,6 @@ const SYNC_MIN_GAP_MS: f64 = 5_000.0;
 const TOKEN_MARGIN_MS: f64 = 15_000.0;
 const TOAST_MS: u32 = 8_000;
 /// Re-read the preferences on returning to the tab when older than this.
-const PREFERENCES_MAX_AGE_MS: f64 = 60_000.0;
 const MAX_TOASTS: usize = 3;
 /// Quiet time can be set at most this far ahead.
 pub const QUIET_MAX_MS: i64 = 30 * 86_400_000;
@@ -121,8 +142,10 @@ impl Snapshot {
     /// Items that cannot be read are skipped rather than failing the page.
     pub fn from_value(value: &Value) -> Option<Self> {
         let items = value.get("items")?.as_array()?;
+        // One row per inbox id, whatever the server repeats.
+        let mut seen = std::collections::HashSet::new();
         Some(Self {
-            items: items.iter().filter_map(Notification::from_value).collect(),
+            items: items.iter().filter_map(Notification::from_value).filter(|item| seen.insert(item.id)).collect(),
             unread: value.get("unread").and_then(Value::as_u64).unwrap_or(0) as u32,
             next_before: value.get("nextBefore").and_then(Value::as_i64),
         })
@@ -133,6 +156,14 @@ impl Snapshot {
 pub enum Frame {
     Sync(Snapshot),
     Presence { player_id: String, online: bool },
+    /// The server's reason for refusing or ending this socket.
+    Error { code: String, retry_after: Option<u64> },
+    /// Silent: a club, or the player's role or membership in it, changed.
+    ClubChanged { club_id: String, action: String, unread: u32 },
+    /// Silent: a friend request or friendship went away or changed.
+    FriendshipChanged { reference: String, unread: u32 },
+    /// Silent: the notification settings changed on another connection.
+    PreferencesChanged { unread: u32 },
     /// Anything else: ignored, so a newer server can add frame types.
     Unknown,
 }
@@ -141,7 +172,41 @@ pub fn parse_frame(text: &str) -> Frame {
     let Ok(value) = serde_json::from_str::<Value>(text) else {
         return Frame::Unknown;
     };
+    let unread = || value.get("unread").and_then(Value::as_u64).map(|unread| unread as u32);
     match value.get("type").and_then(Value::as_str) {
+        Some("error") => {
+            let payload = value.get("payload").unwrap_or(&Value::Null);
+            match payload.get("code").and_then(Value::as_str).map(str::trim).filter(|code| !code.is_empty()) {
+                Some(code) => Frame::Error {
+                    code: code.to_string(),
+                    retry_after: payload
+                        .get("retryAfter")
+                        .and_then(|seconds| seconds.as_u64().or_else(|| seconds.as_f64().map(|s| s.max(0.0).ceil() as u64))),
+                },
+                None => Frame::Unknown,
+            }
+        }
+        Some("club_changed") => match (value.get("clubId").and_then(Value::as_str), unread()) {
+            (Some(club_id), Some(unread)) if !club_id.is_empty() => Frame::ClubChanged {
+                club_id: club_id.to_string(),
+                action: value.get("action").and_then(Value::as_str).unwrap_or_default().to_string(),
+                unread,
+            },
+            _ => Frame::Unknown,
+        },
+        Some("friendship_changed") => match unread() {
+            Some(unread) => Frame::FriendshipChanged {
+                // The friendship id: a string today, tolerated as a number.
+                reference: match value.get("ref") {
+                    Some(Value::String(reference)) => reference.clone(),
+                    Some(Value::Number(reference)) => reference.to_string(),
+                    _ => String::new(),
+                },
+                unread,
+            },
+            None => Frame::Unknown,
+        },
+        Some("preferences_changed") => unread().map_or(Frame::Unknown, |unread| Frame::PreferencesChanged { unread }),
         Some("notification_sync") => Snapshot::from_value(&value).map_or(Frame::Unknown, Frame::Sync),
         Some("friend_presence") => match (
             value.get("playerId").and_then(Value::as_str),
@@ -304,20 +369,38 @@ pub fn describe(item: &Notification) -> String {
 // Preferences
 // ---------------------------------------------------------------------------
 
+/// The in-app categories. A category this client does not know must never
+/// make the settings unreadable (a server release added `progression` and
+/// the form stayed disabled): unknown members are ignored when reading, and
+/// a missing one counts as on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct InApp {
+    #[serde(default = "on")]
     pub social: bool,
+    #[serde(default = "on")]
     pub presence: bool,
+    #[serde(default = "on")]
     pub tables: bool,
+    #[serde(default = "on")]
     pub tournaments: bool,
+    #[serde(default = "on")]
     pub support: bool,
+    #[serde(default = "on")]
     pub announcements: bool,
+    /// A category of a newer server that this client has no control for. It
+    /// is sent back as received, so saving the others does not change it,
+    /// and is left out for a server that never sent it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub progression: Option<bool>,
+}
+
+fn on() -> bool {
+    true
 }
 
 impl Default for InApp {
     fn default() -> Self {
-        Self { social: true, presence: true, tables: true, tournaments: true, support: true, announcements: true }
+        Self { social: true, presence: true, tables: true, tournaments: true, support: true, announcements: true, progression: None }
     }
 }
 
@@ -511,6 +594,21 @@ impl Inbox {
         Change { fresh, social: arrived || left, clubs }
     }
 
+    /// A silent frame's `unread` replaces the count; nothing else changes.
+    pub fn set_unread(&mut self, unread: u32) {
+        self.unread = unread;
+    }
+
+    /// Forget the friend items of one friendship (`friendship_changed`): the
+    /// request they offer to answer is gone. True when something was removed.
+    pub fn drop_friendship(&mut self, reference: &str) -> bool {
+        let before = self.items.len();
+        if !reference.is_empty() {
+            self.items.retain(|item| !(is_social(&item.kind) && item.reference.as_deref() == Some(reference)));
+        }
+        self.items.len() != before
+    }
+
     /// Add a page of older items read with `before`.
     pub fn append_older(&mut self, page: Snapshot) {
         for item in page.items {
@@ -606,11 +704,13 @@ pub enum Link {
     #[default]
     Off,
     Connecting,
+    /// The first snapshot of this connection has arrived.
     Live,
     /// Lost; a reconnect is scheduled.
     Waiting,
-    /// The server keeps refusing the connection although the session works:
-    /// most likely the limit of eight connections per account.
+    /// The server refused the connection because the account already has
+    /// eight (`CONNECTION_LIMIT`), or keeps refusing it without a readable
+    /// reason although the session works.
     Limited,
 }
 
@@ -630,18 +730,19 @@ pub struct View {
     pub toasts: Vec<Toast>,
     pub link: Link,
     pub preferences: Option<Preferences>,
+    /// With `Link::Limited`: the server said `CONNECTION_LIMIT`, and the
+    /// seconds it asked to wait before the next try.
+    pub limit_retry: Option<u64>,
 }
 
 struct Connection {
     socket: WebSocket,
-    _on_open: Closure<dyn FnMut(Event)>,
     _on_message: Closure<dyn FnMut(MessageEvent)>,
     _on_close: Closure<dyn FnMut(CloseEvent)>,
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.socket.set_onopen(None);
         self.socket.set_onmessage(None);
         self.socket.set_onclose(None);
         let _ = self.socket.close();
@@ -665,7 +766,15 @@ struct Store {
     retired: Vec<Connection>,
     /// Bumped per socket: events of an earlier socket are ignored.
     generation: u32,
-    opened: bool,
+    /// The first snapshot of the current socket has arrived.
+    established: bool,
+    /// The error frame the current socket sent before it closed.
+    refusal: Option<(String, Option<u64>)>,
+    /// `CONNECTION_LIMIT` refusals in a row, and the wait the last one named.
+    limit_refusals: u32,
+    limit_retry: Option<u64>,
+    /// Token renewals after `AUTH_REQUIRED` without a snapshot in between.
+    auth_retries: u32,
     attempt: u32,
     /// Handshakes refused in a row while ordinary requests worked.
     refused_handshakes: u32,
@@ -695,7 +804,21 @@ pub fn view() -> View {
         toasts: store.toasts.clone(),
         link: store.link,
         preferences: store.preferences,
+        limit_retry: store.limit_retry.filter(|_| store.link == Link::Limited),
     })
+}
+
+/// The settings as this tab last read them, if it has.
+pub fn known_preferences() -> Option<Preferences> {
+    store(|store| store.preferences)
+}
+
+/// How long the settings form waits before reading again after a failed
+/// read, by attempt; `None` when it stops trying by itself. The last wait
+/// is longer than the half minute the REST layer leaves an endpoint alone
+/// after the browser could not reach it.
+pub fn preferences_retry_ms(attempt: u32) -> Option<u32> {
+    [2_000, 8_000, 32_000].get(attempt as usize).copied()
 }
 
 pub fn unread() -> u32 {
@@ -769,6 +892,9 @@ fn reconcile() {
     if current.is_some() {
         connect(true);
         load_preferences();
+    } else {
+        // Nothing of the last account stays with the other parts of the app.
+        api::notify(PREFERENCES_EVENT);
     }
 }
 
@@ -822,7 +948,7 @@ fn connect(may_refresh: bool) {
         return;
     }
 
-    let url = format!("{}/api/notifications/socket", config::ws_base());
+    let url = format!("{}/api/notifications/socket?browser=1", config::ws_base());
     let protocols = js_sys::Array::of2(&JsValue::from_str(PROTOCOL), &JsValue::from_str(&token));
     let Ok(socket) = WebSocket::new_with_str_sequence(&url, &protocols) else {
         set_link(Link::Waiting);
@@ -835,14 +961,8 @@ fn connect(may_refresh: bool) {
     });
     let current = move || store(|store| store.generation == generation);
 
-    let on_open = Closure::<dyn FnMut(Event)>::new(move |_| {
-        if !current() {
-            return;
-        }
-        store(|store| store.opened = true);
-        set_link(Link::Live);
-        api::notify(RECONNECT_EVENT);
-    });
+    // Opening is not being live: a refused connection opens too, for its
+    // one error frame. The first snapshot makes the link live.
     let on_message = Closure::<dyn FnMut(MessageEvent)>::new(move |event: MessageEvent| {
         if !current() {
             return;
@@ -850,14 +970,48 @@ fn connect(may_refresh: bool) {
         let Some(text) = event.data().as_string() else { return };
         match parse_frame(&text) {
             Frame::Sync(snapshot) => {
-                store(|store| {
+                let (first, reread) = store(|store| {
                     store.attempt = 0;
                     store.refused_handshakes = 0;
                     store.sign_in_closes = 0;
+                    store.limit_refusals = 0;
+                    store.limit_retry = None;
+                    store.auth_retries = 0;
+                    let first = !std::mem::replace(&mut store.established, true);
+                    // Settings may have changed while this tab was not
+                    // connected: nothing announced it then.
+                    // (Not on the first connection of a page: the settings
+                    // are being read for it already.)
+                    let reread = first
+                        && store.preferences_read > 0.0
+                        && js_sys::Date::now() - store.preferences_read > 5_000.0;
+                    (first, reread)
                 });
                 apply(snapshot);
+                if first {
+                    set_link(Link::Live);
+                    api::notify(RECONNECT_EVENT);
+                    if reread {
+                        load_preferences();
+                    }
+                }
             }
             Frame::Presence { player_id, online } => dispatch_presence(&player_id, online),
+            Frame::Error { code, retry_after } => store(|store| store.refusal = Some((code, retry_after))),
+            Frame::ClubChanged { club_id, action, unread } => {
+                silent(unread);
+                dispatch_detail(CLUB_EVENT, &[("clubId", club_id.as_str().into()), ("action", action.as_str().into())]);
+            }
+            Frame::FriendshipChanged { reference, unread } => {
+                store(|store| store.inbox.drop_friendship(&reference));
+                silent(unread);
+                api::notify(SOCIAL_EVENT);
+                dispatch_detail(FRIENDSHIP_EVENT, &[("ref", reference.as_str().into())]);
+            }
+            Frame::PreferencesChanged { unread } => {
+                silent(unread);
+                reload_preferences_then_announce();
+            }
             Frame::Unknown => {}
         }
     });
@@ -866,14 +1020,14 @@ fn connect(may_refresh: bool) {
             closed(event.code());
         }
     });
-    socket.set_onopen(Some(on_open.as_ref().unchecked_ref()));
     socket.set_onmessage(Some(on_message.as_ref().unchecked_ref()));
     socket.set_onclose(Some(on_close.as_ref().unchecked_ref()));
     store(|store| {
-        store.opened = false;
+        store.established = false;
+        store.refusal = None;
         store.last_connect = js_sys::Date::now();
         store.syncs.clear();
-        store.connection = Some(Connection { socket, _on_open: on_open, _on_message: on_message, _on_close: on_close });
+        store.connection = Some(Connection { socket, _on_message: on_message, _on_close: on_close });
     });
     if store(|store| store.link != Link::Limited) {
         set_link(Link::Connecting);
@@ -909,53 +1063,141 @@ fn refresh_then_connect() {
     });
 }
 
+/// A silent frame: the badge takes its `unread`; no toast, no item.
+fn silent(unread: u32) {
+    store(|store| store.inbox.set_unread(unread));
+    api::notify(INBOX_EVENT);
+}
+
+/// `preferences_changed`: read the settings again, then tell the page that
+/// shows them. Quiet time may have started, ended or moved.
+fn reload_preferences_then_announce() {
+    let epoch = store(|store| store.epoch);
+    wasm_bindgen_futures::spawn_local(async move {
+        if let Ok(preferences) = fetch_preferences().await {
+            if store(|store| store.epoch == epoch && store.account.is_some()) {
+                set_preferences(preferences);
+            }
+        }
+        api::notify(PREFERENCES_EVENT);
+    });
+}
+
+/// What to do when a socket ends, from the server's error frame when it
+/// arrived and from the close code alone when it did not.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ending {
+    /// Eight connections already: wait as told, then try again.
+    Limit,
+    /// The access token ran out: renew it and reconnect.
+    RenewToken,
+    /// The server refused the token at the handshake: renew it once; the
+    /// renewal fails for a session that is over, which signs out.
+    Reauthenticate,
+    /// The server ended the session: clear it and go to sign-in.
+    SessionOver,
+    /// The server's policy close (too many `sync`): wait a minute.
+    SlowRetry,
+    /// An established socket was lost: reconnect with backoff.
+    Backoff,
+    /// Never established and no readable reason: find out with a request.
+    Probe,
+}
+
+/// `code` is the error frame's code, if one arrived on this socket.
+pub fn ending(code: Option<&str>, close: u16, established: bool) -> Ending {
+    match (code, close) {
+        (Some("CONNECTION_LIMIT"), _) | (None, 4008) => Ending::Limit,
+        (Some("TOKEN_EXPIRED"), _) => Ending::RenewToken,
+        (Some("SESSION_REVOKED"), _) => Ending::SessionOver,
+        (Some("AUTH_REQUIRED"), _) | (None, 4001) => Ending::Reauthenticate,
+        // The client sent no protocol or token: nothing a retry soon fixes.
+        (Some("INVALID_PROTOCOL"), _) => Ending::SlowRetry,
+        // 4003 without its frame does not say whether the token ran out or
+        // the session was ended: the renewal tells.
+        (_, api::RESTRICTED_CLOSE_CODE) if established => Ending::RenewToken,
+        (_, 1008) if established => Ending::SlowRetry,
+        _ if established => Ending::Backoff,
+        _ => Ending::Probe,
+    }
+}
+
 /// The current socket closed (or never opened).
 fn closed(code: u16) {
-    let (opened, sign_in_closes) = store(|store| {
+    let (established, refusal, sign_in_closes) = store(|store| {
         if let Some(connection) = store.connection.take() {
             // This runs inside one of its handlers: drop it later.
             store.retired.push(connection);
         }
-        let opened = std::mem::replace(&mut store.opened, false);
-        if opened && code == api::RESTRICTED_CLOSE_CODE {
+        let established = std::mem::replace(&mut store.established, false);
+        if established && code == api::RESTRICTED_CLOSE_CODE {
             store.sign_in_closes += 1;
         }
-        (opened, store.sign_in_closes)
+        (established, store.refusal.take(), store.sign_in_closes)
     });
     if store(|store| store.account.is_none()) {
         return;
     }
-    match (opened, code) {
-        (true, api::RESTRICTED_CLOSE_CODE) => {
-            if sign_in_closes >= 2 {
-                // A fresh token was refused as well: the server closes the
-                // sockets of a banned account this way. Sign out with the
-                // notice that explains restrictions.
-                api::account_restricted();
+    let slow = || schedule(SLOW_RETRY_MS + 5_000.0 * js_sys::Math::random());
+    match ending(refusal.as_ref().map(|(code, _)| code.as_str()), code, established) {
+        Ending::Limit => {
+            let retry = refusal.and_then(|(_, retry)| retry).unwrap_or(10).clamp(1, 600);
+            let tries = store(|store| {
+                store.limit_refusals += 1;
+                store.limit_retry = Some(retry);
+                store.limit_refusals
+            });
+            // Force the page to show the wait even if the link already said so.
+            store(|store| store.link = Link::Limited);
+            api::notify(INBOX_EVENT);
+            if tries <= 3 {
+                schedule(retry as f64 * 1_000.0 + 1_000.0 * js_sys::Math::random());
+            } else {
+                // Still full after a few tries: once a minute is enough.
+                schedule((retry as f64 * 1_000.0).max(SLOW_RETRY_MS) + 5_000.0 * js_sys::Math::random());
+            }
+        }
+        Ending::RenewToken => {
+            set_link(Link::Waiting);
+            if sign_in_closes >= 3 {
+                // Renewed tokens keep being closed: do not spin.
+                slow();
+            } else {
+                refresh_then_connect();
+            }
+        }
+        Ending::Reauthenticate => {
+            let again = store(|store| {
+                store.auth_retries += 1;
+                store.auth_retries
+            });
+            if again >= 2 {
+                // A token renewed a moment ago was refused as well.
+                api::session_expired();
             } else {
                 set_link(Link::Waiting);
                 refresh_then_connect();
             }
         }
-        (true, 1008) => {
-            // Policy close (sync limit or an unexpected frame): wait out the
-            // server's one-minute window instead of reconnecting at once.
+        Ending::SessionOver => api::session_revoked(),
+        Ending::SlowRetry => {
             set_link(Link::Waiting);
-            schedule(SLOW_RETRY_MS + 5_000.0 * js_sys::Math::random());
+            slow();
         }
-        (true, _) => {
+        Ending::Backoff => {
             set_link(Link::Waiting);
             schedule_backoff();
         }
-        (false, _) => handshake_refused(),
+        Ending::Probe => handshake_refused(),
     }
 }
 
-/// The socket did not open. A browser reports no status for that, so the
-/// cause (network, expired token: 401, eight connections already: 429) is
-/// worked out with one ordinary request, which also renews the token and
-/// fills the inbox. Only refusals while that request works count towards
-/// the slow retry: with the network down the usual backoff continues.
+/// The socket did not open, or closed before a snapshot without the error
+/// frame `browser=1` normally delivers (a browser can lose it). The cause
+/// (network, a session that is over, the connection limit) is worked out
+/// with one ordinary request, which also renews the token and fills the
+/// inbox. Only refusals while that request works count towards the slow
+/// retry: with the network down the usual backoff continues.
 fn handshake_refused() {
     if store(|store| store.link == Link::Limited) {
         schedule(SLOW_RETRY_MS + 5_000.0 * js_sys::Math::random());
@@ -996,7 +1238,8 @@ fn handshake_refused() {
 fn went_offline() {
     let had = store(|store| {
         let had = store.connection.take().is_some();
-        store.opened = false;
+        store.established = false;
+        store.refusal = None;
         store.generation = store.generation.wrapping_add(1);
         had && store.account.is_some()
     });
@@ -1014,12 +1257,6 @@ fn resume() {
         return;
     }
     let now = js_sys::Date::now();
-    // Another tab or device may have changed the settings (quiet time): the
-    // server does not announce that, so read them again now and then.
-    if store(|store| store.account.is_some() && now - store.preferences_read > PREFERENCES_MAX_AGE_MS) {
-        store(|store| store.preferences_read = now);
-        load_preferences();
-    }
     let reconnect = store(|store| {
         let waiting = store.account.is_some()
             && store.connection.is_none()
@@ -1084,7 +1321,7 @@ fn apply(snapshot: Snapshot) {
         api::notify(SOCIAL_EVENT);
     }
     for club in clubs {
-        dispatch_detail(CLUB_EVENT, &[("clubId", club.as_str().into())]);
+        dispatch_detail(CLUB_EVENT, &[("clubId", club.as_str().into()), ("action", "inbox".into())]);
     }
 }
 
@@ -1102,15 +1339,15 @@ pub fn show_toast(text: &str, target: Target) {
     api::notify(INBOX_EVENT);
 }
 
-/// Remember the settings and, when quiet time is running, ask for a
-/// snapshot the moment it ends: the server holds pushes back until then.
+/// Remember the settings. When quiet time is running, a timer tells the UI
+/// the moment it ends; the server sends the held items itself then
+/// (`notification_sync`), so nothing is asked for here.
 fn set_preferences(preferences: Preferences) {
     let wait = preferences.quiet_until as f64 - js_sys::Date::now();
     let timer = (wait > 0.0 && wait < 2_000_000_000.0).then(|| {
         Timeout::new(wait as u32 + 1_000, || {
             store(|store| store.quiet_end = None);
             api::notify(INBOX_EVENT);
-            request_sync();
         })
     });
     store(|store| {
@@ -1424,8 +1661,8 @@ mod tests {
         assert_eq!(back, preferences);
         assert!(back.is_quiet(1_798_497_695_857.0) && !back.is_quiet(1_798_497_695_858.0));
         assert_eq!(back.normalized(1_798_497_695_858.0).quiet_until, 0);
-        // A category list that is not exactly the six is not silently accepted.
-        assert!(serde_json::from_str::<Preferences>(r#"{"inApp":{"social":false},"quietUntil":0}"#).is_err());
+        // A short category list is read (missing ones count as on), not refused.
+        assert!(serde_json::from_str::<Preferences>(r#"{"inApp":{"social":false},"quietUntil":0}"#).is_ok());
     }
 
     #[test]
@@ -1436,7 +1673,7 @@ mod tests {
         assert!(!preferences.allows("friend_request") && !preferences.allows("seat_available"));
         assert!(preferences.allows("tournament_result") && preferences.allows("support"));
         // Security alerts cannot be turned off.
-        preferences.in_app = InApp { social: false, presence: false, tables: false, tournaments: false, support: false, announcements: false };
+        preferences.in_app = InApp { progression: None, social: false, presence: false, tables: false, tournaments: false, support: false, announcements: false };
         assert!(preferences.allows("security"));
         assert!(!preferences.allows("service") && !preferences.allows("announcement"));
 
@@ -1510,5 +1747,113 @@ mod tests {
         let busy: Vec<f64> = (0..6).map(|n| 50_000.0 + n as f64 * 6_000.0).collect();
         assert!(!sync_allowed(&busy, 100_000.0));
         assert!(sync_allowed(&busy, 111_000.0));
+    }
+
+    #[test]
+    fn error_and_silent_frames_are_read() {
+        assert_eq!(
+            parse_frame(r#"{"type":"error","payload":{"code":"CONNECTION_LIMIT","error":"Too many notification connections","retryAfter":10}}"#),
+            Frame::Error { code: "CONNECTION_LIMIT".into(), retry_after: Some(10) }
+        );
+        assert_eq!(
+            parse_frame(r#"{"type":"error","payload":{"code":"SESSION_REVOKED","error":"Sign in again"}}"#),
+            Frame::Error { code: "SESSION_REVOKED".into(), retry_after: None }
+        );
+        assert_eq!(parse_frame(r#"{"type":"error","payload":{"error":"no code"}}"#), Frame::Unknown);
+        assert_eq!(
+            parse_frame(r#"{"type":"club_changed","clubId":"c1","action":"role","unread":1,"silent":true}"#),
+            Frame::ClubChanged { club_id: "c1".into(), action: "role".into(), unread: 1 }
+        );
+        assert_eq!(parse_frame(r#"{"type":"club_changed","action":"role","unread":1}"#), Frame::Unknown);
+        assert_eq!(
+            parse_frame(r#"{"type":"friendship_changed","ref":"50","unread":0,"silent":true}"#),
+            Frame::FriendshipChanged { reference: "50".into(), unread: 0 }
+        );
+        assert_eq!(
+            parse_frame(r#"{"type":"friendship_changed","ref":51,"unread":2,"silent":true}"#),
+            Frame::FriendshipChanged { reference: "51".into(), unread: 2 }
+        );
+        assert_eq!(
+            parse_frame(r#"{"type":"preferences_changed","unread":3,"silent":true}"#),
+            Frame::PreferencesChanged { unread: 3 }
+        );
+    }
+
+    #[test]
+    fn a_socket_ending_is_read_from_the_frame_first() {
+        assert_eq!(ending(Some("CONNECTION_LIMIT"), 4008, false), Ending::Limit);
+        assert_eq!(ending(None, 4008, false), Ending::Limit);
+        assert_eq!(ending(Some("AUTH_REQUIRED"), 4001, false), Ending::Reauthenticate);
+        assert_eq!(ending(None, 4001, false), Ending::Reauthenticate);
+        assert_eq!(ending(Some("INVALID_PROTOCOL"), 4001, false), Ending::SlowRetry);
+        assert_eq!(ending(Some("TOKEN_EXPIRED"), 4003, true), Ending::RenewToken);
+        assert_eq!(ending(Some("SESSION_REVOKED"), 4003, true), Ending::SessionOver);
+        // The frame was lost: neither a ban nor a reset is assumed.
+        assert_eq!(ending(None, 4003, true), Ending::RenewToken);
+        assert_eq!(ending(None, 1006, true), Ending::Backoff);
+        assert_eq!(ending(None, 1008, true), Ending::SlowRetry);
+        assert_eq!(ending(None, 1006, false), Ending::Probe);
+        assert_eq!(ending(None, 4003, false), Ending::Probe);
+    }
+
+    #[test]
+    fn a_snapshot_holds_each_id_once_and_silent_frames_only_move_the_badge() {
+        let item = |id: i64, kind: &str, reference: &str| {
+            json!({"id": id, "kind": kind, "actorId": "p", "username": "ann", "ref": reference, "detail": null, "createdAt": 1.0, "readAt": null})
+        };
+        let snapshot = Snapshot::from_value(&json!({
+            "items": [item(9, "friend_request", "50"), item(9, "friend_request", "50"), item(8, "club_invite", "c1")],
+            "unread": 2, "nextBefore": null
+        }))
+        .unwrap();
+        assert_eq!(snapshot.items.iter().map(|item| item.id).collect::<Vec<_>>(), vec![9, 8]);
+
+        let mut inbox = Inbox::default();
+        inbox.apply_snapshot(snapshot.clone());
+        // The same page again (quiet time ended on two paths): nothing new.
+        let again = inbox.apply_snapshot(snapshot);
+        assert!(again.fresh.is_empty() && inbox.items.len() == 2);
+
+        inbox.set_unread(5);
+        assert_eq!((inbox.unread, inbox.items.len()), (5, 2));
+        assert!(inbox.drop_friendship("50"));
+        assert_eq!(inbox.items.iter().map(|item| item.id).collect::<Vec<_>>(), vec![8]);
+        // Another friendship, an empty ref, or a club with the same ref: kept.
+        assert!(!inbox.drop_friendship("c1") && !inbox.drop_friendship(""));
+    }
+
+    #[test]
+    fn the_settings_form_retries_a_failed_read_past_the_refused_window() {
+        let waits: Vec<u32> = (0..5).map_while(preferences_retry_ms).collect();
+        assert_eq!(waits.len(), 3);
+        assert!(waits.windows(2).all(|pair| pair[0] < pair[1]));
+        // The REST layer does not try an endpoint again for 30 s after the
+        // browser failed to reach it: the retries must reach beyond that.
+        assert!(waits.iter().sum::<u32>() > 30_000);
+        assert_eq!(preferences_retry_ms(3), None);
+    }
+
+    #[test]
+    fn a_category_this_client_does_not_know_never_breaks_the_settings() {
+        // Staging, version 6abc2c07bc1e: a seventh category.
+        let newer: Preferences = serde_json::from_value(json!({
+            "inApp": {"progression": false, "social": true, "presence": false, "tables": true,
+                      "tournaments": true, "support": true, "announcements": true, "somethingLater": true},
+            "quietUntil": 0
+        }))
+        .unwrap();
+        assert!(!newer.in_app.presence && newer.in_app.social);
+        // Saving keeps what the server said about it...
+        assert_eq!(serde_json::to_value(newer).unwrap()["inApp"]["progression"], json!(false));
+        // ...and a server that never sent it still gets exactly six.
+        let older: Preferences = serde_json::from_value(json!({
+            "inApp": {"social": true, "presence": true, "tables": true, "tournaments": true, "support": true, "announcements": true},
+            "quietUntil": 0
+        }))
+        .unwrap();
+        assert_eq!(serde_json::to_value(older).unwrap()["inApp"].as_object().unwrap().len(), 6);
+        // A member that is missing counts as on instead of failing the read.
+        let sparse: Preferences = serde_json::from_value(json!({"inApp": {"social": false}, "quietUntil": 0})).unwrap();
+        assert!(!sparse.in_app.social && sparse.in_app.tables);
     }
 }

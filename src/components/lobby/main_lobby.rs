@@ -20,6 +20,9 @@ const REFRESH_INTERVAL_MS: u32 = 10_000;
 /// Sent by the app's notification socket when a friend request arrives, is
 /// answered or is withdrawn. Friends are no longer polled.
 const SOCIAL_EVENT: &str = "primo-notify-social";
+/// A silent `friendship_changed` frame, re-dispatched by the app's
+/// notification socket with detail `{ref}` (the friendship id).
+const FRIENDSHIP_EVENT: &str = "primo-friendship";
 /// Shortest gap between the lobby's own profile-and-wallet refreshes. The
 /// server allows about five wallet reads a minute per player.
 const USER_REFRESH_GAP_MS: f64 = 30_000.0;
@@ -174,6 +177,11 @@ pub enum LobbyMsg {
     CloseInvite,
     Watch((String, bool)),
     WatchDone(String, bool, Result<WatchAnswer, String>),
+    /// `primo-friendship`: a friendship changed; its id when the event says.
+    FriendshipChanged(Option<i64>),
+    /// The seat watches may have changed unseen (socket reconnected).
+    WatchesChanged,
+    WatchesLoaded(Result<std::collections::HashMap<String, f64>, String>),
     /// The address changed while the lobby stayed open.
     Arrived,
 }
@@ -223,7 +231,24 @@ impl Component for LobbyPage {
                         link.send_message(LobbyMsg::SocialChanged)
                     })
                 };
-                vec![presence, refetch(lobby_data::NOTIFY_RECONNECT_EVENT), refetch(SOCIAL_EVENT)]
+                let friendship = {
+                    let link = link.clone();
+                    gloo_events::EventListener::new(&window, FRIENDSHIP_EVENT, move |event| {
+                        // detail {ref}: the friendship id, as text or a number.
+                        let id = js_sys::Reflect::get(event, &"detail".into())
+                            .ok()
+                            .and_then(|detail| js_sys::Reflect::get(&detail, &"ref".into()).ok())
+                            .and_then(|value| value.as_string().and_then(|text| text.trim().parse::<i64>().ok()).or_else(|| value.as_f64().map(|number| number as i64)));
+                        link.send_message(LobbyMsg::FriendshipChanged(id));
+                    })
+                };
+                let watches = {
+                    let link = link.clone();
+                    gloo_events::EventListener::new(&window, lobby_data::NOTIFY_RECONNECT_EVENT, move |_| {
+                        link.send_message(LobbyMsg::WatchesChanged)
+                    })
+                };
+                vec![presence, refetch(lobby_data::NOTIFY_RECONNECT_EVENT), refetch(SOCIAL_EVENT), friendship, watches]
             })
             .unwrap_or_default();
         let location = link.add_location_listener(link.callback(|_| LobbyMsg::Arrived));
@@ -276,7 +301,8 @@ impl Component for LobbyPage {
         match msg {
             LobbyMsg::UserDataLoaded(user) => {
                 self.social.sent = lobby_data::sent_requests(&user.id.to_string());
-                self.watches = lobby_data::watched_tables(&user.id.to_string());
+                lobby_data::drop_browser_watches(&user.id.to_string());
+                self.fetch_watches(ctx);
                 self.user = Some(user);
                 self.fetch_lobby(ctx);
                 self.fetch_social(ctx);
@@ -329,21 +355,16 @@ impl Component for LobbyPage {
                 self.server_online = Some(true);
                 self.last_updated = Some(lobby_data::clock_time());
                 self.tables = snapshot.tables;
-                // A watch ends when a seat opens (the server sends the
-                // notification and forgets it) or after 24 hours.
-                if !self.watches.is_empty() {
-                    let my_id = self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default();
-                    let ended: Vec<String> = self
-                        .tables
-                        .iter()
-                        .filter(|table| self.watches.contains_key(&table.room.id) && !table.is_full())
-                        .map(|table| table.room.id.clone())
-                        .collect();
-                    for table_id in ended {
-                        self.watches = lobby_data::remember_watch(&my_id, &table_id, false);
-                    }
-                    let now = js_sys::Date::now();
+                // A watch ends on the server when a seat opens or after 24
+                // hours: once a watched table shows a seat, or a watch has run
+                // out, the list is read again rather than guessed.
+                let now = js_sys::Date::now();
+                let ended = self.watches.iter().any(|(table_id, until)| {
+                    *until <= now || self.tables.iter().any(|table| &table.room.id == table_id && !table.is_full())
+                });
+                if ended {
                     self.watches.retain(|_, until| *until > now);
+                    self.fetch_watches(ctx);
                 }
                 self.stale = snapshot.stale;
                 self.public_listing = snapshot.public_listing;
@@ -790,6 +811,39 @@ impl Component for LobbyPage {
                 }
                 false
             }
+            LobbyMsg::FriendshipChanged(friendship_id) => {
+                // The server says this friendship changed (accepted, declined,
+                // withdrawn or removed, here or on another device): an incoming
+                // request it names can no longer be answered, so it goes at
+                // once; then the lists are read again.
+                let mut changed = false;
+                if let Some(id) = friendship_id {
+                    let before = self.social.incoming.len();
+                    self.social.incoming.retain(|request| request.friendship_id != id);
+                    changed = self.social.incoming.len() != before;
+                    // A request this player sent stays until the lists come
+                    // back: the same event follows the player's own "Add
+                    // friend", and dropping it would flash the button back.
+                }
+                ctx.link().send_message(LobbyMsg::SocialChanged);
+                changed
+            }
+            LobbyMsg::WatchesChanged => {
+                if self.user.is_some() {
+                    self.fetch_watches(ctx);
+                }
+                false
+            }
+            LobbyMsg::WatchesLoaded(result) => {
+                // A failed read keeps what is shown; the next refresh asks again.
+                match result {
+                    Ok(watches) if watches != self.watches => {
+                        self.watches = watches;
+                        true
+                    }
+                    _ => false,
+                }
+            }
             LobbyMsg::Arrived => {
                 if wants_friends_panel() {
                     self.fetch_social(ctx);
@@ -829,11 +883,13 @@ impl Component for LobbyPage {
             }
             LobbyMsg::WatchDone(table_id, on, result) => {
                 self.watch_busy = None;
-                let my_id = self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default();
                 let name = self.table_name(&table_id);
                 match result {
                     Ok(WatchAnswer::Watching) => {
-                        self.watches = lobby_data::remember_watch(&my_id, &table_id, true);
+                        // Shown at once; the server's list (with the real
+                        // expiry) replaces it a moment later.
+                        self.watches.insert(table_id.clone(), js_sys::Date::now() + f64::from(lobby_data::WATCH_HOURS) * 3_600_000.0);
+                        self.fetch_watches(ctx);
                         self.notify(
                             NoticeKind::Success,
                             &format!(
@@ -843,7 +899,7 @@ impl Component for LobbyPage {
                         );
                     }
                     Ok(WatchAnswer::SeatFree) => {
-                        self.watches = lobby_data::remember_watch(&my_id, &table_id, false);
+                        self.watches.remove(&table_id);
                         self.notify(
                             NoticeKind::Success,
                             &format!("A seat is free at {} right now, so there is nothing to wait for: join from its card.", name),
@@ -851,12 +907,15 @@ impl Component for LobbyPage {
                         self.fetch_lobby(ctx);
                     }
                     Ok(WatchAnswer::NotWatching) => {
-                        self.watches = lobby_data::remember_watch(&my_id, &table_id, false);
+                        self.watches.remove(&table_id);
+                        self.fetch_watches(ctx);
                         if !on {
                             self.notify(NoticeKind::Info, &format!("You are no longer watching {}.", name));
                         }
                     }
                     Err(error) => {
+                        // The list on screen may be what was wrong.
+                        self.fetch_watches(ctx);
                         self.notify(
                             NoticeKind::Error,
                             &format!("{}: {}", if on { format!("Could not watch {}", name) } else { format!("Could not stop watching {}", name) }, error),
@@ -942,6 +1001,7 @@ impl Component for LobbyPage {
                     can_invite={!self.social.friends.is_empty()}
                     on_invite={link.callback(LobbyMsg::InviteToTable)}
                     watching={self.watches.contains_key(&table.room.id)}
+                    watch_until={self.watches.get(&table.room.id).copied().filter(|until| until.is_finite())}
                     watch_busy={self.watch_busy.as_deref() == Some(table.room.id.as_str())}
                     on_watch={link.callback(LobbyMsg::Watch)}
                 />
@@ -1338,6 +1398,14 @@ impl LobbyPage {
         let link = ctx.link().clone();
         wasm_bindgen_futures::spawn_local(async move {
             link.send_message(LobbyMsg::BlockedLoaded(lobby_data::load_blocked().await));
+        });
+    }
+
+    /// Read the player's seat watches from the server.
+    fn fetch_watches(&self, ctx: &Context<Self>) {
+        let link = ctx.link().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            link.send_message(LobbyMsg::WatchesLoaded(lobby_data::fetch_watches().await));
         });
     }
 
