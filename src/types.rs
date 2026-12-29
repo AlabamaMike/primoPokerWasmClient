@@ -38,6 +38,10 @@ pub enum AppRoute {
     /// The signed-in player's level, experience, badges and showcase.
     #[at("/progress")]
     Progress,
+    /// The signed-in player's advanced statistics; the filters are in the
+    /// query string.
+    #[at("/statistics")]
+    Statistics,
     /// The signed-in player's support cases.
     #[at("/support")]
     Support,

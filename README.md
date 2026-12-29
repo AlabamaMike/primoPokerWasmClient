@@ -59,6 +59,7 @@ src/
 │   ├── auth.rs            # sign-in and registration pages, form field
 │   ├── profile.rs         # profile: account, bankroll, transactions
 │   ├── progression/       # /progress, badge showcase, badge chips
+│   ├── statistics/        # /statistics: filters, figures, tables, SVG trend chart
 │   ├── pages.rs           # home, rules, help, 404
 │   ├── lobby/             # lobby
 │   ├── game/              # poker table
@@ -235,7 +236,10 @@ assets/                    # logos and textures
   is another player's showcase (`featured_badges_of`; a private profile
   answers an empty list). Inbox items of kind `progression` read "You
   reached level 2. You earned the badge …", link to `/progress`, and obey
-  the `inApp.progression` switch. The window event `primo-progress` means
+  the `inApp.progression` switch. At a game table their toast is left out
+  only from 1280 px up (`notification_service::toast_wanted`): there the
+  table's own strip is beside the table; narrower, the strip is below the
+  table and the toast is kept. The window event `primo-progress` means
   "progress may have changed": it fires for a new `progression` item, after
   a showcase change, on sign-in and sign-out, and when a part of the app
   calls `progression_service::announce()` (the table does after a hand it
@@ -246,6 +250,33 @@ assets/                    # logos and textures
   account. `BadgeChip`, `BadgeRow` and `Medallion` draw a badge: the server
   sends no art, so each rarity has a simple shape, always next to the name
   and the rarity in words.
+- **Advanced statistics** (`services::statistics_service`,
+  `components/statistics/`, `/statistics`): the signed-in player's own
+  report from `GET /api/players/me/statistics/advanced`. The filters are
+  the page's query string in the API's own names (`format`, `gameType`,
+  `scope`, `days` or `startDate` + `endDate`, `interval`; defaults are left
+  out; `unit=chips` is the page's own and is never sent), so a reload or a
+  link shows the same view, and a link survives the sign-in redirect. Dates
+  are checked before a request (UTC, end not after today, start within the
+  last 90 days, never `days` with `startDate`); a part of the address that
+  cannot be used falls back to the default and is named in a notice. The
+  page shows the filters and dates the server resolved, every rate next to
+  its sample (`null` as a dash, a real zero as 0, the aggression factor as
+  a ratio), a note when `trackedHands < handsPlayed`, positions in table
+  order, the three streets, and the trend as a hand-written inline SVG line
+  chart (running total in big blinds or chips, zero line, one tab stop with
+  arrow keys, the period read out below it) with the same rows in a table.
+  A report with no hands is an empty state. `202` shows "preparing" and
+  repeats the identical request after `Retry-After`; `429` waits for
+  `Retry-After` and asks once more; `503` retries after 2, 8 and 20 s and
+  then leaves a button; `400` names the filter and returns to the default
+  view. Only the latest request counts (a ticket per request; a filter
+  change, leaving the page, a sign-out or another account make older
+  answers stale). The report lives in the component only: nothing is
+  cached or written to storage. It is read again when `primo-progress`
+  fires or the tab is shown, at most once per 10 s. `api::get_with_status`
+  gives the status and `Retry-After` of a successful answer. The profile's
+  statistics block and its request are unchanged and link here.
 - **Password recovery** (`/forgot-password`, `/reset-password`): the same
   confirmation whatever the address; a reset takes the 48-character emailed
   code or recovery key and a password of 8-128 characters with upper case,

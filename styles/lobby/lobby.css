@@ -1513,3 +1513,30 @@
         padding: 0.7rem 0.7rem;
     }
 }
+
+/* ---------- level line and statistics link, side by side ---------- */
+
+.lobby-page .lobby-level-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.3rem 1rem;
+    margin-top: 0.3rem;
+    max-width: 100%;
+}
+
+.lobby-page .lobby-level-row .lobby-level-summary {
+    margin-top: 0;
+}
+
+.lobby-page .lobby-statistics-link {
+    color: var(--lb-muted);
+    font-size: 0.85rem;
+    text-decoration: underline;
+    text-underline-offset: 2px;
+}
+
+.lobby-page .lobby-statistics-link:hover,
+.lobby-page .lobby-statistics-link:focus-visible {
+    color: var(--lb-text);
+}
