@@ -626,6 +626,8 @@ fn statistics_card(props: &StatisticsCardProps) -> Html {
             } }
             </div>
             <p class="stats-links">
+                <Link<AppRoute> to={AppRoute::Statistics} classes="stats-advanced-link">{"See detailed statistics"}</Link<AppRoute>>
+                {" (positions, streets and a trend) · "}
                 <Link<AppRoute> to={AppRoute::Hands}>{"View my hand history"}</Link<AppRoute>>
             </p>
         </section>

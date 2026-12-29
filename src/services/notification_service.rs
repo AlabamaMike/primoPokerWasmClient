@@ -1333,8 +1333,23 @@ fn on_inbox_page() -> bool {
 /// `path`. At a game table (`/game/...`) the table itself announces a new
 /// level or badge, so the toast for a `progression` item would repeat it;
 /// the item still reaches the list, the count and the progress event.
-pub fn toast_wanted(kind: &str, path: &str) -> bool {
-    !(kind == "progression" && path.starts_with("/game/") && path.len() > "/game/".len())
+///
+/// That strip lives in the hand-history panel, which sits beside the table
+/// only from `GAME_SIDE_PANEL_MIN_WIDTH` up (`styles/game.css` moves the
+/// panels under the table at `max-width: 1279px`). On a narrower screen
+/// the panel is below the fold, so there the toast is the only thing the
+/// player sees and it is kept. `viewport_width` is the window's inner
+/// width in CSS pixels.
+pub fn toast_wanted(kind: &str, path: &str, viewport_width: f64) -> bool {
+    let at_table = path.starts_with("/game/") && path.len() > "/game/".len();
+    !(kind == "progression" && at_table && viewport_width >= GAME_SIDE_PANEL_MIN_WIDTH)
+}
+
+/// The narrowest window in which the table shows its panels beside it.
+pub const GAME_SIDE_PANEL_MIN_WIDTH: f64 = 1280.0;
+
+fn viewport_width() -> f64 {
+    web_sys::window().and_then(|window| window.inner_width().ok()).and_then(|width| width.as_f64()).unwrap_or(0.0)
 }
 
 fn current_path() -> String {
@@ -1347,6 +1362,7 @@ fn apply(snapshot: Snapshot) {
     let now = js_sys::Date::now();
     let showing_list = on_inbox_page();
     let path = current_path();
+    let width = viewport_width();
     let (keys, social, clubs, progress) = store(|store| {
         let change = store.inbox.apply_snapshot(snapshot);
         let quiet = store.preferences.is_some_and(|preferences| preferences.is_quiet(now));
@@ -1358,7 +1374,7 @@ fn apply(snapshot: Snapshot) {
                 .fresh
                 .iter()
                 .filter(|item| preferences.map_or(true, |preferences| preferences.allows(&item.kind)))
-                .filter(|item| toast_wanted(&item.kind, &path))
+                .filter(|item| toast_wanted(&item.kind, &path, width))
                 .collect()
         };
         let mut keys = Vec::new();
@@ -1555,15 +1571,25 @@ mod tests {
     }
 
     #[test]
-    fn a_progression_toast_is_left_out_only_at_a_game_table() {
-        assert!(!toast_wanted("progression", "/game/a29fc2d9-256b-4b0c-ba7a-a3e6b933a598"));
-        // Every other page still shows it.
+    fn a_progression_toast_is_left_out_only_at_a_wide_game_table() {
+        let table = "/game/a29fc2d9-256b-4b0c-ba7a-a3e6b933a598";
+        // Wide enough for the table's own strip to be beside the table.
+        for width in [1280.0, 1400.0, 1920.0] {
+            assert!(!toast_wanted("progression", table, width), "{}", width);
+        }
+        // Narrower: the strip is under the table, so the toast is kept.
+        for width in [320.0, 390.0, 768.0, 1024.0, 1279.0, 1279.5, 0.0] {
+            assert!(toast_wanted("progression", table, width), "{}", width);
+        }
+        // Every other page still shows it, at any width.
         for path in ["/lobby", "/progress", "/profile", "/tournaments/abc", "/clubs/abc", "/hands", "/", "", "/game", "/game/", "/games/abc"] {
-            assert!(toast_wanted("progression", path), "{}", path);
+            assert!(toast_wanted("progression", path, 1400.0), "{}", path);
+            assert!(toast_wanted("progression", path, 390.0), "{}", path);
         }
         // Every other kind still pops up at the table.
         for kind in ["table_invite", "seat_available", "tournament_result", "friend_request", "security", "club_game", "support"] {
-            assert!(toast_wanted(kind, "/game/abc"), "{}", kind);
+            assert!(toast_wanted(kind, "/game/abc", 1400.0), "{}", kind);
+            assert!(toast_wanted(kind, "/game/abc", 390.0), "{}", kind);
         }
     }
 

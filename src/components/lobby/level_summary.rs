@@ -49,23 +49,26 @@ pub fn level_summary() -> Html {
             move || drop(listener)
         });
     }
-    let Some(progress): Option<Progression> = (*progress).clone() else {
-        return html! {};
+    // The statistics link needs no data of its own, so it shows even when
+    // the progress read failed.
+    let statistics = html! {
+        <Link<AppRoute> to={AppRoute::Statistics} classes="lobby-statistics-link">{"Statistics"}</Link<AppRoute>>
     };
-    let text = summary_text(
-        progress.level,
-        progress.xp,
-        progress.xp_to_next_level,
-        progress.has_next_level(),
-    );
+    let Some(progress): Option<Progression> = (*progress).clone() else {
+        return html! { <span class="lobby-level-row">{statistics}</span> };
+    };
+    let text = summary_text(progress.level, progress.xp, progress.xp_to_next_level, progress.has_next_level());
     html! {
-        <Link<AppRoute> to={AppRoute::Progress} classes="lobby-level-summary">
-            <span class="lobby-level-text">{text}</span>
-            <span class="lobby-level-bar" aria-hidden="true">
-                <span class="lobby-level-fill" style={format!("width: {:.0}%", (progress.level_fraction() * 100.0).clamp(0.0, 100.0))}></span>
-            </span>
-            <span class="sr-only">{" Open your progress and badges."}</span>
-        </Link<AppRoute>>
+        <span class="lobby-level-row">
+            <Link<AppRoute> to={AppRoute::Progress} classes="lobby-level-summary">
+                <span class="lobby-level-text">{text}</span>
+                <span class="lobby-level-bar" aria-hidden="true">
+                    <span class="lobby-level-fill" style={format!("width: {:.0}%", (progress.level_fraction() * 100.0).clamp(0.0, 100.0))}></span>
+                </span>
+                <span class="sr-only">{" Open your progress and badges."}</span>
+            </Link<AppRoute>>
+            {statistics}
+        </span>
     }
 }
 

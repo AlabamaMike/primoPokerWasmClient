@@ -582,7 +582,34 @@ async fn request_envelope<B: Serialize>(
         });
     }
 
+    LAST_SUCCESS.with(|last| last.set((status, retry_after)));
     Ok(value)
+}
+
+thread_local! {
+    /// Status and `Retry-After` of the answer `request_envelope` returned
+    /// last; read by `get_with_status` before anything else can run.
+    static LAST_SUCCESS: Cell<(u16, Option<u32>)> = const { Cell::new((0, None)) };
+}
+
+/// A successful answer with what its status line and headers said.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Answer {
+    /// `200`, or `202` for "accepted, ask again".
+    pub status: u16,
+    /// The `Retry-After` header in seconds, when the server sent one.
+    pub retry_after: Option<u32>,
+    /// The envelope's `data`.
+    pub data: Value,
+}
+
+/// `GET` for endpoints whose success has more than one status (a `202`
+/// that says "preparing, repeat the request after `Retry-After`").
+pub async fn get_with_status(path: &str, auth: Auth) -> Result<Answer, PokerError> {
+    let value = request_envelope::<()>("GET", path, None, auth).await?;
+    let (status, retry_after) = LAST_SUCCESS.with(Cell::get);
+    let data = value.get("data").cloned().unwrap_or(value);
+    Ok(Answer { status, retry_after, data })
 }
 
 async fn send<B: Serialize>(

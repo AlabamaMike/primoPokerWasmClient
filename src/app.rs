@@ -16,7 +16,8 @@ use crate::types::{AppRoute, User};
 /// Where to go after signing in, when a guard sent the visitor to login.
 const RETURN_TO_KEY: &str = "primo_poker_return_to";
 /// The query of a club page a signed-out visitor asked for
-/// (`/clubs/{id}?season={seasonId}` opens a league season).
+/// (`/clubs/{id}?season={seasonId}` opens a league season), or the filters
+/// of a statistics link.
 const RETURN_CLUB_QUERY_KEY: &str = "primo_poker_return_club_query";
 /// Do not re-read profile and wallet more often than this (milliseconds).
 const REFRESH_MIN_INTERVAL_MS: f64 = 3000.0;
@@ -85,7 +86,7 @@ fn remember_return_path() {
                     let _ = SessionStorage::set(crate::components::support::RETURN_QUERY_KEY, query);
                 }
             }
-            if path.starts_with("/clubs/") {
+            if path.starts_with("/clubs/") || path == "/statistics" {
                 match location.search() {
                     Ok(query) if query.len() > 1 => {
                         let _ = SessionStorage::set(RETURN_CLUB_QUERY_KEY, query);
@@ -116,6 +117,7 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Clubs
                     | AppRoute::Club { .. }
                     | AppRoute::Progress
+                    | AppRoute::Statistics
                     | AppRoute::Support
                     | AppRoute::SupportNew
                     | AppRoute::SupportCase { .. }
@@ -149,8 +151,16 @@ fn return_after_sign_in() -> Html {
         SessionStorage::delete(RETURN_CLUB_QUERY_KEY);
         if let Some(navigator) = navigator {
             let season = query.as_deref().and_then(season_of).filter(|_| matches!(route, AppRoute::Club { .. }));
-            match season {
-                Some(season) if navigator.replace_with_query(&route, &[("season", season.as_str())]).is_ok() => {}
+            // A statistics link keeps its filters: only the ones the page
+            // understands, re-read and written out again.
+            let filters = query
+                .as_deref()
+                .filter(|_| route == AppRoute::Statistics)
+                .map(crate::components::statistics::clean_query)
+                .filter(|pairs| !pairs.is_empty());
+            match (season, filters) {
+                (Some(season), _) if navigator.replace_with_query(&route, &[("season", season.as_str())]).is_ok() => {}
+                (_, Some(filters)) if navigator.replace_with_query(&route, &filters).is_ok() => {}
                 _ => navigator.replace(&route),
             }
         }
@@ -308,6 +318,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Clubs
             | AppRoute::Club { .. }
             | AppRoute::Progress
+            | AppRoute::Statistics
             | AppRoute::Support
             | AppRoute::SupportNew
             | AppRoute::SupportCase { .. }
@@ -337,6 +348,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Clubs => html! { <crate::components::clubs::ClubsPage /> },
         AppRoute::Club { id } => html! { <crate::components::clubs::ClubPage {id} /> },
         AppRoute::Progress => html! { <crate::components::progression::ProgressPage /> },
+        AppRoute::Statistics => html! { <crate::components::statistics::StatisticsPage /> },
         AppRoute::Support => html! { <crate::components::support::SupportPage /> },
         AppRoute::SupportNew => html! { <crate::components::support::SupportNewPage /> },
         AppRoute::SupportCase { id } => html! { <crate::components::support::SupportCasePage {id} /> },

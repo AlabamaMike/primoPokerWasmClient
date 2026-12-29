@@ -300,6 +300,21 @@ pub fn help_page() -> Html {
             </section>
 
             <section>
+                <h2 id="statistics">{"Detailed statistics"}</h2>
+                <ul>
+                    <li>{"\"Statistics\" at the top of the page shows how you played over up to the last 90 days: results, betting habits by position and by street, and a trend. Only you can see it; there is no way to look up another player."}</li>
+                    <li>{"Choose cash games or tournaments (they are never mixed), Hold'em, Omaha or both, and which games count: games outside clubs, club games only, or all of them. Choose the last 7, 30 or 90 days, or your own start and end dates. All dates are UTC, so a day can start and end at a different hour than yours. The filters are part of the page address, so reloading or bookmarking it shows the same view."}</li>
+                    <li>{"Every rate is shown with the count it is based on. A dash means there was nothing to measure, for example no showdowns yet; 0 means it was measured and came to zero. With few hands the figures swing widely."}</li>
+                    <li>{"Net chips is what you won minus what you put in; bets returned uncalled count neither way. Net big blinds divides each hand's result by its big blind, so different stakes compare, and big blinds per 100 hands is that result per hundred hands. For tournaments these are playing chips only, not entry fees or prizes."}</li>
+                    <li>{"VPIP is the share of hands in which you chose to put chips in before the flop (posting a blind does not count). PFR is the share in which you raised before the flop. Both are counted over hands with a complete action record; the page says so when that is fewer than the hands you played."}</li>
+                    <li>{"Aggression factor is your bets and raises divided by your calls after the flop: a ratio, not a percentage. Aggression frequency is the share of your bets, raises, calls and folds after the flop that were a bet or a raise. Went to showdown is the share of flops you saw that reached a showdown; won at showdown is the share of those showdowns you won."}</li>
+                    <li>{"Positions are listed in table order: the button (BTN), the blinds (SB, BB), then under the gun (UTG) around to the lojack (LJ), hijack (HJ) and cutoff (CO). Heads-up, the button is also the small blind (BTN/SB). \"Unknown\" is for hands whose seat layout was not recorded."}</li>
+                    <li>{"The trend is a running total, in big blinds or chips, by day, by week (Monday to Sunday) or by month. Focus the chart and use the arrow keys to read each period, or open the table under it for the same numbers. Grouping changes only the trend."}</li>
+                    <li>{"The page updates itself after a hand you played is settled. If the server is still preparing your report it says so and checks again by itself."}</li>
+                </ul>
+            </section>
+
+            <section>
                 <h2 id="support">{"Support, reports and appeals"}</h2>
                 <ul>
                     <li>{"\"Support\" at the top of the page lists your cases. Use New case to ask for help, report another player or appeal a decision. Staff answer in the case; you can reply there, and reopen a case after it was resolved."}</li>

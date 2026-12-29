@@ -4,6 +4,7 @@
 use gloo_events::EventListener;
 use wasm_bindgen_futures::spawn_local;
 use yew::prelude::*;
+use yew_router::prelude::Link;
 
 use super::badge::Medallion;
 use super::showcase::Showcase;
@@ -13,7 +14,7 @@ use crate::services::progression_service::{
     GROUPS,
 };
 use crate::services::support_service::millis_text;
-use crate::types::PokerError;
+use crate::types::{AppRoute, PokerError};
 use crate::utils::format;
 
 #[derive(Clone, PartialEq)]
@@ -359,6 +360,11 @@ pub fn progress_page() -> Html {
                 <div>
                     <h1>{"Progress"}</h1>
                     <p class="sp-sub">{"Your level, experience and badges. They are for fun only: not chips, and worth nothing in any game."}</p>
+                    <p class="pg-note" id="pg-statistics-link">
+                        {"For results and betting habits by position and street, see your "}
+                        <Link<AppRoute> to={AppRoute::Statistics}>{"statistics"}</Link<AppRoute>>
+                        {"."}
+                    </p>
                 </div>
             </header>
             { match &*loaded {

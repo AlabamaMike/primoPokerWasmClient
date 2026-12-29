@@ -10,6 +10,7 @@ pub mod notifications;
 pub mod pages;
 pub mod profile;
 pub mod progression;
+pub mod statistics;
 pub mod security;
 pub mod support;
 pub mod tournaments;

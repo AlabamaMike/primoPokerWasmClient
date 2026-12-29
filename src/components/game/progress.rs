@@ -257,10 +257,15 @@ impl GamePage {
         }
     }
 
-    /// The quiet link in a finished tournament's result.
+    /// The quiet links in a finished tournament's result. The statistics
+    /// page reports tournament play in playing chips, apart from prizes.
     pub(super) fn view_progress_link(&self) -> Html {
         html! {
-            <Link<AppRoute> to={AppRoute::Progress} classes="pp-tourney-progress">{"See your progress"}</Link<AppRoute>>
+            <>
+                <Link<AppRoute> to={AppRoute::Progress} classes="pp-tourney-progress">{"See your progress"}</Link<AppRoute>>
+                {" · "}
+                <Link<AppRoute> to={AppRoute::Statistics} classes="pp-tourney-progress pp-tourney-statistics">{"Your statistics"}</Link<AppRoute>>
+            </>
         }
     }
 }
