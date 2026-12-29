@@ -236,6 +236,10 @@ pub enum Target {
     Security,
     /// A private club's page (`ref` of every `club_*` item).
     Club(String),
+    /// A league season on its club's page: `/clubs/{club}?season={season}`.
+    ClubSeason(String, String),
+    /// The player's own level and badges (`progression` items).
+    Progress,
     None,
 }
 
@@ -249,6 +253,27 @@ pub fn is_social(kind: &str) -> bool {
     matches!(kind, "friend_request" | "friend_accepted" | "friend_rejected")
 }
 
+/// The tournament a `club_game` item is about: `detail.tournamentId` when
+/// the server names one, else `detail.tableId` of a game that has a start
+/// time (a tournament's room carries the tournament's id; a cash table has
+/// no `startsAt`).
+fn club_tournament(detail: &Value) -> Option<String> {
+    let text = |key: &str| detail.get(key).and_then(Value::as_str).map(str::trim).filter(|id| !id.is_empty());
+    let scheduled = detail.get("startsAt").is_some_and(|starts| !starts.is_null());
+    text("tournamentId").or_else(|| text("tableId").filter(|_| scheduled)).map(str::to_string)
+}
+
+/// The club's page, opened on a season when the detail names one
+/// (`detail.seasonId`).
+fn club_or_season(club: Option<String>, detail: &Value) -> Target {
+    let season = detail.get("seasonId").and_then(Value::as_str).map(str::trim).filter(|id| !id.is_empty());
+    match (club, season) {
+        (Some(club), Some(season)) => Target::ClubSeason(club, season.to_string()),
+        (Some(club), None) => Target::Club(club),
+        (None, _) => Target::None,
+    }
+}
+
 pub fn target(item: &Notification) -> Target {
     let reference = || item.reference.clone().filter(|reference| !reference.trim().is_empty());
     match item.kind.as_str() {
@@ -257,9 +282,16 @@ pub fn target(item: &Notification) -> Target {
         "tournament" | "tournament_result" => reference().map_or(Target::None, Target::Tournament),
         "support" => reference().map_or(Target::None, Target::Case),
         "security" => Target::Security,
-        // Also for a club game or seat: the club's lobby is read afresh
-        // there, and says whether the game is still open.
-        kind if is_club(kind) => reference().map_or(Target::None, Target::Club),
+        "progression" => Target::Progress,
+        // A club tournament (a league game is one): its own page has the
+        // registration, the start time and, for a league, the season.
+        "club_game" => match club_tournament(&item.detail) {
+            Some(tournament) => Target::Tournament(tournament),
+            None => club_or_season(reference(), &item.detail),
+        },
+        // A club table or seat: the club's lobby is read afresh there, and
+        // says whether the game is still open.
+        kind if is_club(kind) => club_or_season(reference(), &item.detail),
         _ => Target::None,
     }
 }
@@ -272,6 +304,8 @@ pub fn action_label(target: &Target) -> &'static str {
         Target::Case(_) => "Open the case",
         Target::Security => "Review account security",
         Target::Club(_) => "Open the club",
+        Target::ClubSeason(..) => "Open the season",
+        Target::Progress => "See your progress",
         Target::None => "",
     }
 }
@@ -340,6 +374,9 @@ pub fn describe(item: &Notification) -> String {
         }
         "security" => "Your password was reset and every session was signed out. If that was not you, open a support case.".to_string(),
         "support" => "There is an update on one of your support cases.".to_string(),
+        // A new level, new badges, or both. Decoration only: no chips.
+        "progression" => crate::services::progression_service::Notice::from_detail(&item.detail)
+            .text(crate::services::progression_service::badge_name),
         "announcement" => message().map_or_else(|| "Announcement from Primo Poker.".to_string(), |text| format!("Announcement: {}", text)),
         "service" => message().map_or_else(|| "Service notice from Primo Poker.".to_string(), |text| format!("Service notice: {}", text)),
         // For the first four `detail.name` is the club; for a game or a
@@ -387,9 +424,9 @@ pub struct InApp {
     pub support: bool,
     #[serde(default = "on")]
     pub announcements: bool,
-    /// A category of a newer server that this client has no control for. It
-    /// is sent back as received, so saving the others does not change it,
-    /// and is left out for a server that never sent it.
+    /// Level and badge notices. `None` for a server that never sent the
+    /// member: it is then left out when saving, so an older server gets
+    /// exactly its six categories, and the form shows no switch for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub progression: Option<bool>,
 }
@@ -433,6 +470,7 @@ impl Preferences {
             "tournament" | "tournament_result" => self.in_app.tournaments,
             "support" => self.in_app.support,
             "announcement" | "service" => self.in_app.announcements,
+            "progression" => self.in_app.progression.unwrap_or(true),
             _ => true,
         }
     }
@@ -522,6 +560,8 @@ pub struct Change {
     pub social: bool,
     /// Clubs (`ref`) whose `club_*` items arrived or went away.
     pub clubs: Vec<String>,
+    /// A `progression` item arrived (each id counts once).
+    pub progress: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -549,6 +589,7 @@ impl Inbox {
             snapshot.items.iter().filter(|item| item.id > self.high_water && item.is_unread()).cloned().collect()
         };
         let arrived = !first && snapshot.items.iter().any(|item| item.id > self.high_water && is_social(&item.kind));
+        let progress = !first && snapshot.items.iter().any(|item| item.id > self.high_water && item.kind == "progression");
         // Gone: a friend item of the old list that the new page should hold.
         let covered = |id: i64| snapshot.next_before.is_none() || floor.is_some_and(|floor| id >= floor);
         let left = self.items.iter().any(|old| {
@@ -591,7 +632,7 @@ impl Inbox {
         self.items.extend(older);
         self.unread = snapshot.unread;
         self.loaded = true;
-        Change { fresh, social: arrived || left, clubs }
+        Change { fresh, social: arrived || left, clubs, progress }
     }
 
     /// A silent frame's `unread` replaces the count; nothing else changes.
@@ -889,9 +930,16 @@ fn reconcile() {
         return;
     }
     api::notify(INBOX_EVENT);
+    // Private progress never outlives the account it belongs to.
+    crate::services::progression_service::forget();
+    api::notify(crate::services::progression_service::PROGRESS_EVENT);
     if current.is_some() {
         connect(true);
         load_preferences();
+        // Badge names for the notices; the catalog is public and kept.
+        wasm_bindgen_futures::spawn_local(async {
+            let _ = crate::services::progression_service::catalog().await;
+        });
     } else {
         // Nothing of the last account stays with the other parts of the app.
         api::notify(PREFERENCES_EVENT);
@@ -1281,19 +1329,37 @@ fn on_inbox_page() -> bool {
         .is_some_and(|path| path.trim_end_matches('/') == "/notifications")
 }
 
+/// Whether a fresh item of this kind pops up as a toast on the page at
+/// `path`. At a game table (`/game/...`) the table itself announces a new
+/// level or badge, so the toast for a `progression` item would repeat it;
+/// the item still reaches the list, the count and the progress event.
+pub fn toast_wanted(kind: &str, path: &str) -> bool {
+    !(kind == "progression" && path.starts_with("/game/") && path.len() > "/game/".len())
+}
+
+fn current_path() -> String {
+    web_sys::window().and_then(|window| window.location().pathname().ok()).unwrap_or_default()
+}
+
 /// Take a snapshot into the store, raise toasts for what is new, and tell
 /// the rest of the app.
 fn apply(snapshot: Snapshot) {
     let now = js_sys::Date::now();
     let showing_list = on_inbox_page();
-    let (keys, social, clubs) = store(|store| {
+    let path = current_path();
+    let (keys, social, clubs, progress) = store(|store| {
         let change = store.inbox.apply_snapshot(snapshot);
         let quiet = store.preferences.is_some_and(|preferences| preferences.is_quiet(now));
         let preferences = store.preferences;
         let wanted: Vec<&Notification> = if quiet || showing_list {
             Vec::new()
         } else {
-            change.fresh.iter().filter(|item| preferences.map_or(true, |preferences| preferences.allows(&item.kind))).collect()
+            change
+                .fresh
+                .iter()
+                .filter(|item| preferences.map_or(true, |preferences| preferences.allows(&item.kind)))
+                .filter(|item| toast_wanted(&item.kind, &path))
+                .collect()
         };
         let mut keys = Vec::new();
         let mut push = |store: &mut Store, text: String, target: Target, id: Option<i64>| {
@@ -1311,7 +1377,7 @@ fn apply(snapshot: Snapshot) {
         }
         let overflow = store.toasts.len().saturating_sub(MAX_TOASTS);
         store.toasts.drain(..overflow);
-        (keys, change.social, change.clubs)
+        (keys, change.social, change.clubs, change.progress)
     });
     for key in keys {
         Timeout::new(TOAST_MS, move || dismiss_toast(key)).forget();
@@ -1322,6 +1388,10 @@ fn apply(snapshot: Snapshot) {
     }
     for club in clubs {
         dispatch_detail(CLUB_EVENT, &[("clubId", club.as_str().into()), ("action", "inbox".into())]);
+    }
+    // A level or badge notice: whoever shows progress reads it again.
+    if progress {
+        crate::services::progression_service::announce();
     }
 }
 
@@ -1452,6 +1522,96 @@ mod tests {
             created_at: 1_798_494_079_000.0,
             read_at: read.then_some(1_798_494_085_799.0),
         }
+    }
+
+    #[test]
+    fn a_club_tournament_item_leads_to_the_tournament_and_a_club_table_to_the_club() {
+        let mut game = item(7, "club_game", false);
+        game.reference = Some("club-1".into());
+        // A scheduled tournament (a league game is one).
+        game.detail = json!({"tableId": "tour-9", "name": "pt friday", "startsAt": 1_798_560_000_000u64});
+        assert_eq!(target(&game), Target::Tournament("tour-9".into()));
+        game.detail = json!({"tableId": "room-1", "tournamentId": "tour-10", "name": "pt friday"});
+        assert_eq!(target(&game), Target::Tournament("tour-10".into()));
+        // A cash table: no start time, so the club.
+        game.detail = json!({"tableId": "room-1", "name": "pt cash"});
+        assert_eq!(target(&game), Target::Club("club-1".into()));
+        game.detail = json!({"tableId": "room-1", "name": "pt cash", "startsAt": null});
+        assert_eq!(target(&game), Target::Club("club-1".into()));
+        game.detail = Value::Null;
+        assert_eq!(target(&game), Target::Club("club-1".into()));
+        // A league item without a tournament yet opens its season.
+        game.detail = json!({"seasonId": "season-3", "name": "pt friday"});
+        assert_eq!(target(&game), Target::ClubSeason("club-1".into(), "season-3".into()));
+        assert_eq!(action_label(&target(&game)), "Open the season");
+        // With a tournament, the tournament wins (its page links back).
+        game.detail = json!({"seasonId": "season-3", "tableId": "tour-9", "startsAt": 5});
+        assert_eq!(target(&game), Target::Tournament("tour-9".into()));
+        // A seat at a club table stays with the club.
+        let mut seat = item(8, "club_seat", false);
+        seat.reference = Some("club-1".into());
+        seat.detail = json!({"tableId": "room-1", "name": "pt cash", "startsAt": 5});
+        assert_eq!(target(&seat), Target::Club("club-1".into()));
+    }
+
+    #[test]
+    fn a_progression_toast_is_left_out_only_at_a_game_table() {
+        assert!(!toast_wanted("progression", "/game/a29fc2d9-256b-4b0c-ba7a-a3e6b933a598"));
+        // Every other page still shows it.
+        for path in ["/lobby", "/progress", "/profile", "/tournaments/abc", "/clubs/abc", "/hands", "/", "", "/game", "/game/", "/games/abc"] {
+            assert!(toast_wanted("progression", path), "{}", path);
+        }
+        // Every other kind still pops up at the table.
+        for kind in ["table_invite", "seat_available", "tournament_result", "friend_request", "security", "club_game", "support"] {
+            assert!(toast_wanted(kind, "/game/abc"), "{}", kind);
+        }
+    }
+
+    #[test]
+    fn progression_items_read_plainly_lead_to_progress_and_count_once() {
+        // The detail the guide shows; the catalog is not known in a test,
+        // so badges are counted, not named.
+        let mut notice = item(50, "progression", false);
+        notice.actor_id = None;
+        notice.username = None;
+        notice.reference = None;
+        notice.detail = json!({"xp": 100, "level": 2, "levelUp": true, "badges": ["first-tournament", "first-prize", "tournament-winner"]});
+        assert_eq!(describe(&notice), "You reached level 2. You earned 3 new badges.");
+        assert_eq!(target(&notice), Target::Progress);
+        assert_eq!(action_label(&Target::Progress), "See your progress");
+        // A season title has badges and levelUp only.
+        notice.detail = json!({"badges": ["season-champion"], "levelUp": false});
+        assert_eq!(describe(&notice), "You earned a new badge.");
+
+        // The first page of an account announces nothing; a later page
+        // with a new id does, once.
+        let mut inbox = Inbox::default();
+        assert!(!inbox.apply_snapshot(snapshot(vec![item(50, "progression", false)], None)).progress);
+        let second = snapshot(vec![item(51, "progression", false), item(50, "progression", false)], None);
+        let change = inbox.apply_snapshot(second.clone());
+        assert!(change.progress);
+        assert_eq!(change.fresh.len(), 1);
+        // The same page again (a `sync` answer, a reconnect): nothing new.
+        let again = inbox.apply_snapshot(second);
+        assert!(!again.progress && again.fresh.is_empty());
+        // Other kinds do not ask for a progress re-read.
+        assert!(!inbox.apply_snapshot(snapshot(vec![item(52, "support", false), item(51, "progression", true)], None)).progress);
+        // An item already read elsewhere still means progress changed.
+        assert!(inbox.apply_snapshot(snapshot(vec![item(53, "progression", true)], None)).progress);
+    }
+
+    #[test]
+    fn the_progression_category_decides_its_toasts_only_when_the_server_has_it() {
+        let mut preferences = Preferences::default();
+        // A server that never sent the member: nothing to switch off.
+        assert_eq!(preferences.in_app.progression, None);
+        assert!(preferences.allows("progression"));
+        preferences.in_app.progression = Some(false);
+        assert!(!preferences.allows("progression"));
+        assert!(preferences.allows("tournament_result"));
+        preferences.in_app.progression = Some(true);
+        assert!(preferences.allows("progression"));
+        assert_eq!(serde_json::to_value(preferences).unwrap()["inApp"].as_object().unwrap().len(), 7);
     }
 
     fn snapshot(items: Vec<Notification>, next_before: Option<i64>) -> Snapshot {

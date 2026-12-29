@@ -52,6 +52,9 @@ pub fn profile_page() -> Html {
     let server_profile = use_state(|| Remote::<Option<ServerProfile>>::Loading);
     // Bumping this reloads everything.
     let reload = use_state(|| 0u32);
+    // Bumped when the public profile is saved or removed: the badge
+    // showcase depends on there being one.
+    let profile_revision = use_state(|| 0u32);
 
     {
         let (user, profile_error) = (user.clone(), profile_error.clone());
@@ -102,9 +105,11 @@ pub fn profile_page() -> Html {
     };
     let on_profile_saved = {
         let (server_profile, user) = (server_profile.clone(), user.clone());
+        let profile_revision = profile_revision.clone();
         Callback::from(move |saved: Option<ServerProfile>| {
             server_profile.set(Remote::Ready(saved));
             user.set(auth_service::stored_user());
+            profile_revision.set(profile_revision.wrapping_add(1));
         })
     };
     let on_user_changed = {
@@ -145,6 +150,7 @@ pub fn profile_page() -> Html {
                             {" · "}<span data-testid="profile-country-name">{country_name}</span>
                         }
                     </p>
+                    <crate::components::progression::MyFeaturedBadges refresh={reload.wrapping_add(*profile_revision)} />
                 </div>
                 <div class="profile-header-actions">
                     <button type="button" class="btn btn-secondary" onclick={on_reload.clone()} disabled={loading_any}>
@@ -208,6 +214,12 @@ pub fn profile_page() -> Html {
                         </section>
                     },
                 } }
+
+                <crate::components::progression::Showcase
+                    class="profile-card"
+                    link=true
+                    refresh={reload.wrapping_add(*profile_revision)}
+                />
 
                 <StatisticsCard reload={*reload} />
 

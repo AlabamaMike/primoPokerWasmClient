@@ -85,6 +85,30 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
         });
     }
 
+    // The badges the player features on a public profile: the ids come with
+    // the profile itself and are joined to the public catalog, which the app
+    // reads once, so a profile costs no request of its own for them.
+    let badges = use_state(Vec::<crate::services::progression_service::Achievement>::new);
+    {
+        let badges = badges.clone();
+        let ids = match &*profile {
+            Loaded::Ready(ProfileInfo::Public { featured_badge_ids, .. }, _) => featured_badge_ids.clone(),
+            _ => Vec::new(),
+        };
+        use_effect_with((player.id.clone(), ids), move |(_, ids)| {
+            badges.set(Vec::new());
+            if !ids.is_empty() {
+                let ids = ids.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    // Without the catalog the badges are left out, silently.
+                    if let Ok(catalog) = crate::services::progression_service::catalog().await {
+                        badges.set(catalog.pick(&ids));
+                    }
+                });
+            }
+        });
+    }
+
     // The private note about this player.
     let note = use_state(|| NoteState::Loading);
     let draft = use_state(String::new);
@@ -269,6 +293,13 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
                             Loaded::Loading => html! { <p class="profile-state" role="status">{"Loading profile…"}</p> },
                             Loaded::Ready(ProfileInfo::Public { bio, .. }, statistics) => html! {
                                 <>
+                                    if !badges.is_empty() {
+                                        <div class="profile-badges">
+                                            <h4 class="profile-heading">{"Featured badges"}</h4>
+                                            <crate::components::progression::BadgeRow badges={(*badges).clone()} />
+                                            <p class="profile-badges-note">{"Badges are earned by playing and are for show only."}</p>
+                                        </div>
+                                    }
                                     <h4 class="profile-heading">{"About"}</h4>
                                     if bio.is_empty() {
                                         <p class="profile-state">{"This player has not written a bio."}</p>

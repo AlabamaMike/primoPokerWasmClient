@@ -15,6 +15,7 @@
 // can no longer continue). Each says which defect it covers and why it stays
 // inert once the backend is fixed, so it can be deleted later.
 pub mod hand_rank;
+mod progress;
 mod tournament;
 mod view;
 
@@ -32,7 +33,7 @@ use crate::services::protocol::{
 };
 use crate::services::websocket_service::{self, TableSocket};
 use crate::services::tournament_service::{Tournament, TournamentStatus};
-use crate::services::{api, auth_service, notification_service, table_service, tournament_service};
+use crate::services::{api, auth_service, notification_service, progression_service, table_service, tournament_service};
 use crate::types::{AppRoute, PokerError, User};
 
 /// Reconnection attempts before giving up: with the backoff below that is
@@ -360,6 +361,9 @@ pub struct GamePage {
     /// (`&table=N`), when a spectator had chosen one.
     socket_board: Option<u32>,
     _club_events: EventListener,
+    /// The player's own levels and badges (see `progress.rs`).
+    progress: progress::Progress,
+    _progress_events: EventListener,
     /// Credential rechecks after `4003` closes since the last state reply.
     session_rechecks: u32,
     /// When the table last closed the connection for sending too much.
@@ -461,6 +465,9 @@ pub enum GameMsg {
     ClubLoaded(String, Result<(String, bool), bool>),
     /// A club changed (`primo-club` window event, with its club id).
     ClubChanged(String),
+    /// Progress may have changed (`primo-progress` window event).
+    ProgressChanged,
+    ProgressRead(Box<progression_service::Progression>),
     /// A manager asks to close the empty club table (true), or backs out.
     AskClose(bool),
     CloseTable,
@@ -618,6 +625,13 @@ impl Component for GamePage {
                 link.send_message(GameMsg::ClubChanged(club_id));
             })
         };
+        let progress_events = {
+            let link = ctx.link().clone();
+            let window = web_sys::window().expect("the page runs in a browser window");
+            EventListener::new(&window, progression_service::PROGRESS_EVENT, move |_| {
+                link.send_message(GameMsg::ProgressChanged);
+            })
+        };
         let visibility = {
             let document = web_sys::window()
                 .and_then(|window| window.document())
@@ -675,6 +689,8 @@ impl Component for GamePage {
             opened: false,
             socket_board: None,
             _club_events: club_events,
+            progress: progress::Progress::default(),
+            _progress_events: progress_events,
             session_rechecks: 0,
             rate_closed_at: None,
             halted: false,
@@ -787,6 +803,11 @@ impl Component for GamePage {
                 }
                 false
             }
+            GameMsg::ProgressChanged => {
+                self.progress_changed(ctx);
+                false
+            }
+            GameMsg::ProgressRead(progression) => self.progress_read(*progression),
             GameMsg::AskClose(open) => {
                 self.close_confirm = open && self.can_close_table();
                 true
@@ -1249,7 +1270,10 @@ impl Component for GamePage {
                 self.error = None;
                 true
             }
-            GameMsg::Tick => self.tick(ctx),
+            GameMsg::Tick => {
+                let progress = self.stage == Stage::Live && self.progress_tick(ctx);
+                self.tick(ctx) || progress
+            }
             GameMsg::Key(key) => self.handle_key(ctx, &key),
             GameMsg::SitOut => {
                 if !self.can_stand() || self.stand.is_some() {
@@ -2923,6 +2947,9 @@ impl GamePage {
         self.hand_note = Some((note.clone(), now()));
         self.system(note);
         self.log_pots(&result);
+        if !result.winners.is_empty() {
+            self.progress_hand_done();
+        }
         // The record of a hand can be read by the players dealt into it.
         if let Some(game_id) = result.game_id.clone().filter(|_| !self.hole_cards.is_empty() && self.tourney.watch.is_none()) {
             self.push_log(LogKind::HandLink, "", game_id);

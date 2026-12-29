@@ -50,10 +50,18 @@ impl Action {
     }
 }
 
+/// `?season=<id>` on the club page opens that season.
+#[derive(Clone, PartialEq, serde::Serialize)]
+pub struct SeasonQuery {
+    pub season: String,
+}
+
 pub enum Msg {
     Tick,
     Second,
     Loaded(Result<Tournament, String>),
+    /// `(season id, league name, season name)` of a league game.
+    League(String, String, String),
     NamesFound,
     Bankroll(Option<(i64, i64)>),
     RemindersLoaded(Result<EmailPreferences, String>),
@@ -90,6 +98,9 @@ pub struct TournamentPage {
     reminder_error: Option<(bool, String)>,
     /// What the last successful action did, for a status line.
     action_note: Option<String>,
+    /// `(season id, league, season)` once read, for a club's league game.
+    league: Option<(String, String, String)>,
+    league_asked: Option<String>,
     waitlist_consent: bool,
     confirm_cancel: bool,
     confirm_remove: Option<String>,
@@ -215,6 +226,8 @@ impl Component for TournamentPage {
             reminder_busy: false,
             reminder_error: None,
             action_note: None,
+            league: None,
+            league_asked: None,
             waitlist_consent: false,
             confirm_cancel: false,
             confirm_remove: None,
@@ -283,11 +296,28 @@ impl Component for TournamentPage {
                         .as_ref()
                         .is_some_and(|t| t.status == TournamentStatus::Registering)
             }
+            Msg::League(season_id, league, season) => {
+                self.league = Some((season_id, league, season));
+                true
+            }
             Msg::Loaded(result) => {
                 self.loading = false;
                 match result {
                     Ok(tournament) => {
                         self.load_error = None;
+                        // A league game: read its season's names once, for the label.
+                        if let (Some(club_id), Some(season_id)) = (tournament.club_id.clone(), tournament.season_id.clone()) {
+                            if self.league_asked.as_deref() != Some(season_id.as_str()) {
+                                self.league_asked = Some(season_id.clone());
+                                self.league = None;
+                                let link = ctx.link().clone();
+                                wasm_bindgen_futures::spawn_local(async move {
+                                    if let Ok(season) = crate::services::league_service::season(&club_id, &season_id).await {
+                                        link.send_message(Msg::League(season_id, season.league, season.name));
+                                    }
+                                });
+                            }
+                        }
                         let before = self.tournament.as_ref().map(|t| t.status);
                         // Prizes are paid (or entries refunded) when it ends,
                         // and the buy-in leaves the bankroll when it starts.
@@ -760,6 +790,12 @@ impl Component for TournamentPage {
                                     format!("You finished {}.", ordinal(finish.place))
                                 } }
                             </p>
+                            // The server credits XP and badges for a finish;
+                            // the amounts are its to state, on the progress page.
+                            <p class="lobby-hint tournament-progress-link">
+                                {"Finishing a tournament counts toward your level and badges. "}
+                                <Link<AppRoute> to={AppRoute::Progress}>{"See your progress"}</Link<AppRoute>>
+                            </p>
                         }
                         if finishes.is_empty() {
                             <p class="lobby-hint">{"The server has not published the standings."}</p>
@@ -962,6 +998,18 @@ impl Component for TournamentPage {
                         {" Only active members of the club can see, register for or watch this tournament. It is not in the public list, and its link opens for members only. "}
                         <Link<AppRoute> to={AppRoute::Club { id: club_id.clone() }} classes="tournament-club-link">{"Open the club"}</Link<AppRoute>>
                     </p>
+                    if let Some(season_id) = &t.season_id {
+                        <p class="tournament-club-label tournament-league-label" role="note">
+                            <span class="tournament-badge club league">{"League game"}</span>
+                            { match &self.league {
+                                Some((known, league, season)) if known == season_id => format!(" {} · {}. ", league, season),
+                                _ => " ".to_string(),
+                            } }
+                            {"This game is part of a club league season: when it finishes, its result counts toward the season's standings (league points, not chips). "}
+                            <Link<AppRoute, SeasonQuery> to={AppRoute::Club { id: club_id.clone() }} query={Some(SeasonQuery { season: season_id.clone() })}
+                                classes="tournament-club-link tournament-league-link">{"Season calendar and standings"}</Link<AppRoute, SeasonQuery>>
+                        </p>
+                    }
                 }
 
                 if let Some(error) = &self.load_error {

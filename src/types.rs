@@ -35,6 +35,9 @@ pub enum AppRoute {
     /// One private club (members only).
     #[at("/clubs/:id")]
     Club { id: String },
+    /// The signed-in player's level, experience, badges and showcase.
+    #[at("/progress")]
+    Progress,
     /// The signed-in player's support cases.
     #[at("/support")]
     Support,

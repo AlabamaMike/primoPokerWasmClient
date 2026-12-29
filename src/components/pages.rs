@@ -320,9 +320,34 @@ pub fn help_page() -> Html {
             </section>
 
             <section>
+                <h2 id="leagues">{"Club leagues"}</h2>
+                <ul>
+                    <li>{"A club's owner and managers can run a league: a series of tournaments on a fixed schedule (weekly, every two weeks or monthly), played as seasons. Each season has a calendar of games, and the club page lists the seasons under the club's games."}</li>
+                    <li>{"A league game is an ordinary club tournament. It is published up to seven days before it starts; from then on you register on its tournament page like for any other tournament, and nobody is entered automatically. Buy-ins and prizes are play chips from your bankroll, as always."}</li>
+                    <li>{"Finishing a league game earns points for the season's standings: points for taking part, a bonus by finishing place and, if the season is set up that way, a bonus for each opponent you outlasted. The season page states its rules. Cancelled and missed games score nothing."}</li>
+                    <li>{"Points only rank the season. They are not chips and have no value. Standings are ordered by points, then wins, then prize chips won."}</li>
+                    <li>{"The schedule is a clock time in the league's own time zone; start times are also shown in your local time. When clocks change, the game keeps its local time."}</li>
+                    <li>{"Managers can pause a season (no new games are published; games already published go ahead), resume it, and finalize it once every published game is finished or cancelled. Finalizing freezes the standings and names the champion; it cannot be undone. A finalized season can be archived as history."}</li>
+                    <li>{"The notice that a league game was scheduled opens that tournament. League games count toward the league badges on your Progress page."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2 id="progress">{"Levels and badges"}</h2>
+                <ul>
+                    <li>{"Playing earns experience (XP), and experience raises your level. Completing a cash hand, winning or sharing a pot, finishing a tournament, finishing it with a prize and winning it each add experience; the Progress page lists the exact amounts and how much the next level takes."}</li>
+                    <li>{"Experience, levels and badges are for fun only. They are not chips, cannot be exchanged for anything, and change nothing about any game, prize or leaderboard."}</li>
+                    <li>{"Badges mark milestones in cash games, tournaments and club leagues, and levels reached. Each comes in one of four rarities, written next to it: common, rare, epic or legendary. The Progress page shows every badge, how far along you are with the ones still locked, and the next milestone in each line of play."}</li>
+                    <li>{"Play from before progress was tracked counts too. A badge earned that way says \"Earned before tracking began\" and has no date."}</li>
+                    <li>{"You can feature a few of the badges you have earned on your public profile, in the order you choose, from the Progress page or your profile. Only earned badges can be featured, and you need to have saved your profile first. Other players see them only while your profile is public."}</li>
+                    <li>{"A new level or badge is added to your notifications and pops up briefly. You can turn these notices off on your profile under Notifications in the app; your progress is counted either way."}</li>
+                </ul>
+            </section>
+
+            <section>
                 <h2 id="notifications">{"Notifications"}</h2>
                 <ul>
-                    <li>{"The bell at the top lists what happened while you were looking elsewhere: friend requests and their answers, table invitations, a seat opening at a table you asked to watch, club invitations, requests, announcements and new club games, tournament reminders and results, support updates, announcements and security alerts. The number is how many you have not read. Items are kept for 30 days."}</li>
+                    <li>{"The bell at the top lists what happened while you were looking elsewhere: friend requests and their answers, table invitations, a seat opening at a table you asked to watch, club invitations, requests, announcements and new club games, tournament reminders and results, new levels and badges, support updates, announcements and security alerts. The number is how many you have not read. Items are kept for 30 days."}</li>
                     <li>{"New items also pop up briefly in a corner while you are signed in. They never take the keyboard, can be closed with the cross, and are held back while it is your turn to act at a table. Everything that pops up is also in the list."}</li>
                     <li>{"An invitation or an open seat is not a reservation. The table is looked at again when you follow the item: if it has closed or filled up in the meantime you are told so, and no chips are held for you."}</li>
                     <li>{"Marking an item read, or everything read, applies to all your tabs and devices at once."}</li>

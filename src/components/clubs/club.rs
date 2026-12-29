@@ -10,7 +10,7 @@ use yew_router::prelude::*;
 
 use super::{ends_access, event_action, event_club, note_line, role_tag, Note};
 use crate::components::auth::{use_focus_request, FormField};
-use crate::components::lobby::ClubGames;
+use crate::components::lobby::{ClubGames, ClubLeagues};
 use crate::components::support::TextArea;
 use crate::services::club_service::{self, ClubAction, ClubLobby, ClubMember, ClubRole, ClubSummary};
 use crate::services::notification_service::{CLUB_EVENT, RECONNECT_EVENT};
@@ -252,6 +252,8 @@ pub fn club_page(props: &ClubPageProps) -> Html {
                 </header>
                 { note_line(&note, "club-note") }
                 <section class="cl-card cl-games" aria-label="Games of this club" data-testid="club-games">
+                    // The parts inside start at h3; this keeps the outline whole.
+                    <h2 class="sr-only">{"Games"}</h2>
                     <ClubGames
                         club_id={club.id.clone()}
                         club_name={club.name.clone()}
@@ -261,6 +263,18 @@ pub fn club_page(props: &ClubPageProps) -> Html {
                         on_changed={bump.clone()}
                     />
                 </section>
+                // Leagues: seasons of scheduled club tournaments. The
+                // component reads for itself and names its own section
+                // (`data-testid="club-leagues"`); the card is ours.
+                <div class="cl-card cl-games cl-leagues">
+                    <h2 class="sr-only">{"League play"}</h2>
+                    <ClubLeagues
+                        club_id={club.id.clone()}
+                        club_name={club.name.clone()}
+                        can_host={club.role.can_host()}
+                        on_changed={bump.clone()}
+                    />
+                </div>
                 <Members club={club.clone()} me={(*me).clone()} busy={*busy} send={send.clone()} ask={ask.clone()} />
                 <Standings club={club.clone()} me={(*me).clone()} />
                 if club.role.can_moderate() {

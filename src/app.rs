@@ -15,6 +15,9 @@ use crate::types::{AppRoute, User};
 
 /// Where to go after signing in, when a guard sent the visitor to login.
 const RETURN_TO_KEY: &str = "primo_poker_return_to";
+/// The query of a club page a signed-out visitor asked for
+/// (`/clubs/{id}?season={seasonId}` opens a league season).
+const RETURN_CLUB_QUERY_KEY: &str = "primo_poker_return_club_query";
 /// Do not re-read profile and wallet more often than this (milliseconds).
 const REFRESH_MIN_INTERVAL_MS: f64 = 3000.0;
 const UNREACHABLE_RETRY_MS: u32 = 5000;
@@ -82,6 +85,14 @@ fn remember_return_path() {
                     let _ = SessionStorage::set(crate::components::support::RETURN_QUERY_KEY, query);
                 }
             }
+            if path.starts_with("/clubs/") {
+                match location.search() {
+                    Ok(query) if query.len() > 1 => {
+                        let _ = SessionStorage::set(RETURN_CLUB_QUERY_KEY, query);
+                    }
+                    _ => SessionStorage::delete(RETURN_CLUB_QUERY_KEY),
+                }
+            }
             let _ = SessionStorage::set(RETURN_TO_KEY, path);
         }
     }
@@ -104,12 +115,47 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Notifications
                     | AppRoute::Clubs
                     | AppRoute::Club { .. }
+                    | AppRoute::Progress
                     | AppRoute::Support
                     | AppRoute::SupportNew
                     | AppRoute::SupportCase { .. }
             )
         })
         .unwrap_or(AppRoute::Lobby)
+}
+
+/// The `season` of a remembered club query (`"?season=abc&x=1"`), if it
+/// is a plain id. Nothing else of the query is carried over.
+fn season_of(query: &str) -> Option<String> {
+    query
+        .trim_start_matches('?')
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .find(|(key, _)| *key == "season")
+        .map(|(_, value)| value.to_string())
+        .filter(|value| {
+            !value.is_empty() && value.len() <= 64 && value.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        })
+}
+
+/// After signing in: go where the visitor was headed, keeping a club
+/// page's `season`.
+#[function_component(ReturnAfterSignIn)]
+fn return_after_sign_in() -> Html {
+    let navigator = use_navigator();
+    use_effect_with((), move |_| {
+        let route = take_return_route();
+        let query = SessionStorage::get::<String>(RETURN_CLUB_QUERY_KEY).ok();
+        SessionStorage::delete(RETURN_CLUB_QUERY_KEY);
+        if let Some(navigator) = navigator {
+            let season = query.as_deref().and_then(season_of).filter(|_| matches!(route, AppRoute::Club { .. }));
+            match season {
+                Some(season) if navigator.replace_with_query(&route, &[("season", season.as_str())]).is_ok() => {}
+                _ => navigator.replace(&route),
+            }
+        }
+    });
+    Html::default()
 }
 
 #[function_component(App)]
@@ -261,6 +307,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Notifications
             | AppRoute::Clubs
             | AppRoute::Club { .. }
+            | AppRoute::Progress
             | AppRoute::Support
             | AppRoute::SupportNew
             | AppRoute::SupportCase { .. }
@@ -270,7 +317,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         return html! { <Redirect<AppRoute> to={AppRoute::Login} /> };
     }
     if signed_in && matches!(route, AppRoute::Login | AppRoute::Register) {
-        return html! { <Redirect<AppRoute> to={take_return_route()} /> };
+        return html! { <ReturnAfterSignIn /> };
     }
 
     match route {
@@ -289,6 +336,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Notifications => html! { <crate::components::notifications::NotificationsPage /> },
         AppRoute::Clubs => html! { <crate::components::clubs::ClubsPage /> },
         AppRoute::Club { id } => html! { <crate::components::clubs::ClubPage {id} /> },
+        AppRoute::Progress => html! { <crate::components::progression::ProgressPage /> },
         AppRoute::Support => html! { <crate::components::support::SupportPage /> },
         AppRoute::SupportNew => html! { <crate::components::support::SupportNewPage /> },
         AppRoute::SupportCase { id } => html! { <crate::components::support::SupportCasePage {id} /> },
@@ -299,5 +347,22 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Help => html! { <crate::components::pages::HelpPage /> },
         AppRoute::Demo => html! { <crate::components::demo::ComponentDemo /> },
         AppRoute::NotFound => html! { <crate::components::pages::NotFoundPage /> },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::season_of;
+
+    #[test]
+    fn only_a_plain_season_id_survives_the_sign_in_redirect() {
+        assert_eq!(season_of("?season=5b0c9c1e-1111-4222-8333-444455556666").as_deref(), Some("5b0c9c1e-1111-4222-8333-444455556666"));
+        assert_eq!(season_of("?x=1&season=abc").as_deref(), Some("abc"));
+        assert_eq!(season_of("season=abc").as_deref(), Some("abc"));
+        assert_eq!(season_of("?season="), None);
+        assert_eq!(season_of("?other=abc"), None);
+        assert_eq!(season_of(""), None);
+        assert_eq!(season_of("?season=a%2Fb"), None);
+        assert_eq!(season_of("?season=<script>"), None);
     }
 }

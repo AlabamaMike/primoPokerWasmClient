@@ -91,6 +91,13 @@ fn open_target(target: &Target, navigator: &Navigator) {
         Target::Case(id) => navigator.push(&AppRoute::SupportCase { id: id.clone() }),
         Target::Security => go_to("/profile#account-security", navigator, AppRoute::Profile),
         Target::Club(id) => navigator.push(&AppRoute::Club { id: id.clone() }),
+        Target::ClubSeason(id, season) => {
+            let route = AppRoute::Club { id: id.clone() };
+            if navigator.push_with_query(&route, &[("season", season.as_str())]).is_err() {
+                navigator.push(&route);
+            }
+        }
+        Target::Progress => navigator.push(&AppRoute::Progress),
         Target::None => {}
     }
 }
@@ -417,8 +424,13 @@ const CATEGORIES: [(&str, &str); 6] = [
     ("announcements", "Announcements and service notices, including announcements from my clubs"),
 ];
 
+/// The seventh category. Its switch is shown only when the server sent the
+/// member; for an older server it stays absent and is never sent.
+const PROGRESSION: (&str, &str) = ("progression", "New levels and badges I earn");
+
 fn category(in_app: &InApp, key: &str) -> bool {
     match key {
+        "progression" => in_app.progression.unwrap_or(true),
         "social" => in_app.social,
         "presence" => in_app.presence,
         "tables" => in_app.tables,
@@ -430,6 +442,8 @@ fn category(in_app: &InApp, key: &str) -> bool {
 
 fn set_category(in_app: &mut InApp, key: &str, on: bool) {
     match key {
+        // Only a server that sent the member gets it back.
+        "progression" => in_app.progression = in_app.progression.map(|_| on),
         "social" => in_app.social = on,
         "presence" => in_app.presence = on,
         "tables" => in_app.tables = on,
@@ -624,7 +638,7 @@ pub fn notification_preferences_form() -> Html {
                 <p class="form-status failure" role="alert">{format!("Could not load your notification preferences: {}", error)}</p>
             }
             <form class="profile-form" onsubmit={on_submit} novalidate=true>
-                { for CATEGORIES.iter().map(|(key, label)| {
+                { for CATEGORIES.iter().chain(chosen.progression.is_some().then_some(&PROGRESSION)).map(|(key, label)| {
                     let id = format!("notify-{}", key);
                     html! {
                         <label class="checkbox-label" for={id.clone()} key={*key}>
@@ -661,5 +675,27 @@ pub fn notification_preferences_form() -> Html {
                 } }
             </form>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_progression_switch_never_invents_the_member() {
+        // A server that sent it: the switch changes it.
+        let mut newer = InApp { progression: Some(true), ..InApp::default() };
+        assert!(category(&newer, "progression"));
+        set_category(&mut newer, "progression", false);
+        assert_eq!(newer.progression, Some(false));
+        assert!(!category(&newer, "progression"));
+        // A server that never sent it: nothing to set, nothing to send.
+        let mut older = InApp::default();
+        set_category(&mut older, "progression", false);
+        assert_eq!(older.progression, None);
+        // The other switches are untouched by it.
+        set_category(&mut newer, "tables", false);
+        assert!(!newer.tables && newer.social && newer.progression == Some(false));
     }
 }

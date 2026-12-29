@@ -995,3 +995,35 @@
 .pp-game-page a.pp-club-label:focus-visible { background: rgba(99, 102, 241, 0.55); text-decoration: underline; }
 .pp-game-page .pp-close-table { margin-top: 1rem; padding-top: 0.8rem; border-top: 1px solid rgba(148, 163, 184, 0.25); }
 .pp-game-page .pp-close-table .pp-note { margin: 0 0 0.5rem; }
+
+/* The player's own level-up or new badge: a small strip at the top of the
+   hand history. It takes room in the panel instead of floating, so it never
+   lies over the cards, the pot or the action bar, and it leaves by itself. */
+.pp-game-page .pp-progress-moment {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.35rem 0.6rem;
+    margin: 0 0 0.5rem;
+    padding: 0.4rem 0.6rem;
+    border: 1px solid rgba(251, 191, 36, 0.45);
+    border-left: 3px solid var(--pp-gold);
+    border-radius: 0.5rem;
+    background: rgba(251, 191, 36, 0.1);
+    color: var(--pp-text);
+    font-size: 0.85rem;
+}
+.pp-game-page .pp-progress-level { font-weight: 700; color: #fde68a; }
+.pp-game-page .pp-progress-badge { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
+.pp-game-page .pp-progress-label { color: var(--pp-muted); }
+.pp-game-page .pp-progress-link { margin-left: auto; color: #fde68a; font-weight: 600; white-space: nowrap; }
+.pp-game-page .pp-tourney-progress { color: inherit; font-weight: 600; text-decoration: underline; white-space: nowrap; }
+.pp-game-page .pp-progress-link:focus-visible,
+.pp-game-page .pp-tourney-progress:focus-visible { outline: 2px solid var(--pp-gold); outline-offset: 2px; }
+@media (prefers-reduced-motion: no-preference) {
+    .pp-game-page .pp-progress-moment { animation: pp-progress-in 0.35s ease-out; }
+}
+@keyframes pp-progress-in {
+    from { opacity: 0; transform: translateY(-4px); }
+    to { opacity: 1; transform: none; }
+}

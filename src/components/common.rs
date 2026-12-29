@@ -94,6 +94,7 @@ pub fn header(props: &HeaderProps) -> Html {
                             {nav_link(AppRoute::Tournaments, "Tournaments")}
                             {nav_link(AppRoute::Clubs, "Clubs")}
                             {nav_link(AppRoute::Hands, "Hands")}
+                            {nav_link(AppRoute::Progress, "Progress")}
                             {nav_link(AppRoute::Support, "Support")}
                             {nav_link(AppRoute::Profile, "Profile")}
                         </div>
