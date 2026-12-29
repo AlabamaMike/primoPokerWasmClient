@@ -1,8 +1,10 @@
 // Real-time connection to one poker table.
 //
 // The backend serves one WebSocket per table at
-//   wss://<host>/ws?token=<access JWT>&tableId=<table id>
-// and only accepts players who have already taken a seat through
+//   wss://<host>/ws?token=<access JWT>&tableId=<table id>&browser=1
+// (`browser=1`: a fifth connection for one player is then accepted, told
+// `CONNECTION_LIMIT` in an `error` frame and closed with 4008, instead of
+// being refused with an HTTP 429 that a browser cannot read) and only accepts players who have already taken a seat through
 // `POST /api/tables/:id/join`.
 use futures::channel::mpsc::{unbounded, UnboundedSender};
 use futures::future::{AbortHandle, Abortable};
@@ -44,7 +46,7 @@ impl TableSocket {
         let token = api::access_token()
             .ok_or_else(|| PokerError::AuthenticationError("Please sign in again".to_string()))?;
         let url = format!(
-            "{}/ws?token={}&tableId={}",
+            "{}/ws?token={}&tableId={}&browser=1",
             config::ws_base(),
             token,
             table_id
@@ -141,7 +143,7 @@ pub fn bounce_presence(table_id: &str, on_done: Callback<()>) {
         return;
     };
     let url = format!(
-        "{}/ws?token={}&tableId={}",
+        "{}/ws?token={}&tableId={}&browser=1",
         config::ws_base(),
         token,
         table_id

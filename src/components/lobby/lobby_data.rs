@@ -891,18 +891,44 @@ pub struct SocialSnapshot {
     pub sent: Option<Vec<SentRequest>>,
 }
 
+thread_local! {
+    /// Public display names learned from player search and profile reads,
+    /// by player id. The friends list repeats the username as `displayName`
+    /// even for a player with a public display name, so a name already seen
+    /// elsewhere is preferred there. Nothing is looked up to fill this.
+    static DISPLAY_NAMES: std::cell::RefCell<std::collections::HashMap<String, String>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Note a player's public display name (ignored when blank).
+pub fn remember_display_name(player_id: &str, display_name: &str) {
+    let name = display_name.trim();
+    if !player_id.is_empty() && !name.is_empty() {
+        DISPLAY_NAMES.with(|names| names.borrow_mut().insert(player_id.to_string(), name.to_string()));
+    }
+}
+
+fn remembered_display_name(player_id: &str) -> Option<String> {
+    DISPLAY_NAMES.with(|names| names.borrow().get(player_id).cloned())
+}
+
 fn friend_from(entry: &Value) -> Option<Friend> {
     let text = |key: &str| entry.get(key).and_then(Value::as_str).map(str::to_string);
     let username = text("username").or_else(|| text("displayName"))?;
+    let user_id = text("userId").or_else(|| text("playerId"))?;
+    // A display name of its own wins; one that only repeats the username
+    // gives way to a public display name already seen for the player.
+    let display_name = text("displayName")
+        .filter(|name| !name.trim().is_empty() && *name != username)
+        .or_else(|| remembered_display_name(&user_id))
+        .unwrap_or_else(|| username.clone());
     Some(Friend {
         friendship_id: entry
             .get("friendshipId")
             .or_else(|| entry.get("id"))
             .and_then(Value::as_i64)?,
-        user_id: text("userId").or_else(|| text("playerId"))?,
-        display_name: text("displayName")
-            .filter(|name| !name.trim().is_empty())
-            .unwrap_or_else(|| username.clone()),
+        user_id,
+        display_name,
         username,
         is_online: entry.get("isOnline").and_then(Value::as_bool).unwrap_or(false),
     })
@@ -948,8 +974,51 @@ pub async fn load_social() -> Result<Option<SocialSnapshot>, PokerError> {
     }))
 }
 
-/// Ask a player to be friends. A request that already exists counts as sent.
-pub async fn send_friend_request(user_id: &str) -> Result<(), String> {
+/// How a friends call ended when it did not fail.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum SocialOutcome {
+    /// Done as asked.
+    Done,
+    /// A pending request was withdrawn (`data.outcome` = `withdrawn`).
+    Withdrawn,
+    /// An accepted friendship was ended (`data.outcome` = `removed`).
+    Removed,
+    /// 409 `FRIENDSHIP_CONFLICT`: a request is already pending in either
+    /// direction, or the two are friends. The friends list says which.
+    AlreadyLinked,
+    /// 404 `FRIEND_REQUEST_NOT_FOUND`: the request or friendship is no
+    /// longer there (answered, withdrawn or removed meanwhile).
+    AlreadyGone,
+}
+
+/// What a refused friends call means, from the server's `error.code` and,
+/// for answers without one, its message. `Ok` for refusals that only say
+/// the lists on screen are out of date; `Err` with the text to show.
+fn friend_refusal(code: Option<&str>, message: &str) -> Result<SocialOutcome, String> {
+    let lower = message.to_lowercase();
+    match code {
+        Some("FRIENDSHIP_CONFLICT") => Ok(SocialOutcome::AlreadyLinked),
+        Some("FRIEND_REQUEST_NOT_FOUND") => Ok(SocialOutcome::AlreadyGone),
+        Some("PLAYER_BLOCKED") => {
+            Err("Friend requests between you and this player are blocked.".to_string())
+        }
+        Some("INVALID_FRIEND") => Err("You cannot send a friend request to yourself.".to_string()),
+        // Uncoded answers (older servers, and "Player not found" today).
+        _ if lower.contains("already exists") || lower.contains("already friends") => {
+            Ok(SocialOutcome::AlreadyLinked)
+        }
+        _ if lower.contains("friend request not found") => Ok(SocialOutcome::AlreadyGone),
+        _ => Err(message.to_string()),
+    }
+}
+
+fn friend_failure(error: PokerError) -> Result<SocialOutcome, String> {
+    let code = api::error_code(&error);
+    friend_refusal(code.as_deref(), &error_text(error))
+}
+
+/// Ask a player to be friends.
+pub async fn send_friend_request(user_id: &str) -> Result<SocialOutcome, String> {
     let result: Result<Value, PokerError> = api::post(
         "/api/friends/request",
         &json!({ "receiverId": user_id }),
@@ -957,32 +1026,30 @@ pub async fn send_friend_request(user_id: &str) -> Result<(), String> {
     )
     .await;
     match result {
-        Ok(_) => Ok(()),
-        Err(PokerError::GameError(message)) if message.contains("already exists") => Ok(()),
-        Err(error) => Err(error_text(error)),
+        Ok(_) => Ok(SocialOutcome::Done),
+        Err(error) => friend_failure(error),
     }
 }
 
-pub async fn accept_friend_request(friendship_id: i64) -> Result<(), String> {
-    api::post::<Value, Value>(
-        &format!("/api/friends/{}/accept", friendship_id),
+async fn answer_friend_request(friendship_id: i64, answer: &str) -> Result<SocialOutcome, String> {
+    match api::post::<Value, Value>(
+        &format!("/api/friends/{}/{}", friendship_id, answer),
         &json!({}),
         Auth::Bearer,
     )
     .await
-    .map(|_| ())
-    .map_err(error_text)
+    {
+        Ok(_) => Ok(SocialOutcome::Done),
+        Err(error) => friend_failure(error),
+    }
 }
 
-pub async fn reject_friend_request(friendship_id: i64) -> Result<(), String> {
-    api::post::<Value, Value>(
-        &format!("/api/friends/{}/reject", friendship_id),
-        &json!({}),
-        Auth::Bearer,
-    )
-    .await
-    .map(|_| ())
-    .map_err(error_text)
+pub async fn accept_friend_request(friendship_id: i64) -> Result<SocialOutcome, String> {
+    answer_friend_request(friendship_id, "accept").await
+}
+
+pub async fn reject_friend_request(friendship_id: i64) -> Result<SocialOutcome, String> {
+    answer_friend_request(friendship_id, "reject").await
 }
 
 /// A DELETE request through the shared client (token refresh included).
@@ -993,14 +1060,33 @@ async fn delete_request(path: &str) -> Result<(), String> {
         .map_err(error_text)
 }
 
+/// What `DELETE /api/friends/:id` did, from `data.outcome` (`withdrawn` for
+/// a pending request, `removed` for a friendship). A server that does not
+/// say is taken to have done what was asked (`assumed`).
+fn deletion_outcome(data: &Value, assumed: SocialOutcome) -> SocialOutcome {
+    match data.get("outcome").and_then(Value::as_str) {
+        Some("withdrawn") => SocialOutcome::Withdrawn,
+        Some("removed") => SocialOutcome::Removed,
+        _ => assumed,
+    }
+}
+
+async fn delete_friendship(id: &str, assumed: SocialOutcome) -> Result<SocialOutcome, String> {
+    match api::delete::<Value>(&format!("/api/friends/{}", id), Auth::Bearer).await {
+        Ok(data) => Ok(deletion_outcome(&data, assumed)),
+        Err(error) => friend_failure(error),
+    }
+}
+
 /// `DELETE /api/friends/:friendshipId` by the sender of a pending request.
-pub async fn withdraw_friend_request(friendship_id: i64) -> Result<(), String> {
-    delete_request(&format!("/api/friends/{}", friendship_id)).await
+/// `Removed` when the request had been accepted meanwhile.
+pub async fn withdraw_friend_request(friendship_id: i64) -> Result<SocialOutcome, String> {
+    delete_friendship(&friendship_id.to_string(), SocialOutcome::Withdrawn).await
 }
 
 /// `DELETE /api/friends/:userId` (the friend's player id).
-pub async fn remove_friend(user_id: &str) -> Result<(), String> {
-    delete_request(&format!("/api/friends/{}", user_id)).await
+pub async fn remove_friend(user_id: &str) -> Result<SocialOutcome, String> {
+    delete_friendship(user_id, SocialOutcome::Removed).await
 }
 
 /// A player the signed-in player has blocked.
@@ -1033,16 +1119,16 @@ pub async fn load_blocked() -> Option<Vec<BlockedPlayer>> {
 
 /// `POST /api/blocks`. The server also drops any friendship or pending
 /// request between the two players and hides them from each other's search.
-pub async fn block_player(user_id: &str) -> Result<(), String> {
+pub async fn block_player(user_id: &str) -> Result<SocialOutcome, String> {
     api::post::<Value, Value>("/api/blocks", &json!({ "blockedId": user_id }), Auth::Bearer)
         .await
-        .map(|_| ())
+        .map(|_| SocialOutcome::Done)
         .map_err(error_text)
 }
 
 /// `DELETE /api/blocks/:playerId`.
-pub async fn unblock_player(user_id: &str) -> Result<(), String> {
-    delete_request(&format!("/api/blocks/{}", user_id)).await
+pub async fn unblock_player(user_id: &str) -> Result<SocialOutcome, String> {
+    delete_request(&format!("/api/blocks/{}", user_id)).await.map(|_| SocialOutcome::Done)
 }
 
 // ---------------------------------------------------------------------------
@@ -1051,8 +1137,22 @@ pub async fn unblock_player(user_id: &str) -> Result<(), String> {
 
 /// Shortest text `/api/players/search` accepts.
 pub const SEARCH_MIN_CHARS: usize = 1;
-/// Longest note the server accepts (1,001 characters is a 400).
+/// Longest note the server accepts. A longer one is a 400 `NOTE_TOO_LONG`
+/// whose `error.limit` repeats the number.
 pub const NOTE_MAX_CHARS: usize = 1000;
+
+/// The text for a refused note: `NOTE_TOO_LONG` names the server's limit
+/// (`error.limit`, else the one this client knows); anything else is shown
+/// as the server worded it.
+fn note_refusal(code: Option<&str>, limit: Option<u64>, message: &str) -> String {
+    match code {
+        Some("NOTE_TOO_LONG") => format!(
+            "The note is too long. Notes can be up to {} characters.",
+            limit.unwrap_or(NOTE_MAX_CHARS as u64)
+        ),
+        _ => message.to_string(),
+    }
+}
 
 /// A player found by username or public display name:
 /// `(id, username, display name when it differs)`. The server leaves out
@@ -1076,7 +1176,11 @@ pub async fn search_players(query: &str) -> Result<Vec<(String, String, Option<S
                         .map(str::trim)
                         .filter(|name| !name.is_empty() && *name != username)
                         .map(str::to_string);
-                    Some((player.get("playerId")?.as_str()?.to_string(), username, display_name))
+                    let player_id = player.get("playerId")?.as_str()?.to_string();
+                    if let Some(name) = &display_name {
+                        remember_display_name(&player_id, name);
+                    }
+                    Some((player_id, username, display_name))
                 })
                 .collect()
         })
@@ -1109,7 +1213,10 @@ pub async fn save_note(subject_id: &str, note: &str) -> Result<(), String> {
     )
     .await
     .map(|_| ())
-    .map_err(error_text)
+    .map_err(|error| {
+        let (code, limit) = (api::error_code(&error), api::error_limit(&error));
+        note_refusal(code.as_deref(), limit, &error_text(error))
+    })
 }
 
 /// One row of `/api/leaderboards` (ranked by net winnings, all time).
@@ -1338,11 +1445,11 @@ pub enum ProfileInfo {
 pub async fn fetch_profile(player_id: &str) -> ProfileInfo {
     match api::get::<Value>(&format!("/api/profiles/{}", player_id), Auth::Bearer).await {
         Ok(profile) => ProfileInfo::Public {
-            display_name: profile
-                .get("displayName")
-                .and_then(Value::as_str)
-                .unwrap_or_default()
-                .to_string(),
+            display_name: {
+                let name = profile.get("displayName").and_then(Value::as_str).unwrap_or_default();
+                remember_display_name(player_id, name);
+                name.to_string()
+            },
             bio: profile
                 .get("bio")
                 .and_then(Value::as_str)
@@ -1769,4 +1876,51 @@ pub fn page_hidden() -> bool {
         .and_then(|window| window.document())
         .map(|document| document.hidden())
         .unwrap_or(false)
+}
+
+#[cfg(test)]
+mod release_5a1_tests {
+    use super::*;
+
+    #[test]
+    fn friend_refusals_are_read_from_the_code() {
+        assert_eq!(friend_refusal(Some("FRIENDSHIP_CONFLICT"), "Players are already friends"), Ok(SocialOutcome::AlreadyLinked));
+        assert_eq!(friend_refusal(Some("FRIEND_REQUEST_NOT_FOUND"), "Friend request not found"), Ok(SocialOutcome::AlreadyGone));
+        assert!(friend_refusal(Some("PLAYER_BLOCKED"), "Cannot send friend request to this player").unwrap_err().contains("blocked"));
+        assert!(friend_refusal(Some("INVALID_FRIEND"), "Cannot send friend request to yourself").unwrap_err().contains("yourself"));
+    }
+
+    #[test]
+    fn uncoded_friend_refusals_fall_back_to_the_message() {
+        assert_eq!(friend_refusal(None, "Friend request already exists"), Ok(SocialOutcome::AlreadyLinked));
+        assert_eq!(friend_refusal(None, "Friend request not found"), Ok(SocialOutcome::AlreadyGone));
+        assert_eq!(friend_refusal(None, "Player not found"), Err("Player not found".to_string()));
+        // A numeric code from the router is not a friends code.
+        assert_eq!(friend_refusal(Some("404"), "Endpoint not found"), Err("Endpoint not found".to_string()));
+    }
+
+    #[test]
+    fn deletion_outcome_follows_the_server() {
+        assert_eq!(deletion_outcome(&json!({"message": "Friend removed", "outcome": "removed"}), SocialOutcome::Withdrawn), SocialOutcome::Removed);
+        assert_eq!(deletion_outcome(&json!({"outcome": "withdrawn"}), SocialOutcome::Removed), SocialOutcome::Withdrawn);
+        assert_eq!(deletion_outcome(&json!({"message": "Friend removed"}), SocialOutcome::Withdrawn), SocialOutcome::Withdrawn);
+    }
+
+    #[test]
+    fn long_note_names_the_servers_limit() {
+        assert_eq!(note_refusal(Some("NOTE_TOO_LONG"), Some(1200), "Note must be at most 1200 characters"), "The note is too long. Notes can be up to 1200 characters.");
+        assert!(note_refusal(Some("NOTE_TOO_LONG"), None, "x").contains("1000"));
+        assert_eq!(note_refusal(None, None, "Invalid note or subject"), "Invalid note or subject");
+    }
+
+    #[test]
+    fn friends_list_prefers_a_known_display_name() {
+        let row = json!({"friendshipId": 1, "userId": "p1", "username": "pt_ab", "displayName": "pt_ab"});
+        assert_eq!(friend_from(&row).unwrap().display_name, "pt_ab");
+        remember_display_name("p1", "pt Zebra");
+        assert_eq!(friend_from(&row).unwrap().display_name, "pt Zebra");
+        // A display name of its own from the friends list still wins.
+        let own = json!({"friendshipId": 1, "userId": "p1", "username": "pt_ab", "displayName": "Ace"});
+        assert_eq!(friend_from(&own).unwrap().display_name, "Ace");
+    }
 }

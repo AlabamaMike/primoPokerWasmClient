@@ -416,6 +416,9 @@ fn tournament_row(props: &RowProps) -> Html {
                 <div class="tournament-row-main">
                     <span class="tournament-row-name">{&t.name}</span>
                     <span class="tournament-row-game">{format!("{} · {} · {}", t.game_name(), t.betting_name(), payout_summary(t))}</span>
+                    if let Some(host) = t.creator_username.as_deref().filter(|name| !hosting && !name.is_empty()) {
+                        <span class="tournament-row-host">{format!("Hosted by {}", host)}</span>
+                    }
                     <span class="tournament-badges">
                         if props.show_status || t.status == TournamentStatus::Settling {
                             <span class={classes!("tournament-badge", status_class)}>{t.status.label()}</span>

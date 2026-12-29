@@ -74,7 +74,7 @@ pub(crate) fn parse_prefill(query: &str) -> Prefill {
     prefill
 }
 
-async fn profile_name(player_id: &str) -> Option<String> {
+pub(crate) async fn profile_name(player_id: &str) -> Option<String> {
     let profile: Value = api::get(&format!("/api/profiles/{}", player_id), Auth::Bearer).await.ok()?;
     profile
         .get("displayName")
@@ -272,7 +272,10 @@ pub fn support_new_page() -> Html {
                     }
                     Err(error) => {
                         failure.set(Some(if support_service::is_daily_limit(&error) {
-                            "You have opened 10 cases in the last 24 hours, which is the limit. Add to one of your open cases instead, or try again tomorrow.".to_string()
+                            format!(
+                                "You have opened 10 cases in the last 24 hours, which is the limit. Add to one of your open cases instead, or try again {}.",
+                                api::retry_after_seconds(&error).map(support_service::wait_text).unwrap_or_else(|| "tomorrow".to_string())
+                            )
                         } else {
                             match describe(&error).as_str() {
                                 "Player not found" => "That player no longer exists, so the report cannot be sent.".to_string(),

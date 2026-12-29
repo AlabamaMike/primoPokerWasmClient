@@ -5,7 +5,7 @@ use yew_router::prelude::*;
 use super::controls::{focused_element, input_value};
 use super::lobby_data::{
     self, error_text, format_chips, initial, LobbySnapshot, LobbyTable, QuickJoin, RoomSort,
-    SocialAction, SocialSnapshot, SocialView, StaleTable, WatchAnswer,
+    SocialAction, SocialOutcome, SocialSnapshot, SocialView, StaleTable, WatchAnswer,
 };
 use super::{
     CreateRoomModal, InviteFriendsDialog, InviteTable, InviteToTableDialog, PlayerProfile, PlayerProfileModal, PlayerSidebar, PrivateJoinModal, RoomCard,
@@ -97,6 +97,11 @@ pub struct LobbyPage {
     watches: std::collections::HashMap<String, f64>,
     /// Table whose watch request is in flight.
     watch_busy: Option<String>,
+    /// Friends-list loads that have not answered yet.
+    social_loads: std::cell::Cell<u32>,
+    /// Presence changes received while a friends list was loading, by player
+    /// id: applied on top of that list, which may have been read earlier.
+    presence_in_flight: std::collections::HashMap<String, bool>,
     /// Window listeners for presence and notification-socket events.
     _listeners: Vec<gloo_events::EventListener>,
     _location: Option<LocationHandle>,
@@ -152,7 +157,7 @@ pub enum LobbyMsg {
     HidePlayerProfile,
     SocialLoaded(Result<Option<SocialSnapshot>, String>),
     Social(SocialAction),
-    SocialDone(SocialAction, Result<(), String>),
+    SocialDone(SocialAction, Result<lobby_data::SocialOutcome, String>),
     ClosePrivateJoin,
     SelectNamedPlayer((String, String)),
     ShowRequests,
@@ -230,6 +235,8 @@ impl Component for LobbyPage {
             inviting: None,
             watches: std::collections::HashMap::new(),
             watch_busy: None,
+            social_loads: std::cell::Cell::new(0),
+            presence_in_flight: std::collections::HashMap::new(),
             _listeners: listeners,
             _location: location,
             user: None,
@@ -593,6 +600,7 @@ impl Component for LobbyPage {
                 true
             }
             LobbyMsg::SocialLoaded(result) => {
+                self.social_loads.set(self.social_loads.get().saturating_sub(1));
                 match result {
                     Ok(Some(snapshot)) => {
                         let my_id = self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default();
@@ -609,6 +617,20 @@ impl Component for LobbyPage {
                         }
                         self.social.server = Some(true);
                         self.social.friends = snapshot.friends;
+                        // Presence that arrived while this list was being
+                        // fetched is newer than the list: it stays.
+                        let mut changed = false;
+                        for friend in self.social.friends.iter_mut() {
+                            if let Some(online) = self.presence_in_flight.get(&friend.user_id) {
+                                changed |= friend.is_online != *online;
+                                friend.is_online = *online;
+                            }
+                        }
+                        if changed {
+                            self.social
+                                .friends
+                                .sort_by_key(|friend| (!friend.is_online, friend.display_name.to_lowercase()));
+                        }
                         self.social.incoming = snapshot.incoming;
                     }
                     // No friends API: browser-only favourites stand in.
@@ -618,6 +640,9 @@ impl Component for LobbyPage {
                     Err(error) => {
                         lobby_data::note_rate_limit(&error);
                     }
+                }
+                if self.social_loads.get() == 0 {
+                    self.presence_in_flight.clear();
                 }
                 true
             }
@@ -654,7 +679,7 @@ impl Component for LobbyPage {
                         }
                         SocialAction::Block { user_id, .. } => lobby_data::block_player(user_id).await,
                         SocialAction::Unblock { user_id, .. } => lobby_data::unblock_player(user_id).await,
-                        SocialAction::SetFavourite { .. } => Ok(()),
+                        SocialAction::SetFavourite { .. } => Ok(SocialOutcome::Done),
                     };
                     link.send_message(LobbyMsg::SocialDone(action, result));
                 });
@@ -677,36 +702,55 @@ impl Component for LobbyPage {
                         };
                         self.notify(NoticeKind::Error, &format!("Could not {}: {}", what, error));
                     }
-                    (SocialAction::SendRequest { user_id, username }, Ok(())) => {
+                    // The lists were out of date; the reload below shows how things stand.
+                    (SocialAction::SendRequest { username, .. }, Ok(SocialOutcome::AlreadyLinked)) => {
+                        self.notify(NoticeKind::Info, &format!("You and {} are already friends or already have a request waiting. Your friends list is up to date now.", username));
+                    }
+                    (SocialAction::RemoveFriend { username, .. }, Ok(SocialOutcome::AlreadyGone)) => {
+                        self.notify(NoticeKind::Info, &format!("{} was already out of your friends.", username));
+                    }
+                    (SocialAction::Accept { username, .. } | SocialAction::Decline { username, .. } | SocialAction::Withdraw { username, .. }, Ok(SocialOutcome::AlreadyGone | SocialOutcome::AlreadyLinked)) => {
+                        self.notify(NoticeKind::Info, &format!("The friend request with {} was already answered or withdrawn. Your friends list is up to date now.", username));
+                    }
+                    (SocialAction::SendRequest { user_id, username }, Ok(_)) => {
                         if !self.social.sent_from_server {
                             self.social.sent = lobby_data::remember_sent_request(&my_id, user_id, username);
                         }
                         self.notify(NoticeKind::Success, &format!("Friend request sent to {}.", username));
                     }
-                    (SocialAction::Accept { username, .. }, Ok(())) => {
+                    (SocialAction::Accept { username, .. }, Ok(_)) => {
                         self.notify(NoticeKind::Success, &format!("You and {} are now friends.", username));
                     }
-                    (SocialAction::Decline { username, .. }, Ok(())) => {
+                    (SocialAction::Decline { username, .. }, Ok(_)) => {
                         self.notify(NoticeKind::Info, &format!("Declined {}'s friend request.", username));
                     }
-                    (SocialAction::Withdraw { username, .. }, Ok(())) => {
+                    // The request had been accepted before it could be withdrawn.
+                    (SocialAction::Withdraw { username, .. }, Ok(SocialOutcome::Removed)) => {
+                        self.notify(NoticeKind::Info, &format!("{} had already accepted your request, so they were removed from your friends.", username));
+                    }
+                    (SocialAction::Withdraw { username, .. }, Ok(_)) => {
                         self.notify(NoticeKind::Info, &format!("Your friend request to {} was withdrawn.", username));
                     }
-                    (SocialAction::Block { username, .. }, Ok(())) => {
+                    (SocialAction::Block { username, .. }, Ok(_)) => {
                         self.fetch_blocked(ctx);
                         self.notify(NoticeKind::Info, &format!("{} is blocked. They cannot send you friend requests or find you in player search.", username));
                     }
-                    (SocialAction::Unblock { username, .. }, Ok(())) => {
+                    (SocialAction::Unblock { username, .. }, Ok(_)) => {
                         self.fetch_blocked(ctx);
                         self.notify(NoticeKind::Info, &format!("{} is no longer blocked.", username));
                     }
-                    (SocialAction::RemoveFriend { user_id, username, .. }, Ok(())) => {
+                    (SocialAction::RemoveFriend { user_id, username, .. }, Ok(outcome)) => {
                         if !self.social.sent_from_server {
                             self.social.sent = lobby_data::forget_sent_request(&my_id, user_id);
                         }
-                        self.notify(NoticeKind::Info, &format!("{} is no longer in your friends.", username));
+                        let text = if outcome == SocialOutcome::Withdrawn {
+                            format!("Your friend request to {} was withdrawn.", username)
+                        } else {
+                            format!("{} is no longer in your friends.", username)
+                        };
+                        self.notify(NoticeKind::Info, &text);
                     }
-                    (SocialAction::SetFavourite { .. }, Ok(())) => {}
+                    (SocialAction::SetFavourite { .. }, Ok(_)) => {}
                 }
                 self.fetch_social(ctx);
                 true
@@ -716,6 +760,11 @@ impl Component for LobbyPage {
                 true
             }
             LobbyMsg::Presence(player_id, online) => {
+                // A friends list still on its way was read before this
+                // change (or would agree with it): keep the change for it.
+                if self.social_loads.get() > 0 {
+                    self.presence_in_flight.insert(player_id.clone(), online);
+                }
                 match self.social.friends.iter_mut().find(|friend| friend.user_id == player_id) {
                     Some(friend) if friend.is_online != online => {
                         friend.is_online = online;
@@ -1283,6 +1332,7 @@ impl LobbyPage {
 
     /// Reload friends and incoming requests.
     fn fetch_social(&self, ctx: &Context<Self>) {
+        self.social_loads.set(self.social_loads.get() + 1);
         let link = ctx.link().clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result = lobby_data::load_social().await.map_err(error_text);

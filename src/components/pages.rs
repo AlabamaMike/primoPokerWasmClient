@@ -3,7 +3,7 @@ use yew::prelude::*;
 use yew_router::prelude::*;
 
 use crate::types::AppRoute;
-use crate::utils::validation::{PASSWORD_MIN, USERNAME_MAX, USERNAME_MIN};
+use crate::utils::validation::{STRONG_PASSWORD_HINT, USERNAME_MAX, USERNAME_MIN};
 
 #[derive(Properties, PartialEq)]
 pub struct HomePageProps {
@@ -218,8 +218,8 @@ pub fn help_page() -> Html {
                 <h2>{"Accounts"}</h2>
                 <ul>
                     <li>{format!(
-                        "Usernames are {} to {} characters: letters, numbers, underscores and hyphens. Passwords need at least {} characters.",
-                        USERNAME_MIN, USERNAME_MAX, PASSWORD_MIN
+                        "Usernames are {} to {} characters: letters, numbers, underscores and hyphens. A password needs {}, and may not contain \"password\", \"12345678\", \"qwerty\" or \"admin\".",
+                        USERNAME_MIN, USERNAME_MAX, STRONG_PASSWORD_HINT
                     )}</li>
                     <li>{"You can sign in with your username or your email address. Usernames are case-sensitive."}</li>
                     <li>{"Tick \"Remember me\" to stay signed in on this device after closing the browser. Without it, the session ends when you close the tab."}</li>
@@ -265,7 +265,7 @@ pub fn help_page() -> Html {
                     <li>{"Open Tournaments in the navigation to see events that are registering, running or finished, or to create your own. Everyone pays the same buy-in once and starts with that many chips; there are no rebuys, late entries or early cash-outs. Play goes on until one player has all the chips, and the prize pool is shared as the organiser set it."}</li>
                     <li>{"Registering reserves the buy-in from your bankroll. You get it back if you unregister before the start or the tournament is cancelled; prizes are paid into your bankroll when it ends."}</li>
                     <li>{"An on-demand tournament starts when it is full, or when its organiser starts it once enough players have registered; if it has not started after 30 minutes it is cancelled and refunded. A scheduled tournament starts by itself at its start time if enough players are in, and refunds everyone otherwise."}</li>
-                    <li>{"When a scheduled tournament is full you can join its waiting list. If a place opens, the first player in line is registered automatically and the buy-in is taken from their bankroll then, which is why you are asked to agree first."}</li>
+                    <li>{"When a scheduled tournament is full you can join its waiting list, unless the list is full too (it holds as many players as the field). If a place opens, the first player in line is registered automatically and the buy-in is taken from their bankroll then, which is why you are asked to agree first."}</li>
                     <li>{"Blinds double every few rounds. With more than one table, players are moved to balance the tables and brought together at a final table; your table page follows you."}</li>
                     <li>{"The organiser can pause registration, remove an entrant (who is refunded), start an on-demand event early and cancel before play. Creating a tournament does not enter the organiser: they register like everyone else."}</li>
                 </ul>
@@ -275,7 +275,7 @@ pub fn help_page() -> Html {
                 <h2>{"Hand history and statistics"}</h2>
                 <ul>
                     <li>{"\"Hands\" at the top of the page lists every completed hand you were dealt in over the last 90 days, newest first, with your result. Open a hand to see the board, the betting round by round, the pots and the hands shown at showdown. Cards that were never shown are not recorded."}</li>
-                    <li>{"Each hand names the table or tournament and the players in seat order, and shows what each blind actually posted (a short stack may post less than the blind). The list can be narrowed to cash games or tournaments; that works on the hands loaded so far, so use Load more to look further back."}</li>
+                    <li>{"Each hand names the table or tournament and the players in seat order, and shows what each blind actually posted (a short stack may post less than the blind). The list can be narrowed to cash games or tournaments, and to Hold'em or Omaha; the server does the narrowing, so the list shows every matching hand of the last 90 days, a page at a time."}</li>
                     <li>{"Hands recorded before the server kept names and blind posts may show a player as a short ID and do not say how much each blind posted."}</li>
                     <li>{"Actions marked \"(automatic)\" were made by the server when a player's time ran out."}</li>
                     <li>{"Your profile shows statistics by period and by kind of game. Win rate is big blinds won per 100 hands. Tournament prizes are listed separately from net winnings."}</li>
@@ -287,17 +287,17 @@ pub fn help_page() -> Html {
                 <ul>
                     <li>{"\"Support\" at the top of the page lists your cases. Use New case to ask for help, report another player or appeal a decision. Staff answer in the case; you can reply there, and reopen a case after it was resolved."}</li>
                     <li>{"A report needs the player it is about: start it from that player's profile, or from the table. The player is not told who reported them. You can open up to 10 cases in 24 hours."}</li>
-                    <li>{"If your account is suspended or banned you cannot sign in. Use \"Send an appeal\" on the sign-in page instead: it asks for your username and password with the appeal, signs nobody in and does not store the password. Keep the appeal reference it shows; you need it to read the answer later."}</li>
+                    <li>{"If your account is suspended or banned you cannot sign in: with the right password, the sign-in page says which of the two applies and when it ends, or that it lasts until staff lift it. Use \"Send an appeal\" there: it asks for your username or email and your password with the appeal, signs nobody in and does not store the password. Keep the appeal reference it shows; you need it to read the answer later."}</li>
                 </ul>
             </section>
 
             <section>
                 <h2 id="security">{"Account security and email"}</h2>
                 <ul>
-                    <li>{"Your profile lists where you are signed in. You can sign out one session, all the others, or everywhere. The server only records when a session started, not which device it is on."}</li>
+                    <li>{"Your profile lists where you are signed in. You can sign out one session, all the others, or everywhere. Each session shows the browser and kind of device it reported when it signed in. That is a hint, not proof: it is easy to fake, and older sessions have none."}</li>
                     <li>{"A recovery key lets you set a new password without email. It is shown once when you issue it, replaces any earlier key, and stops working once it is used or the password is reset. Store it offline."}</li>
                     <li>{"Verify your email address on the profile to receive password reset codes by email. Codes work for 15 minutes, and a new one can be requested after a minute."}</li>
-                    <li>{"Forgot your password? From the sign-in page, ask for a reset code (sent only to a verified address) or use your recovery key. A new password needs 8 to 128 characters with an upper-case letter, a lower-case letter, a digit and a punctuation mark. Resetting signs out every device and cancels the recovery key, so issue a new one afterwards."}</li>
+                    <li>{"Forgot your password? From the sign-in page, ask for a reset code (sent only to a verified address) or use your recovery key. A new password follows the same rule as at registration: 8 to 128 characters with an upper-case letter, a lower-case letter, a digit and a punctuation mark. Resetting signs out every device and cancels the recovery key, so issue a new one afterwards."}</li>
                     <li>{"Two optional emails can be turned on in your profile once the address is verified: a note when staff reply to a case, and a reminder before a scheduled tournament you entered. Both are off by default."}</li>
                 </ul>
             </section>
@@ -318,7 +318,7 @@ pub fn help_page() -> Html {
                 <h2>{"Current limitations"}</h2>
                 <ul>
                     <li>{"A buy-in is taken out of your bankroll when you sit down and your stack is returned to it when you leave. Older servers keep the two separate."}</li>
-                    <li>{"If staff suspend or ban an account it is signed out everywhere and its tables close for it. The server then refuses sign-in exactly as it does for a wrong password, and does not say which restriction applies or when a suspension ends, so neither can this page. A muted player can still play; only their chat messages are refused."}</li>
+                    <li>{"If staff suspend or ban an account it is signed out everywhere and its tables close for it. Signing in with the right password then says whether it is a suspension or a ban and when it ends, and links to the appeal form; with a wrong password the answer is the usual one for a wrong password. A muted player can still play; only their chat messages are refused."}</li>
                 </ul>
             </section>
 

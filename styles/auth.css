@@ -205,6 +205,14 @@
     border: 1px solid rgba(239, 68, 68, 0.55);
 }
 
+.restriction-banner p {
+    margin: 0;
+}
+
+.restriction-banner p + p {
+    margin-top: 0.45rem;
+}
+
 .error-banner:focus {
     outline: 2px solid #f87171;
     outline-offset: 2px;

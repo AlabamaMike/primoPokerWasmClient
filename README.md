@@ -77,9 +77,18 @@ assets/                    # logos and textures
 
 - **Sign in / register** against `/api/auth/login` and `/api/auth/register`.
   Client-side validation mirrors the backend: usernames 3-20 characters from
-  `[A-Za-z0-9_-]`, an email of the form `name@host.tld`, passwords of at least
-  6 characters. Backend errors (wrong password, unknown user, duplicate
-  username or email) are shown on the field they belong to.
+  `[A-Za-z0-9_-]`, an email of the form `name@host.tld`, and the server's
+  password rule (8-128 characters with upper case, lower case, a digit and
+  one of `!@#$%^&*(),.?":{}|<>`, none of a few common words). Backend errors
+  (wrong password, unknown user, duplicate username or email,
+  `PASSWORD_POLICY` with the part of the rule that failed) are shown on the
+  field they belong to.
+- **Error details**: `services::api` keeps what an error envelope says
+  beyond its message. `api::error_code(&error)` (`None` when the code is
+  only the HTTP status), `error_field`, `retry_after_seconds` (the
+  `Retry-After` header, else `error.retryAfter`), `error_limit` and
+  `error_restriction` read it back from the returned `PokerError`; callers
+  classify by code and keep the message text as the fallback.
 - **Remember me**: with it the session (tokens and user) is kept in
   localStorage; without it in sessionStorage, so it ends with the tab.
   Registration always remembers.
@@ -91,27 +100,32 @@ assets/                    # logos and textures
   to `/api/auth/refresh` and a retry. If the refresh is refused the session is
   cleared and the guards return the visitor to `/login` with an explanation.
 - **Support cases** (`/support`, `/support/new`, `/support/:id`): `GET`/`POST
-  /api/cases` and `/api/cases/{id}`. The list is a bare array without a
-  "has more" marker, so one row more than a page is requested. A reply or
+  /api/cases` and `/api/cases/{id}`. The list reads `pagination` (`hasMore`, `nextOffset`), which the
+  server sends next to `data` (`api::get_paged`). A report shows the
+  reported player (`target`, named from the public profile). A reply or
   reopen sends the case's current `revision`; on 409 the case is reloaded
-  and the draft kept. The daily cap (ten new cases) is a 429 without a
-  cooldown and is explained as such. Other pages link to
+  and the draft kept. The daily cap (ten new cases, `DAILY_CASE_LIMIT`) is a 429 whose
+  retry time says when the next case can be opened; it is explained as such. Other pages link to
   `/support/new?kind=support|report|appeal&player=<uuid>&name=<username>&game=<uuid>`;
   ids are checked to be UUIDs, the name is only displayed, and the query
   survives the sign-in redirect.
 - **Signed-out appeal** (`/appeal`): `POST /api/account/appeal` with the
-  username (not the email), the password, and a subject and message, an
+  username or email (in `username`), the password, and a subject and message, an
   `id` to read, or `id`, `revision` and `message` to reply. No session is
   created. The password stays in the open page's memory; only the username
   and the appeal id are kept, in sessionStorage.
 - **Account security** (profile, `#account-security`): sessions from
-  `GET /api/account/sessions` with revoke one / others / all
+  `GET /api/account/sessions`, each with the `browser` and `device` it
+  reported at sign-in (labelled as a hint; "Unknown" is shown as not
+  reported), with revoke one / others / all
   (`POST /api/account/revoke`; ending this browser's session signs it out
   locally without another server call), the offline recovery key
   (`POST /api/account/recovery-key`, shown once, never stored), email
   verification (`/verify`, `/confirm`, 60 s resend countdown) and the two
   optional emails (`GET`/`POST /api/account/notifications`, 409 until the
-  address is verified). `services::support_service` holds all of these.
+  address is verified). When `emailRestricted` is set (staging mails only
+  approved test mailboxes) the card says codes will not arrive.
+  `services::support_service` holds all of these.
 - **Notifications** (`services::notification_service`, `components/notifications.rs`,
   `/notifications`): one socket for the whole app at
   `wss://<api>/api/notifications/socket`, opened with the subprotocols
@@ -140,19 +154,24 @@ assets/                    # logos and textures
 - **Password recovery** (`/forgot-password`, `/reset-password`): the same
   confirmation whatever the address; a reset takes the 48-character emailed
   code or recovery key and a password of 8-128 characters with upper case,
-  lower case, a digit and one of `!@#$%^&*(),.?":{}|<>`. Registration still
-  accepts any password of six characters or more, as the server does.
+  lower case, a digit and one of `!@#$%^&*(),.?":{}|<>`, the same rule as
+  registration. A refused code is recognised by `INVALID_OR_EXPIRED_CODE` /
+  `INVALID_CODE_FORMAT`, a refused password by `PASSWORD_POLICY` (shown
+  under the password field).
 - **Staff restrictions**: suspending or banning a player deletes their
   sessions on the server. Every call and the refresh then answer
-  `401 Session expired`, sign-in answers `401 Invalid username or password`,
-  and table sockets close with code 4003 "Account restricted". The client
+  `401 Session expired`, and table sockets are told `account_restricted`
+  and closed with code 4003 "Account restricted". Signing in with the right
+  password answers `403 ACCOUNT_RESTRICTED` with `error.restriction`
+  (`{type: "ban" | "suspension", expiresAt}`): the login page then says
+  which, until when (or "until staff lift it") and links to `/appeal`; a
+  wrong password is still a plain 401. A table hands the same details over
+  with `api::account_restricted_with(kind, expires_at)`. The client
   treats a refused refresh whose refresh token has not run out, and a 4003
   close (`api::socket_refused(reason)`: "Account restricted", or "Session
   expired" for a session revoked from the security settings or by a password
   reset), as "ended by the server": the session
-  is cleared once (no retry loop) and the login page explains it, including
-  when the following sign-in is refused. The server reports neither the kind
-  of restriction nor an end time, so the client cannot show them.
+  is cleared once (no retry loop) and the login page explains it.
 - **Header**: shows the display name and bankroll (`/api/wallet`), refreshed on
   start, on page changes and when the tab regains focus. Anything that stores
   the user (`auth_service::store_user`) updates it immediately.
@@ -188,8 +207,10 @@ assets/                    # logos and textures
   with what was actually posted. Older records lack these: their names then
   come from the signed-in user, names learned in this session, public
   profiles and `GET /api/tables/{tableId}`, with a short id as the last
-  resort, and their blind amounts are not guessed. The list endpoint has no
-  format filter, so the cash/tournament filter works on the loaded rows.
+  resort, and their blind amounts are not guessed. The cash/tournament and Hold'em/Omaha filters are applied
+  by the server (`format=`, `gameType=`); the client sends each parameter
+  at most once and no others, because the server refuses the whole query
+  otherwise.
 - **Statistics**: `GET /api/players/me/statistics?period=&gameType=` with
   selectors on the profile. `winRate` is BB/100, `tournamentPrizes` is shown
   apart from net `winnings`.
@@ -250,8 +271,19 @@ The client talks to the Primo Poker serverless backend (Cloudflare Workers,
 - REST: `/api/auth/*`, `/api/players/me`, `/api/players/:id/statistics`,
   `/api/profiles/*`, `/api/wallet/*`, `/api/lobby/tables`, `/api/tables/*`,
   `/api/friends/*`
-- WebSocket: `wss://<host>/ws?token=<access JWT>&tableId=<table id>`, one
-  socket per table, opened after taking a seat with `POST /api/tables/:id/join`
+- WebSocket: `wss://<host>/ws?token=<access JWT>&tableId=<table id>&browser=1`,
+  one socket per table, opened after taking a seat with
+  `POST /api/tables/:id/join`. With `browser=1` a fifth connection for one
+  player is told `CONNECTION_LIMIT` in an `error` frame and closed with 4008
+  (the page says so and tries again after `retryAfter`). `error` frames are
+  read by `payload.code` (`CHAT_FILTERED`, `CHAT_RATE_LIMITED` with
+  `retryAfter`, `CHAT_MUTED` with `expiresAt`, `SPECTATOR_CHAT_DISABLED`,
+  `INVALID_TABLE_NUMBER`, `RESYNC_REQUIRED`), with the message text as the
+  fallback. At a tournament the page also uses `tournament_moved`,
+  `tournament_eliminated`, and, for someone watching, `spectate_table` /
+  `spectator_joined` to follow any table live. `account_restricted` (before
+  the 4003 close) carries the restriction's type and expiry to the sign-in
+  page.
 
 The API base URL is resolved in this order (see `src/config.rs`):
 

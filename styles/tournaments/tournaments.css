@@ -146,9 +146,16 @@
     white-space: nowrap;
 }
 
-.tournaments-page .tournament-row-game {
+.tournaments-page .tournament-row-game,
+.tournaments-page .tournament-row-host {
     color: var(--lb-muted);
     font-size: 0.84rem;
+}
+
+.tournaments-page .tournament-row-host {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
 }
 
 .tournaments-page .tournament-badges {

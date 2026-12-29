@@ -8,16 +8,25 @@
 //   entrant listed, no hand, and `tournament.status == "registering"`. The
 //   first hand's state arrives on the same socket when the event starts.
 // - Every table state carries `tournament` (the whole event) and
-//   `tableNumber`. There is no "you were moved" message: after a round the
-//   next `game_started` and table state simply carry another `tableNumber`
-//   and other players. Tables are balanced and closed only between rounds,
+//   `tableNumber`. A player who is moved gets `tournament_moved` {fromTable,
+//   toTable} on their own sockets, and the next `game_started` and table
+//   state carry the new `tableNumber` and other players (older servers send
+//   only those, so the move is also read from the states). Tables are balanced and closed only between rounds,
 //   once every table has finished its hand; until then a finished table keeps
 //   showing its last hand.
 // - `player_stood_up` (with `tableNumber`) and `player_state_transition` reach
 //   every table's sockets; actions, results and chat stay at their table.
-// - A player who is eliminated gets no message of their own: the next state
-//   lists them under `tournament.finishes`, and from then on their socket
-//   follows table one, as a spectator's does.
+// - A player who is eliminated gets `tournament_eliminated` {place, prize}
+//   on their own sockets (nobody else does, and the winner gets none); the
+//   next state lists them under `tournament.finishes` (the fallback for
+//   older servers), and from then on their socket follows table one, as a
+//   spectator's does.
+// - Someone without a seat chooses the table their socket follows with
+//   `spectate_table {tableNumber}`: the answer is `spectator_joined` with
+//   that table's state, and from then on the socket carries that table's
+//   states, actions, results and chat. A number the event does not have is
+//   answered with `INVALID_TABLE_NUMBER`; when the chosen table closes the
+//   socket goes back to table one by itself.
 // - At the end: `player_stood_up` for everyone left (its chip count is the
 //   prize), `tournament_complete` with the final event, then an empty table.
 //
@@ -26,6 +35,7 @@
 // play until elimination". Registration is the seat.
 use std::collections::HashSet;
 
+use serde_json::json;
 use yew::prelude::*;
 use yew_router::prelude::*;
 use yew_router::scope_ext::RouterScopeExt;
@@ -41,6 +51,9 @@ use crate::types::AppRoute;
 const EVENT_POLL_TICKS: u32 = 4;
 /// Seconds between snapshots of a table that has no live feed.
 const WATCH_POLL_TICKS: u32 = 2;
+/// How long `spectate_table` may go unanswered before the table is shown
+/// from snapshots instead (a server that does not know the message).
+const SWITCH_WAIT_MS: f64 = 4_000.0;
 
 /// Tournament state of the page; empty at a cash table.
 #[derive(Default)]
@@ -49,8 +62,17 @@ pub(super) struct Tourney {
     /// The table the socket is following (ours while we are in).
     pub table_number: Option<u32>,
     /// A table a spectator chose that the socket does not follow; it is
-    /// shown from lookups.
+    /// shown from lookups. Only without a connection, or on a server that
+    /// does not answer `spectate_table`.
     pub watch: Option<u32>,
+    /// The table a spectator asked the socket to follow, to ask again
+    /// after a reconnect.
+    chosen: Option<u32>,
+    /// `spectate_table` was sent for this table and not answered yet.
+    switch: Option<(u32, f64)>,
+    /// `tournament_moved` already announced our move to this table; the
+    /// state that shows it must not announce it again.
+    move_noted: Option<u32>,
     /// Finishes already announced in the history.
     seen_finishes: HashSet<String>,
     /// The standings dialog is on screen.
@@ -70,6 +92,19 @@ pub(super) fn ordinal(place: u32) -> String {
         _ => "th",
     };
     format!("{}{}", place, suffix)
+}
+
+impl Tourney {
+    /// The table part of what the socket sends is not the table on screen:
+    /// a table shown from lookups, or a switch that is not answered yet.
+    pub(super) fn off_feed(&self) -> bool {
+        self.watch.is_some() || self.switch.is_some()
+    }
+
+    /// `spectator_joined` arrived.
+    pub(super) fn switch_answered(&mut self) {
+        self.switch = None;
+    }
 }
 
 impl GamePage {
@@ -152,6 +187,14 @@ impl GamePage {
         for (id, name) in &info.names {
             tournament_service::remember_name(id, name);
         }
+        if self.tourney.switch.is_some() {
+            // Still the table we are switching away from: take the event,
+            // leave the table for `spectator_joined`.
+            if let Some(event) = info.tournament {
+                self.take_tournament(ctx, *event);
+            }
+            return false;
+        }
         let Some(event) = info.tournament else {
             return !self.is_tournament() || self.tourney.watch.is_none();
         };
@@ -177,7 +220,12 @@ impl GamePage {
                 self.contributed.clear();
                 self.last_chips.clear();
                 self.header_key.clear();
-                if seated {
+                if seated && self.tourney.move_noted.take() == Some(number) {
+                    // `tournament_moved` said so already.
+                    if became_final {
+                        self.system("This is the final table");
+                    }
+                } else if seated {
                     let text = if became_final {
                         format!("You have been moved to the final table (table {})", number)
                     } else {
@@ -190,8 +238,15 @@ impl GamePage {
                     self.hole_cards.clear();
                     self.revealed.clear();
                     self.winners.clear();
-                    if self.tourney.watch.is_none() {
-                        self.system(format!("Now showing table {}", number));
+                    match self.tourney.chosen {
+                        // The table a spectator chose is gone and the
+                        // server put the socket back on another.
+                        Some(chosen) if chosen == previous.unwrap_or(0) && chosen != number => {
+                            self.tourney.chosen = None;
+                            self.system(format!("Table {} has closed; now showing table {}", chosen, number));
+                        }
+                        _ if self.tourney.watch.is_none() => self.system(format!("Now showing table {}", number)),
+                        _ => {}
                     }
                 }
             } else if previous.is_none() && seated && self.event().map_or(false, |event| event.tables.len() > 1) {
@@ -203,9 +258,13 @@ impl GamePage {
                 self.system(text);
             }
         }
+        if info.table_number.is_some() && self.tourney.move_noted == info.table_number {
+            self.tourney.move_noted = None;
+        }
         if seated {
             // A seat again (the event started, or we were moved): play.
             self.tourney.watch = None;
+            self.tourney.chosen = None;
         }
         self.tourney.watch.is_none()
     }
@@ -386,6 +445,101 @@ impl GamePage {
                 self.poll_watched_table(ctx, number);
             }
         }
+        if let Some((number, at)) = self.tourney.switch {
+            if now() - at > SWITCH_WAIT_MS {
+                // No answer to `spectate_table`: a server without it.
+                self.tourney.switch = None;
+                self.tourney.chosen = None;
+                if Some(number) == self.tourney.table_number {
+                    self.resync_wanted = true;
+                } else {
+                    self.watch_from_snapshots(ctx, number);
+                }
+            }
+        }
+    }
+
+    /// We were moved to another table (`tournament_moved`). The state that
+    /// shows the new table follows; say so now.
+    pub(super) fn note_move(&mut self, to_table: u32) -> bool {
+        if !self.is_tournament() || self.tourney.table_number == Some(to_table) {
+            // (Already there: the state came first and said it.)
+            return false;
+        }
+        if self.tourney.move_noted.replace(to_table) == Some(to_table) {
+            return false;
+        }
+        let text = format!("You have been moved to table {}", to_table);
+        self.announce = text.clone();
+        self.hand_note = Some((text.clone(), now()));
+        self.system(text);
+        true
+    }
+
+    /// We are out (`tournament_eliminated`, sent to the player's own
+    /// sockets). The event's `finishes` say the same a moment later.
+    pub(super) fn note_elimination(&mut self, player_id: &str, place: u32, prize: i64) -> bool {
+        if player_id != self.my_id() || place <= 1 || !self.tourney.seen_finishes.insert(player_id.to_string()) {
+            return false;
+        }
+        let entrants = self.event().map_or(0, |event| event.entrants.len());
+        let mut text = format!("You finished in {} place", ordinal(place));
+        if entrants > 0 {
+            text.push_str(&format!(" of {}", entrants));
+        }
+        if prize > 0 {
+            text.push_str(&format!(" and won {}", money(prize)));
+        }
+        self.announce = text.clone();
+        self.hole_cards.clear();
+        self.system(text);
+        if prize > 0 {
+            auth_service::forget_wallet();
+        }
+        true
+    }
+
+    /// `spectate_table` named a table the event does not have (it closed
+    /// between the event we hold and the click): back to table one.
+    pub(super) fn board_unknown(&mut self) -> bool {
+        let Some((number, _)) = self.tourney.switch.take() else { return false };
+        self.tourney.chosen = None;
+        if number == 1 {
+            self.system("Table 1 is not being played right now");
+            self.resync_wanted = true;
+        } else {
+            self.system(format!("Table {} is no longer in play; showing table 1", number));
+            self.spectate(1);
+        }
+        true
+    }
+
+    /// Ask the socket to follow a table. False without a connection.
+    fn spectate(&mut self, number: u32) -> bool {
+        let Some(socket) = self.socket.as_ref().filter(|_| self.connected) else { return false };
+        socket.send("spectate_table", json!({ "tableNumber": number }));
+        self.tourney.switch = Some((number, now()));
+        self.tourney.chosen = (number != 1).then_some(number);
+        true
+    }
+
+    /// A new connection follows table one; go back to the table a
+    /// spectator had chosen.
+    pub(super) fn resume_spectating(&mut self) {
+        if let Some(number) = self.tourney.chosen {
+            if self.is_tournament() && !self.in_event() {
+                self.spectate(number);
+            }
+        }
+    }
+
+    fn watch_from_snapshots(&mut self, ctx: &Context<Self>, number: u32) {
+        self.tourney.watch = Some(number);
+        self.system(format!(
+            "Showing table {} from snapshots taken every {} seconds: there is no live connection to it. Play-by-play, shown hands and chat are missing.",
+            number, WATCH_POLL_TICKS
+        ));
+        self.poll_watched_table(ctx, number);
     }
 
     pub(super) fn event_loaded(&mut self, ctx: &Context<Self>, result: Result<Box<Tournament>, String>) -> bool {
@@ -416,8 +570,8 @@ impl GamePage {
         self.resync_wanted = true;
     }
 
-    /// A spectator picks a table. The socket of someone who is not playing
-    /// follows table one only, so any other table is shown from lookups.
+    /// A spectator picks a table: the socket is asked to follow it
+    /// (`spectate_table`). Without a connection it is shown from lookups.
     pub(super) fn watch_table(&mut self, ctx: &Context<Self>, number: u32) -> bool {
         if self.me().is_some() && self.tourney.watch.is_none() {
             return false;
@@ -433,17 +587,16 @@ impl GamePage {
         self.last_chips.clear();
         self.hand_open = false;
         self.roster_known = false;
-        if number == live {
-            self.tourney.watch = None;
+        self.tourney.watch = None;
+        self.header_key.clear();
+        if self.spectate(number) {
+            // `spectator_joined` brings the table and says which it is.
+        } else if number == live {
+            self.tourney.chosen = None;
             self.system(format!("Showing table {} live", number));
             self.resync_wanted = true;
         } else {
-            self.tourney.watch = Some(number);
-            self.system(format!(
-                "Showing table {} from snapshots taken every {} seconds. Play-by-play, shown hands and chat are live for table {} only.",
-                number, WATCH_POLL_TICKS, live
-            ));
-            self.poll_watched_table(ctx, number);
+            self.watch_from_snapshots(ctx, number);
         }
         true
     }
@@ -627,18 +780,16 @@ impl GamePage {
                                 <button type="button" class={classes!("pp-chip-btn", current.then_some("current"))}
                                     aria-pressed={current.to_string()}
                                     onclick={link.callback(move |_| GameMsg::WatchTable(number))}>
-                                    { if number == live_table {
-                                        format!("Table {} (live)", number)
-                                    } else {
-                                        format!("Table {} · {} players", number, table.player_ids.len())
-                                    } }
+                                    { format!("Table {} · {} players", number, table.player_ids.len()) }
                                 </button>
                             }
                         }) }
                         <span class="pp-note">{ if self.tourney.watch.is_some() {
-                            format!("This table is refreshed every {} seconds, without hand history, shown hands or chat. Spectators get a live feed of table {} only.", WATCH_POLL_TICKS, live_table)
+                            format!("This table is refreshed every {} seconds, without hand history, shown hands or chat: there is no live connection to it right now.", WATCH_POLL_TICKS)
+                        } else if let Some((number, _)) = self.tourney.switch {
+                            format!("Switching to table {}...", number)
                         } else {
-                            format!("Table {} is live. Other tables are shown from snapshots.", live_table)
+                            format!("Table {} is shown live.", live_table)
                         } }</span>
                     </div>
                 }

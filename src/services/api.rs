@@ -35,21 +35,21 @@ pub const SESSION_EXPIRED_NOTICE: &str = "Your session has expired. Please sign 
 
 // Staff restrictions. A suspension or ban deletes the player's sessions on
 // the server, after which every call (and the token refresh) answers
-// `401 Session expired`, signing in answers `401 Invalid username or
-// password`, and table sockets are closed with code 4003 "Account
-// restricted". The server never says which restriction applies or when a
-// suspension ends, so neither can the client.
+// `401 Session expired` and table sockets are told `account_restricted`
+// and closed with code 4003. Signing in with the right password then
+// answers `403 ACCOUNT_RESTRICTED` with `error.restriction`
+// (`{type: "ban" | "suspension", expiresAt}`); a wrong password is still an
+// ordinary `401`, so the restriction is only told to someone who knows it.
 
 /// Shown on the login page when the server ended a session that had not run out.
-pub const SESSION_REVOKED_NOTICE: &str = "The server ended this session before it ran out. That happens when the session is signed out from another device, when the password is reset, and when staff suspend or ban the account. Sign in again. If the correct password is refused, the account is restricted and you can send an appeal below.";
-/// Shown on the login page after a table socket was closed as restricted.
-pub const ACCOUNT_RESTRICTED_NOTICE: &str = "Your account has been suspended or banned by staff, and you have been signed out. A suspension lifts on its own when it ends; the server does not say when. You can send an appeal below.";
-/// Shown when sign-in is refused right after the server ended the session.
-pub const RESTRICTED_SIGN_IN_MESSAGE: &str = "Sign-in refused. Check the password first. This account was just signed out by the server, and the server answers a suspended or banned account exactly like a wrong password. If the password is right, send an appeal.";
+pub const SESSION_REVOKED_NOTICE: &str = "The server ended this session before it ran out. That happens when the session is signed out from another device, when the password is reset, and when staff suspend or ban the account. Sign in again. If the account is restricted, signing in with the right password says so and for how long.";
+/// Shown on the login page after a table socket was closed as restricted
+/// without saying how.
+pub const ACCOUNT_RESTRICTED_NOTICE: &str = "Your account has been suspended or banned by staff, and you have been signed out. Sign in with your password to see which and until when, or send an appeal below.";
+/// Where the restriction a table reported waits for the login page.
+const RESTRICTION_KEY: &str = "primo_poker_restriction";
 /// WebSocket close code the table uses for a restricted account.
 pub const RESTRICTED_CLOSE_CODE: u16 = 4003;
-/// Username whose session the server ended (kept for this tab).
-const REVOKED_USER_KEY: &str = "primo_poker_revoked_user";
 
 /// Shown when the server is up but the browser was not allowed to complete
 /// a request to one endpoint (missing or failing CORS headers).
@@ -67,6 +67,130 @@ thread_local! {
     static SIGNED_OUT_BY_USER: Cell<bool> = const { Cell::new(false) };
     static REFRESH_IN_FLIGHT: RefCell<Option<Shared<LocalBoxFuture<'static, RefreshOutcome>>>> =
         const { RefCell::new(None) };
+    /// What the server said about recent refusals beyond their message,
+    /// newest first, found again by the message a `PokerError` carries.
+    static ERROR_DETAILS: RefCell<Vec<(String, ErrorDetails)>> = const { RefCell::new(Vec::new()) };
+}
+
+/// How many refusals are remembered for `error_code` and its siblings.
+const ERROR_DETAILS_KEPT: usize = 32;
+
+/// A staff restriction as the server states it when it refuses a sign-in
+/// (`error.restriction`) or closes a table (`account_restricted` frame).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Restriction {
+    /// `"ban"` or `"suspension"`; anything else is shown as a restriction.
+    pub kind: String,
+    /// When a suspension ends, in milliseconds. `None`: until staff lift it.
+    pub expires_at: Option<f64>,
+}
+
+/// The machine-readable part of an error envelope.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ErrorDetails {
+    code: Option<String>,
+    field: Option<String>,
+    retry_after: Option<u64>,
+    limit: Option<u64>,
+    restriction: Option<Restriction>,
+}
+
+impl ErrorDetails {
+    fn is_empty(&self) -> bool {
+        *self == ErrorDetails::default()
+    }
+}
+
+fn restriction_from(value: &Value) -> Option<Restriction> {
+    let kind = value.get("type").and_then(Value::as_str)?.to_string();
+    Some(Restriction { kind, expires_at: value.get("expiresAt").and_then(Value::as_f64) })
+}
+
+/// Read `error.code`, `error.field`, `error.retryAfter`, `error.limit` and
+/// `error.restriction`. Old endpoints put the HTTP status in `code`
+/// ("400", "409"); that says nothing the status does not, so it counts as
+/// no code. `retry_after_header` is the `Retry-After` header, which wins.
+fn error_details(value: &Value, retry_after_header: Option<u64>) -> ErrorDetails {
+    let mut details = ErrorDetails { retry_after: retry_after_header, ..ErrorDetails::default() };
+    let Some(error) = value.get("error") else { return details };
+    // Table errors arrive as an envelope inside `error.message`.
+    let nested = error
+        .get("message")
+        .and_then(Value::as_str)
+        .and_then(|message| serde_json::from_str::<Value>(message).ok())
+        .filter(Value::is_object)
+        .map(|inner| error_details(&inner, None))
+        .unwrap_or_default();
+    let number = |key: &str| {
+        error.get(key).and_then(|value| value.as_u64().or_else(|| value.as_f64().map(|n| n.max(0.0).ceil() as u64)))
+    };
+    details.code = error
+        .get("code")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|code| !code.is_empty() && !code.bytes().all(|byte| byte.is_ascii_digit()))
+        .map(str::to_string)
+        .or(nested.code);
+    details.field = error.get("field").and_then(Value::as_str).map(str::to_string).or(nested.field);
+    details.retry_after = details.retry_after.or_else(|| number("retryAfter")).or(nested.retry_after);
+    details.limit = number("limit").or(nested.limit);
+    details.restriction = error.get("restriction").and_then(restriction_from).or(nested.restriction);
+    details
+}
+
+fn remember_details(message: &str, details: ErrorDetails) {
+    ERROR_DETAILS.with(|kept| {
+        let mut kept = kept.borrow_mut();
+        // A newer answer with the same words replaces what the older one said.
+        kept.retain(|(known, _)| known != message);
+        if !details.is_empty() {
+            kept.insert(0, (message.to_string(), details));
+            kept.truncate(ERROR_DETAILS_KEPT);
+        }
+    });
+}
+
+fn details_of(error: &PokerError) -> Option<ErrorDetails> {
+    let message = match error {
+        PokerError::GameError(message) | PokerError::AuthenticationError(message) => message,
+        _ => return None,
+    };
+    ERROR_DETAILS.with(|kept| {
+        kept.borrow().iter().find(|(known, _)| known == message).map(|(_, details)| details.clone())
+    })
+}
+
+// The four readers below work on an error returned by `get`, `post`, `put`,
+// `delete` or `get_paged` of this module. The error value itself only holds
+// the message, so they look up what the latest refusal with that exact
+// message said; ask right after the call failed. They answer `None` for
+// errors made anywhere else and for answers that carry no such member.
+
+/// The server's `error.code`, e.g. `"FRIENDSHIP_CONFLICT"`. `None` for old
+/// answers whose code is only the HTTP status, and for uncoded errors.
+pub fn error_code(error: &PokerError) -> Option<String> {
+    details_of(error)?.code
+}
+
+/// The server's `error.field`: the input the refusal is about.
+pub fn error_field(error: &PokerError) -> Option<String> {
+    details_of(error)?.field
+}
+
+/// Seconds to wait before trying again: the `Retry-After` header, or
+/// `error.retryAfter` when the header is absent.
+pub fn retry_after_seconds(error: &PokerError) -> Option<u64> {
+    details_of(error)?.retry_after
+}
+
+/// The server's `error.limit`, e.g. the longest note it stores.
+pub fn error_limit(error: &PokerError) -> Option<u64> {
+    details_of(error)?.limit
+}
+
+/// The restriction a refused sign-in states (`403 ACCOUNT_RESTRICTED`).
+pub fn error_restriction(error: &PokerError) -> Option<Restriction> {
+    details_of(error)?.restriction
 }
 
 /// How an attempt to renew the token pair ended.
@@ -133,7 +257,7 @@ pub fn access_token() -> Option<String> {
 /// Start a session. `remember` keeps it across browser restarts.
 pub fn begin_session(tokens: &Tokens, remember: bool) {
     SIGNED_OUT_BY_USER.with(|flag| flag.set(false));
-    forget_revocation();
+    SessionStorage::delete(RESTRICTION_KEY);
     for key in [TOKEN_KEY, REFRESH_TOKEN_KEY, USER_KEY] {
         SessionStorage::delete(key);
         LocalStorage::delete(key);
@@ -195,16 +319,10 @@ pub fn session_expired() {
     expire_session();
 }
 
-/// End the session for a reason other than its natural expiry and remember
-/// whose it was, so a refused sign-in can be explained.
+/// End the session for a reason other than its natural expiry.
 fn end_session_with(notice: &str) {
     if access_token().is_none() {
         return;
-    }
-    let username = session_get::<Value>(USER_KEY)
-        .and_then(|user| user.get("username").and_then(Value::as_str).map(str::to_string));
-    if let Some(username) = username {
-        let _ = SessionStorage::set(REVOKED_USER_KEY, username);
     }
     let _ = SessionStorage::set(NOTICE_KEY, notice);
     clear_session();
@@ -228,17 +346,40 @@ pub fn account_restricted() {
     end_session_with(ACCOUNT_RESTRICTED_NOTICE);
 }
 
-/// True when the server ended this user's session in this tab (see
-/// `SESSION_REVOKED_NOTICE`). `login` is the username or email typed.
-pub fn session_was_revoked_for(login: &str) -> bool {
-    let login = login.trim();
-    SessionStorage::get::<String>(REVOKED_USER_KEY)
-        .is_ok_and(|username| login.contains('@') || username.eq_ignore_ascii_case(login))
+/// The table socket's `account_restricted` frame arrived: the signed-in
+/// player has been suspended or banned. `kind` is the frame's
+/// `restriction.type` (`"ban"` or `"suspension"`), `expires_at` its
+/// `restriction.expiresAt` in milliseconds (`None` when it has no end).
+/// Signs out; the login page then states the restriction, when it ends and
+/// links to the appeal form. Safe to call before the 4003 close is handled:
+/// the later `socket_refused`/`account_restricted` finds no session and
+/// leaves this in place.
+pub fn account_restricted_with(kind: &str, expires_at: Option<f64>) {
+    if access_token().is_none() {
+        return;
+    }
+    let restriction = Restriction { kind: kind.to_string(), expires_at };
+    let _ = SessionStorage::set(RESTRICTION_KEY, &restriction);
+    end_session_with(ACCOUNT_RESTRICTED_NOTICE);
 }
 
-/// A sign-in worked: the account is not restricted (any more).
-pub fn forget_revocation() {
-    SessionStorage::delete(REVOKED_USER_KEY);
+/// Take the restriction left by `account_restricted_with`, if any.
+pub fn take_restriction() -> Option<Restriction> {
+    let restriction = SessionStorage::get::<Restriction>(RESTRICTION_KEY).ok();
+    SessionStorage::delete(RESTRICTION_KEY);
+    restriction
+}
+
+impl Restriction {
+    /// "banned", "suspended" or, for a type this client does not know,
+    /// "restricted".
+    pub fn verb(&self) -> &'static str {
+        match self.kind.to_ascii_lowercase().as_str() {
+            "ban" | "banned" => "banned",
+            "suspension" | "suspended" => "suspended",
+            _ => "restricted",
+        }
+    }
 }
 
 /// Expiry (`exp`, in milliseconds) of a JWT, read without verifying it.
@@ -329,6 +470,29 @@ async fn request<B: Serialize, T: DeserializeOwned>(
     body: Option<&B>,
     auth: Auth,
 ) -> Result<T, PokerError> {
+    let value = request_envelope(method, path, body, auth).await?;
+    let data = value.get("data").cloned().unwrap_or(value);
+    serde_json::from_value(data).map_err(PokerError::SerializationError)
+}
+
+/// `GET` a list whose envelope carries `pagination` next to `data`
+/// (`{limit, offset, hasMore, nextOffset}`). The second value is that
+/// member, or `None` when the endpoint sent none.
+pub async fn get_paged<T: DeserializeOwned>(path: &str, auth: Auth) -> Result<(T, Option<Value>), PokerError> {
+    let value = request_envelope::<()>("GET", path, None, auth).await?;
+    let pagination = value.get("pagination").filter(|value| value.is_object()).cloned();
+    let data = value.get("data").cloned().unwrap_or(value);
+    let data = serde_json::from_value(data).map_err(PokerError::SerializationError)?;
+    Ok((data, pagination))
+}
+
+/// Send a request and return the whole answer (the envelope) on success.
+async fn request_envelope<B: Serialize>(
+    method: &str,
+    path: &str,
+    body: Option<&B>,
+    auth: Auth,
+) -> Result<Value, PokerError> {
     if auth == Auth::Bearer && access_token().is_none() {
         expire_session();
         return Err(PokerError::AuthenticationError("Please sign in again".to_string()));
@@ -377,12 +541,15 @@ async fn request<B: Serialize, T: DeserializeOwned>(
         // A 429 is normally a cooldown. The daily cap on new support cases
         // is a 429 too, but waiting a moment does not help there, so its
         // own message is kept.
-        let message = if status == 429 && !stated.as_deref().is_some_and(is_daily_limit) {
+        let daily = stated.as_deref().is_some_and(is_daily_limit)
+            || value.pointer("/error/code").and_then(Value::as_str) == Some("DAILY_CASE_LIMIT");
+        let message = if status == 429 && !daily {
             rate_limit_message(retry_after)
         } else {
             error_message(&value)
                 .unwrap_or_else(|| format!("Request failed with status {}", status))
         };
+        remember_details(&message, error_details(&value, retry_after.map(u64::from)));
         return Err(if status == 401 {
             PokerError::AuthenticationError(message)
         } else {
@@ -390,8 +557,7 @@ async fn request<B: Serialize, T: DeserializeOwned>(
         });
     }
 
-    let data = value.get("data").cloned().unwrap_or(value);
-    serde_json::from_value(data).map_err(PokerError::SerializationError)
+    Ok(value)
 }
 
 async fn send<B: Serialize>(
@@ -659,6 +825,58 @@ mod tests {
     fn daily_limits_are_not_cooldowns() {
         assert!(super::is_daily_limit("Daily case limit reached"));
         assert!(!super::is_daily_limit("Too many sign-in attempts"));
+    }
+
+    #[test]
+    fn reads_the_machine_readable_members() {
+        use super::{error_details, Restriction};
+        let coded = json!({"success": false, "error": {"code": "NOTE_TOO_LONG", "message": "Note too long", "field": "note", "limit": 500}});
+        let details = error_details(&coded, None);
+        assert_eq!(details.code.as_deref(), Some("NOTE_TOO_LONG"));
+        assert_eq!(details.field.as_deref(), Some("note"));
+        assert_eq!(details.limit, Some(500));
+        assert_eq!(details.retry_after, None);
+        // The HTTP status repeated as a code is no code.
+        let old = json!({"success": false, "error": {"code": "409", "message": "Username already exists"}});
+        assert!(error_details(&old, None).is_empty());
+        assert!(error_details(&json!({"error": "Nope"}), None).is_empty());
+        assert!(error_details(&json!(null), None).is_empty());
+        // The header wins over the body; the body is used without it.
+        let limited = json!({"error": {"code": "DAILY_CASE_LIMIT", "message": "Daily case limit reached", "retryAfter": 3600}});
+        assert_eq!(error_details(&limited, None).retry_after, Some(3600));
+        assert_eq!(error_details(&limited, Some(12)).retry_after, Some(12));
+        let restricted = json!({"error": {"code": "ACCOUNT_RESTRICTED", "message": "Account restricted",
+            "restriction": {"type": "suspension", "expiresAt": 1_900_000_000_000u64}, "appealPath": "/api/account/appeal"}});
+        assert_eq!(
+            error_details(&restricted, None).restriction,
+            Some(Restriction { kind: "suspension".into(), expires_at: Some(1_900_000_000_000.0) })
+        );
+        let banned = json!({"error": {"code": "ACCOUNT_RESTRICTED", "message": "Account restricted", "restriction": {"type": "ban", "expiresAt": null}}});
+        let ban = error_details(&banned, None).restriction.unwrap();
+        assert_eq!((ban.verb(), ban.expires_at), ("banned", None));
+        // A table error relayed inside the message keeps its code.
+        let inner = json!({"success": false, "error": {"code": "TABLE_FULL", "message": "Table is full", "retryAfter": 10}}).to_string();
+        let relayed = error_details(&json!({"error": {"code": "400", "message": inner}}), None);
+        assert_eq!((relayed.code.as_deref(), relayed.retry_after), (Some("TABLE_FULL"), Some(10)));
+    }
+
+    #[test]
+    fn finds_details_again_by_the_error_it_returned() {
+        use super::{error_code, error_details, error_field, error_limit, remember_details, retry_after_seconds};
+        use crate::types::PokerError;
+        let answer = json!({"error": {"code": "PASSWORD_POLICY", "message": "Password must be at least 8 characters", "field": "password"}});
+        remember_details("Password must be at least 8 characters", error_details(&answer, Some(7)));
+        let error = PokerError::GameError("Password must be at least 8 characters".into());
+        assert_eq!(error_code(&error).as_deref(), Some("PASSWORD_POLICY"));
+        assert_eq!(error_field(&error).as_deref(), Some("password"));
+        assert_eq!(retry_after_seconds(&error), Some(7));
+        assert_eq!(error_limit(&error), None);
+        // Unknown messages, and other kinds of error, have nothing.
+        assert_eq!(error_code(&PokerError::GameError("Something else".into())), None);
+        assert_eq!(error_code(&PokerError::NetworkError("Password must be at least 8 characters".into())), None);
+        // The same words from an uncoded answer forget the older code.
+        remember_details("Password must be at least 8 characters", error_details(&json!({"error": {"code": "400", "message": "x"}}), None));
+        assert_eq!(error_code(&error), None);
     }
 
     #[test]

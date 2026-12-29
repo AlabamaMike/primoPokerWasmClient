@@ -28,10 +28,10 @@ use yew::prelude::*;
 use yew_router::scope_ext::RouterScopeExt;
 
 use crate::services::protocol::{
-    CardDto, GameStateDto, HandResultDto, PlayerDto, TableConfig, TableEvent, TableSnapshot,
+    CardDto, ChatRefusal, GameStateDto, HandResultDto, MuteEnd, PlayerDto, TableConfig, TableEvent, TableSnapshot,
 };
 use crate::services::websocket_service::{self, TableSocket};
-use crate::services::tournament_service::Tournament;
+use crate::services::tournament_service::{Tournament, TournamentStatus};
 use crate::services::{api, auth_service, table_service, tournament_service};
 use crate::types::{AppRoute, PokerError, User};
 
@@ -54,10 +54,24 @@ pub(crate) const ACTION_IN_DOUBT_TEXT: &str =
     "Your last action may or may not have been received. This is the table as it is now: if it is still your turn, choose again.";
 pub(crate) const CHAT_BLOCKED_TEXT: &str =
     "Message not sent: the table's chat filter blocked it. Links and abusive language are not allowed, and no more than five messages in ten seconds.";
+pub(crate) const CHAT_FILTERED_TEXT: &str =
+    "Message not sent: the table's chat filter rejected it. Links and abusive language are not allowed.";
+pub(crate) const CHAT_RATE_TEXT: &str =
+    "Message not sent: the table allows five chat messages in ten seconds.";
+pub(crate) const SPECTATOR_CHAT_TEXT: &str =
+    "Message not sent: players without a seat cannot chat while a hand is being played or a tournament is running.";
 pub(crate) const CHAT_TOO_FAST_TEXT: &str =
     "The table allows five chat messages in ten seconds. Wait a moment, then send this one.";
+/// The table said so itself (`CONNECTION_LIMIT`, close 4008).
+const CONNECTION_LIMIT_TEXT: &str =
+    "This table is already open in four tabs or devices for your account, which is the most a table allows. Close one of them.";
+/// Tries after `CONNECTION_LIMIT` before reconnecting is given up.
+const MAX_LIMIT_RETRIES: u32 = 6;
+/// Fallback for a server that refuses the fifth connection before it opens.
 const TOO_MANY_SOCKETS_TEXT: &str =
     "The table is not accepting a connection from this browser. A table allows four connections per player: if this table is open in other tabs or on other devices, close one of them.";
+/// Close code of a connection over the per-player limit.
+const LIMIT_CLOSE_CODE: u16 = 4008;
 const MAX_RESEAT_ATTEMPTS: u8 = 3;
 const MAX_REPAIR_ATTEMPTS: u8 = 3;
 /// Presence repairs allowed over the whole life of the page.
@@ -192,6 +206,21 @@ struct SatOut {
     why: Away,
 }
 
+/// Why the last chat message was not sent, shown above the chat box.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ChatNote {
+    /// `CHAT_FILTERED`: the content was rejected.
+    Filtered,
+    /// `CHAT_RATE_LIMITED`; the wait is in `chat_retry_at`.
+    RateLimited,
+    /// Held back by this page's own count (see `MAX_CHATS_PER_WINDOW`).
+    TooFast,
+    /// `SPECTATOR_CHAT_DISABLED`.
+    Spectators,
+    /// "Chat blocked" without a code (older servers).
+    Blocked,
+}
+
 /// Limits for a bet or raise, as totals in front of the player this round.
 #[derive(Clone, Copy, PartialEq)]
 pub(crate) struct Wager {
@@ -265,9 +294,22 @@ pub struct GamePage {
     action_sent_at: Option<f64>,
     /// The server refused our chat message with "Chat muted".
     chat_muted: bool,
-    /// Why the last chat message was not sent ("Chat blocked", or our own
-    /// rate limit). The blocked text itself is not shown again anywhere.
-    chat_blocked: Option<&'static str>,
+    /// When that mute ends, as far as the server said.
+    mute_end: MuteEnd,
+    /// Why the last chat message was not sent. A message the filter
+    /// refused is not shown again anywhere.
+    chat_blocked: Option<ChatNote>,
+    /// Until when the table takes no chat from this connection
+    /// (`CHAT_RATE_LIMITED` with `retryAfter`).
+    chat_retry_at: Option<f64>,
+    /// The table said this connection is one too many (`CONNECTION_LIMIT`):
+    /// seconds to wait before trying again.
+    limit_hit: Option<u64>,
+    /// Connections in a row refused with `CONNECTION_LIMIT`.
+    limit_refusals: u32,
+    /// The table said the account is restricted (`account_restricted`):
+    /// "ban" or "suspension", and when it ends.
+    restriction: Option<(String, Option<f64>)>,
     /// When we sent our recent chat messages (see `MAX_CHATS_PER_WINDOW`).
     chat_times: Vec<f64>,
     /// The table's revision on the last frame of this connection.
@@ -585,6 +627,11 @@ impl Component for GamePage {
             session_rechecks: 0,
             rate_closed_at: None,
             halted: false,
+            mute_end: MuteEnd::Unknown,
+            chat_retry_at: None,
+            limit_hit: None,
+            limit_refusals: 0,
+            restriction: None,
             invite_open: false,
             hidden: websocket_service::tab_hidden(),
             resume_probe_at: None,
@@ -929,14 +976,21 @@ impl Component for GamePage {
             }
             GameMsg::SendChat => {
                 let message = self.chat_input.trim().to_string();
-                if message.is_empty() || self.socket.is_none() {
+                if message.is_empty() || self.socket.is_none() || self.spectator_chat_closed() {
                     return false;
                 }
                 let at = now();
+                if self.chat_retry_at.is_some_and(|until| at < until) {
+                    // The table said when it takes chat again; a message
+                    // sent before then would only be refused once more.
+                    self.chat_blocked = Some(ChatNote::RateLimited);
+                    return true;
+                }
+                self.chat_retry_at = None;
                 self.chat_times.retain(|sent| at - sent < RATE_WINDOW_MS);
                 if self.chat_times.len() >= MAX_CHATS_PER_WINDOW {
                     // The server would answer "Chat blocked" and drop it.
-                    self.chat_blocked = Some(CHAT_TOO_FAST_TEXT);
+                    self.chat_blocked = Some(ChatNote::TooFast);
                     return true;
                 }
                 self.chat_times.push(at);
@@ -1429,6 +1483,57 @@ impl GamePage {
         }
     }
 
+    /// We have no seat and the table takes no chat from spectators now:
+    /// during a live hand, and for the whole of a running tournament
+    /// (`SPECTATOR_CHAT_DISABLED`).
+    pub(super) fn spectator_chat_closed(&self) -> bool {
+        if self.me().is_some() {
+            return false;
+        }
+        if self.is_tournament() {
+            return self.event().map_or(false, |event| event.status == TournamentStatus::Running);
+        }
+        self.betting_game().is_some()
+    }
+
+    /// Put a chat message the table did not deliver back in the box,
+    /// unless the player has typed something else meanwhile.
+    fn restore_unsent_chat(&mut self) {
+        if self.chat_input.is_empty() {
+            self.chat_input = std::mem::take(&mut self.chat_unsent);
+        } else {
+            self.chat_unsent.clear();
+        }
+    }
+
+    /// Whole seconds until the table takes chat from this connection again.
+    pub(super) fn chat_wait_seconds(&self) -> Option<u64> {
+        let left = self.chat_retry_at? - now();
+        (left > 0.0).then(|| (left / 1_000.0).ceil() as u64)
+    }
+
+    /// When the mute ends, in the browser's own date format. `None` when
+    /// it has no end, or the server did not say.
+    pub(super) fn mute_end_text(&self) -> Option<String> {
+        let MuteEnd::At(at) = self.mute_end else { return None };
+        let date = js_sys::Date::new(&at.into());
+        Some(date.to_locale_string("default", &js_sys::Object::new()).into())
+    }
+
+    pub(super) fn chat_note_text(&self, note: ChatNote) -> String {
+        match note {
+            ChatNote::Filtered => CHAT_FILTERED_TEXT.to_string(),
+            ChatNote::RateLimited => match self.chat_wait_seconds() {
+                Some(1) => format!("{} Try again in 1 second.", CHAT_RATE_TEXT),
+                Some(seconds) => format!("{} Try again in {} seconds.", CHAT_RATE_TEXT, seconds),
+                None => format!("{} Try again now.", CHAT_RATE_TEXT),
+            },
+            ChatNote::TooFast => CHAT_TOO_FAST_TEXT.to_string(),
+            ChatNote::Spectators => SPECTATOR_CHAT_TEXT.to_string(),
+            ChatNote::Blocked => CHAT_BLOCKED_TEXT.to_string(),
+        }
+    }
+
     /// Friends can be invited from here: a seated player at a public cash
     /// table with a free seat. (The server only accepts listed public cash
     /// tables, and an invitation holds no seat.)
@@ -1650,6 +1755,8 @@ impl GamePage {
                 let reconnected = self.reconnects > 0 || self.hand_open;
                 self.opened = true;
                 self.failed_opens = 0;
+                self.limit_refusals = 0;
+                self.limit_hit = None;
                 self.connected = true;
                 self.reconnects = 0;
                 self.error = None;
@@ -1665,6 +1772,7 @@ impl GamePage {
                 // the hand was dealt before this socket was open. (`sync_state`
                 // is a different request that does not include them.)
                 self.request_sync();
+                self.resume_spectating();
             }
             TableEvent::Version(version) => {
                 self.state_version = Some(version);
@@ -1707,7 +1815,7 @@ impl GamePage {
             // A table a spectator chose is shown from lookups (see
             // `Tourney::watch`); the socket's hands belong to another table.
             TableEvent::GameStarted | TableEvent::HoleCards(_) | TableEvent::PlayerActed { .. } | TableEvent::HandResult(_)
-                if self.tourney.watch.is_some() =>
+                if self.tourney.off_feed() =>
             {
                 return false;
             }
@@ -1861,23 +1969,75 @@ impl GamePage {
                 }
             }
             TableEvent::HandResult(result) => self.show_hand_result(result),
-            TableEvent::Error(error) if error.eq_ignore_ascii_case("chat muted") => {
-                // A staff mute: the server answers every chat message with
-                // this and sends nothing to the table. It does not say how
-                // long the mute lasts.
-                self.chat_muted = true;
-                if self.chat_input.is_empty() {
-                    self.chat_input = std::mem::take(&mut self.chat_unsent);
+            TableEvent::ChatRefused(refusal) => {
+                // Never the action bar's business, and the refused text is
+                // never put in the transcript or in a note.
+                match refusal {
+                    ChatRefusal::Muted(end) => {
+                        // A staff mute: the server answers every chat
+                        // message with this and sends nothing to the table.
+                        self.chat_muted = true;
+                        self.mute_end = end;
+                        self.chat_blocked = None;
+                        self.restore_unsent_chat();
+                        self.announce = format!("Your chat is muted{}. The message was not sent.", match self.mute_end_text() {
+                            Some(until) => format!(" until {}", until),
+                            None => String::new(),
+                        });
+                    }
+                    ChatRefusal::Filtered | ChatRefusal::Blocked => {
+                        // The filter (links, abuse) refused it. The text is
+                        // dropped: not in the transcript, not back in the box.
+                        self.chat_unsent.clear();
+                        let note = if refusal == ChatRefusal::Filtered { ChatNote::Filtered } else { ChatNote::Blocked };
+                        self.chat_blocked = Some(note);
+                        self.announce = self.chat_note_text(note);
+                    }
+                    ChatRefusal::RateLimited { retry_after } => {
+                        // Too many in ten seconds; nothing wrong with the
+                        // words (the table counts before it filters), so
+                        // they go back in the box for when the wait is over.
+                        let seconds = retry_after.unwrap_or(10).clamp(1, 60);
+                        self.chat_retry_at = Some(now() + seconds as f64 * 1_000.0);
+                        self.restore_unsent_chat();
+                        self.chat_blocked = Some(ChatNote::RateLimited);
+                        self.announce = self.chat_note_text(ChatNote::RateLimited);
+                    }
+                    ChatRefusal::SpectatorsOff => {
+                        // It passed the filter; keep it for after the hand.
+                        self.restore_unsent_chat();
+                        self.chat_blocked = Some(ChatNote::Spectators);
+                        self.announce = self.chat_note_text(ChatNote::Spectators);
+                    }
                 }
-                self.announce = "Your chat is muted. The message was not sent.".to_string();
             }
-            TableEvent::Error(error) if error.eq_ignore_ascii_case("chat blocked") => {
-                // The filter (links, abuse) or the rate limit refused it.
-                // The text is dropped: it is not put in the transcript and
-                // not put back in the box.
-                self.chat_unsent.clear();
-                self.chat_blocked = Some(CHAT_BLOCKED_TEXT);
-                self.announce = CHAT_BLOCKED_TEXT.to_string();
+            TableEvent::ConnectionLimit { retry_after } => {
+                // A fifth connection for this player. The table closes it
+                // with 4008 next (see `Closed`); say why straight away.
+                self.limit_hit = Some(retry_after.unwrap_or(10));
+                self.error = Some(CONNECTION_LIMIT_TEXT.to_string());
+            }
+            TableEvent::AccountRestricted { kind, expires_at } => {
+                // Suspended or banned; the close with 4003 follows.
+                self.restriction = Some((kind, expires_at));
+                self.retry = None;
+            }
+            TableEvent::UnknownBoard => return self.board_unknown(),
+            TableEvent::SpectatorJoined { players, game, tourney } => {
+                // The state of the table a spectator switched to. It is
+                // not a reply to a state request, so a compact request may
+                // not name its revision.
+                self.synced_version = None;
+                self.tourney.switch_answered();
+                if !self.take_tournament_state(ctx, tourney, &players) {
+                    return true;
+                }
+                self.synced_at = Some(now());
+                self.apply_state(ctx, players, game);
+            }
+            TableEvent::TournamentMoved { to_table, .. } => return self.note_move(to_table),
+            TableEvent::TournamentEliminated { player_id, place, prize } => {
+                return self.note_elimination(&player_id, place, prize);
             }
             TableEvent::Error(error) => {
                 self.action_pending = false;
@@ -1918,7 +2078,28 @@ impl GamePage {
                 if self.leaving {
                     return false;
                 }
-                if code == api::RESTRICTED_CLOSE_CODE && !reason.eq_ignore_ascii_case("account restricted") {
+                let limit = self.limit_hit.take();
+                if code == LIMIT_CLOSE_CODE || limit.is_some() {
+                    // One connection too many for this player; the four
+                    // already open are untouched. Try again when the table
+                    // says (a tab may have been closed by then), a few times.
+                    self.retry = None;
+                    self.limit_refusals += 1;
+                    if self.limit_refusals > MAX_LIMIT_RETRIES {
+                        self.halted = true;
+                        self.error = Some(format!("{} Then reload this page.", CONNECTION_LIMIT_TEXT));
+                    } else {
+                        let seconds = limit.unwrap_or(10).clamp(1, 60);
+                        self.error = Some(format!(
+                            "{} This page tries again every {} seconds.",
+                            CONNECTION_LIMIT_TEXT, seconds
+                        ));
+                        self.reconnect_in(ctx, seconds as u32 * 1_000 + (js_sys::Math::random() * 1_000.0) as u32);
+                    }
+                    return true;
+                }
+                let restricted = self.restriction.is_some() || reason.eq_ignore_ascii_case("account restricted");
+                if code == api::RESTRICTED_CLOSE_CODE && !restricted {
                     // "Session expired": the session this socket was opened
                     // with has run out or been revoked. Ask the server once
                     // (that also renews the tokens when it can) and stop if
@@ -1994,7 +2175,7 @@ impl GamePage {
                         self.error = Some(TOO_MANY_SOCKETS_TEXT.to_string());
                     }
                 }
-                if code == api::RESTRICTED_CLOSE_CODE || reason.eq_ignore_ascii_case("account restricted") {
+                if code == api::RESTRICTED_CLOSE_CODE || restricted {
                     // Suspended or banned by the staff: the server has ended
                     // our sessions and closes every socket, and answers any
                     // further input the same way. Do not reconnect.
@@ -2003,7 +2184,12 @@ impl GamePage {
                     self.confirm_leave = false;
                     // Signs out and leaves the reason for the login page,
                     // which the app shell then shows.
-                    api::socket_refused(&reason);
+                    match self.restriction.take() {
+                        // The table said which and until when; the login
+                        // page shows that.
+                        Some((kind, expires_at)) => api::account_restricted_with(&kind, expires_at),
+                        None => api::socket_refused(&reason),
+                    }
                     Self::go_to_login(ctx);
                     return true;
                 }
@@ -2698,6 +2884,16 @@ impl GamePage {
             return true;
         }
         let mut redraw = self.betting_game().is_some() || self.game.is_none() || self.finished_since.is_some();
+        if let Some(until) = self.chat_retry_at {
+            // The seconds in the chat note count down.
+            if now >= until {
+                self.chat_retry_at = None;
+                if self.chat_blocked == Some(ChatNote::RateLimited) {
+                    self.chat_blocked = None;
+                }
+            }
+            redraw = true;
+        }
         if self.hand_note.as_ref().map_or(false, |(_, since)| now - since > HAND_NOTE_MS) {
             self.hand_note = None;
             redraw = true;

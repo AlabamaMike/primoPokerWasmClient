@@ -5,12 +5,12 @@ use yew::prelude::*;
 use yew_router::prelude::*;
 
 use super::{
-    hand_rank, money, now, Away, GameMsg, GamePage, LogKind, Stage, Stand, StandReason, Wager, CHAT_MAX_LEN,
+    hand_rank, money, now, Away, ChatNote, GameMsg, GamePage, LogKind, Stage, Stand, StandReason, Wager, CHAT_MAX_LEN,
     FINISHED_GRACE_MS, MAX_REPAIR_ATTEMPTS, MAX_RESEAT_ATTEMPTS,
 };
 use crate::components::lobby::InviteFriendsDialog;
 use crate::services::api;
-use crate::services::protocol::{CardDto, PlayerDto};
+use crate::services::protocol::{CardDto, MuteEnd, PlayerDto};
 use crate::types::AppRoute;
 
 fn card_face(card: &CardDto, class: &'static str) -> Html {
@@ -1023,10 +1023,16 @@ impl GamePage {
             GameMsg::SendChat
         });
         let seated = self.me().is_some();
-        // Observers with a connection can chat too.
-        let enabled = self.connected && self.socket.is_some();
+        // Observers with a connection can chat too, but not while a hand
+        // is being played or a tournament is running: the table refuses
+        // those messages (`SPECTATOR_CHAT_DISABLED`).
+        let connected = self.connected && self.socket.is_some();
+        let spectators_off = connected && self.spectator_chat_closed();
+        let enabled = connected && !spectators_off;
         let length = self.chat_input.chars().count();
-        let placeholder = if !seated && !enabled {
+        let placeholder = if spectators_off {
+            "Chat is for seated players right now"
+        } else if !seated && !enabled {
             "Chat opens when you are connected to the table"
         } else if !self.connected {
             "Reconnecting..."
@@ -1054,13 +1060,33 @@ impl GamePage {
                         </button>
                     }
                 </div>
-                if let Some(note) = self.chat_blocked {
-                    <p class="pp-chat-muted pp-chat-blocked" role="status"><strong>{"Chat blocked."}</strong>{" "}{note}</p>
+                if spectators_off {
+                    <p class="pp-chat-muted pp-chat-spectator" role="status" data-chat-note="spectators">
+                        { if self.is_tournament() {
+                            "You are watching: only seated players can chat while the tournament is running. You can still read the table's chat."
+                        } else {
+                            "You are watching: only seated players can chat while a hand is being played. You can chat between hands."
+                        } }
+                    </p>
+                } else if let Some(note) = self.chat_blocked {
+                    <p class="pp-chat-muted pp-chat-blocked" role="status" data-chat-note={match note {
+                        ChatNote::Filtered => "filtered",
+                        ChatNote::RateLimited => "rate",
+                        ChatNote::TooFast => "too-fast",
+                        ChatNote::Spectators => "spectators",
+                        ChatNote::Blocked => "blocked",
+                    }}>
+                        <strong>{"Chat blocked."}</strong>{" "}{self.chat_note_text(note)}
+                    </p>
                 }
-                if self.chat_muted {
-                    <p class="pp-chat-muted" role="status">
+                if self.chat_muted && !spectators_off {
+                    <p class="pp-chat-muted" role="status" data-chat-note="muted">
                         <strong>{"You are muted."}</strong>
-                        {" A moderator has muted your chat, so your message was not sent. The server does not say when the mute ends; your message is kept below to try again later."}
+                        { match (self.mute_end, self.mute_end_text()) {
+                            (_, Some(until)) => format!(" A moderator has muted your chat until {}, so your message was not sent. It is kept below to send after that.", until),
+                            (MuteEnd::Indefinite, _) => " A moderator has muted your chat until the staff lift it, so your message was not sent. It is kept below.".to_string(),
+                            _ => " A moderator has muted your chat, so your message was not sent. The server did not say when the mute ends; your message is kept below to try again later.".to_string(),
+                        } }
                     </p>
                 }
                 <form class="pp-chat-form" onsubmit={on_submit}>

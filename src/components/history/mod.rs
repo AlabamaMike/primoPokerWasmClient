@@ -8,7 +8,7 @@ use yew_router::prelude::*;
 
 use crate::components::auth::NETWORK_DOWN_MESSAGE;
 use crate::services::auth_service;
-use crate::services::history_service::{self, FormatFilter, HandRecord, PAGE_SIZE};
+use crate::services::history_service::{self, FormatFilter, GameFilter, HandRecord, PAGE_SIZE};
 use crate::services::protocol::CardDto;
 use crate::types::{AppRoute, PokerError};
 use crate::utils::format;
@@ -151,26 +151,42 @@ pub fn hands_page() -> Html {
     // Names looked up for older records that do not carry `tableName`, by
     // table id. Current records need no lookup.
     let titles = use_state(HashMap::<String, String>::new);
+    // The filters are applied by the server: changing one loads the list
+    // again from the top.
     let filter = use_state(FormatFilter::default);
+    let game = use_state(GameFilter::default);
+    // Counts list requests, so an answer for filters since changed is dropped.
+    let latest = use_mut_ref(|| 0u32);
+    let filters_shown = use_mut_ref(|| false);
     let me = use_memo((), |_| my_id());
 
     // Load one page and append it; then look up names for its tables.
     let load = {
-        let (hands, next_offset, state, titles) =
-            (hands.clone(), next_offset.clone(), state.clone(), titles.clone());
-        move |offset: u32| {
-            let (hands, next_offset, state, titles) =
-                (hands.clone(), next_offset.clone(), state.clone(), titles.clone());
+        let (hands, next_offset, state, titles, latest) =
+            (hands.clone(), next_offset.clone(), state.clone(), titles.clone(), latest.clone());
+        move |offset: u32, filter: FormatFilter, game: GameFilter| {
+            let (hands, next_offset, state, titles, latest) =
+                (hands.clone(), next_offset.clone(), state.clone(), titles.clone(), latest.clone());
             let first = offset == 0;
+            let request = {
+                let mut latest = latest.borrow_mut();
+                *latest += 1;
+                *latest
+            };
             state.set(if first { ListState::Loading } else { ListState::LoadingMore });
             wasm_bindgen_futures::spawn_local(async move {
-                match history_service::fetch_hands(PAGE_SIZE, offset).await {
+                let answer = history_service::fetch_hands(PAGE_SIZE, offset, filter, game).await;
+                if *latest.borrow() != request {
+                    return;
+                }
+                match answer {
                     Ok(page) => {
                         let mut all = if first { Vec::new() } else { (*hands).clone() };
                         // A hand finished since the last page shifts the
-                        // offsets; do not list anything twice.
+                        // offsets; do not list anything twice. The filter
+                        // check only matters if a server ignores the filter.
                         for hand in page.hands {
-                            if !all.iter().any(|known| known.game_id == hand.game_id) {
+                            if filter.admits(&hand) && game.admits(&hand) && !all.iter().any(|known| known.game_id == hand.game_id) {
                                 all.push(hand);
                             }
                         }
@@ -210,18 +226,18 @@ pub fn hands_page() -> Html {
 
     {
         let load = load.clone();
-        use_effect_with((), move |_| load(0));
+        use_effect_with((*filter, *game), move |(filter, game)| load(0, *filter, *game));
     }
 
     let on_retry = {
-        let load = load.clone();
-        Callback::from(move |_: MouseEvent| load(0))
+        let (load, filter, game) = (load.clone(), filter.clone(), game.clone());
+        Callback::from(move |_: MouseEvent| load(0, *filter, *game))
     };
     let on_more = {
-        let (load, next_offset) = (load.clone(), next_offset.clone());
+        let (load, next_offset, filter, game) = (load.clone(), next_offset.clone(), filter.clone(), game.clone());
         Callback::from(move |_: MouseEvent| {
             if let Some(offset) = *next_offset {
-                load(offset);
+                load(offset, *filter, *game);
             }
         })
     };
@@ -266,7 +282,23 @@ pub fn hands_page() -> Html {
         }
     };
 
-    let shown: Vec<&HandRecord> = hands.iter().filter(|hand| filter.admits(hand)).collect();
+    let filtered = *filter != FormatFilter::All || *game != GameFilter::All;
+    // The filters stay on screen once there has been something to filter.
+    let show_filters = filtered || (!hands.is_empty() && *state != ListState::Loading) || *filters_shown.borrow();
+    *filters_shown.borrow_mut() = show_filters;
+    let game_button = |value: GameFilter, label: &'static str, id: &'static str| {
+        let game = game.clone();
+        let pressed = *game == value;
+        html! {
+            <button
+                type="button"
+                {id}
+                class={classes!("hh-filter", pressed.then_some("active"))}
+                aria-pressed={if pressed { "true" } else { "false" }}
+                onclick={Callback::from(move |_: MouseEvent| game.set(value))}
+            >{label}</button>
+        }
+    };
     let filter_button = |value: FormatFilter, label: &'static str, id: &'static str| {
         let filter = filter.clone();
         let pressed = *filter == value;
@@ -280,10 +312,33 @@ pub fn hands_page() -> Html {
             >{label}</button>
         }
     };
-    let filter_name = match *filter {
-        FormatFilter::All => "",
-        FormatFilter::Cash => "cash-game ",
-        FormatFilter::Tournament => "tournament ",
+    // "cash-game Omaha ", for "No cash-game Omaha hands".
+    let filter_name = format!(
+        "{}{}",
+        match *filter {
+            FormatFilter::All => "",
+            FormatFilter::Cash => "cash-game ",
+            FormatFilter::Tournament => "tournament ",
+        },
+        match *game {
+            GameFilter::All => "",
+            GameFilter::Holdem => "Hold'em ",
+            GameFilter::Omaha => "Omaha ",
+        }
+    );
+    let filters = html! {
+        <div class="hh-filter-bar">
+            <div class="hh-filters" role="group" aria-label="Show hands from">
+                {filter_button(FormatFilter::All, "All", "hands-filter-all")}
+                {filter_button(FormatFilter::Cash, "Cash games", "hands-filter-cash")}
+                {filter_button(FormatFilter::Tournament, "Tournaments", "hands-filter-tournament")}
+            </div>
+            <div class="hh-filters" role="group" aria-label="Show hands of">
+                {game_button(GameFilter::All, "Any game", "hands-game-all")}
+                {game_button(GameFilter::Holdem, "Hold'em", "hands-game-holdem")}
+                {game_button(GameFilter::Omaha, "Omaha", "hands-game-omaha")}
+            </div>
+        </div>
     };
 
     html! {
@@ -296,6 +351,9 @@ pub fn hands_page() -> Html {
                 <OpenById />
             </header>
 
+            if show_filters {
+                {filters}
+            }
             { match &*state {
                 ListState::Loading => html! {
                     <div class="hh-state" role="status">
@@ -309,6 +367,11 @@ pub fn hands_page() -> Html {
                         <button type="button" class="btn btn-secondary" onclick={on_retry.clone()}>{"Try again"}</button>
                     </div>
                 },
+                _ if hands.is_empty() && filtered => html! {
+                    <div class="hh-state hh-empty" data-testid="hands-none-match">
+                        <p>{format!("No {}hands in the last 90 days.", filter_name)}</p>
+                    </div>
+                },
                 _ if hands.is_empty() => html! {
                     <div class="hh-state hh-empty">
                         <p>{"No hands yet."}</p>
@@ -318,19 +381,6 @@ pub fn hands_page() -> Html {
                 },
                 _ => html! {
                     <>
-                        <div class="hh-filters" role="group" aria-label="Show hands from">
-                            {filter_button(FormatFilter::All, "All", "hands-filter-all")}
-                            {filter_button(FormatFilter::Cash, "Cash games", "hands-filter-cash")}
-                            {filter_button(FormatFilter::Tournament, "Tournaments", "hands-filter-tournament")}
-                        </div>
-                        if shown.is_empty() {
-                            <div class="hh-state hh-empty" data-testid="hands-none-match">
-                                <p>{format!("No {}hands among the {} loaded.", filter_name, hands.len())}</p>
-                                if next_offset.is_some() {
-                                    <p class="hh-sub">{"Older hands have not been loaded yet. Use Load more to look further back."}</p>
-                                }
-                            </div>
-                        } else {
                         <div class="hh-table-wrap">
                             <table class="hh-table">
                                 <caption class="sr-only">{"Completed hands, newest first"}</caption>
@@ -345,19 +395,15 @@ pub fn hands_page() -> Html {
                                         <th scope="col">{"Ended"}</th>
                                     </tr>
                                 </thead>
-                                <tbody>{ for shown.iter().map(|hand| row(hand)) }</tbody>
+                                <tbody>{ for hands.iter().map(row) }</tbody>
                             </table>
                         </div>
-                        }
                         <div class="hh-more">
                             <p class="hh-count" role="status">
-                                { match (*filter, hands.len(), next_offset.is_some()) {
-                                    (FormatFilter::All, 1, false) => "1 hand".to_string(),
-                                    (FormatFilter::All, count, false) => format!("{} hands", count),
-                                    (FormatFilter::All, count, true) => format!("Showing the latest {} hands", count),
-                                    // The server cannot filter, so say what the count is out of.
-                                    (_, count, false) => format!("{} of {} hands", shown.len(), count),
-                                    (_, count, true) => format!("{} of the latest {} hands loaded", shown.len(), count),
+                                { match (hands.len(), next_offset.is_some()) {
+                                    (1, false) => format!("1 {}hand", filter_name),
+                                    (count, false) => format!("{} {}hands", count, filter_name),
+                                    (count, true) => format!("Showing the latest {} {}hands", count, filter_name),
                                 } }
                             </p>
                             if let ListState::MoreFailed(error) = &*state {

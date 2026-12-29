@@ -376,6 +376,12 @@ pub fn security_card(props: &SecurityProps) -> Html {
                                         if session.current {
                                             <span class="hh-tag" data-testid="session-current">{"This browser"}</span>
                                         }
+                                        <span class="profile-muted" data-testid="session-client">
+                                            { match session.client_hint() {
+                                                Some(hint) => format!("Reported as {}", hint),
+                                                None => "Browser and device not reported".to_string(),
+                                            } }
+                                        </span>
                                         <span class="profile-muted">{format!("Ends {} unless renewed", time(&session.expires_at))}</span>
                                     </span>
                                     if !session.current {
@@ -387,7 +393,7 @@ pub fn security_card(props: &SecurityProps) -> Html {
                                 </li>
                             }) }
                         </ul>
-                        <p class="profile-muted">{"The server does not record which device or browser a session belongs to, only when it started."}</p>
+                        <p class="profile-muted" data-testid="session-hint-note">{"The browser and device are what each browser said about itself when it signed in. Treat them as a hint: they are easy to fake, and older sessions have none. The sign-in time is the server's own."}</p>
                         <div class="chips-actions">
                             if others > 0 {
                                 <button type="button" class="btn btn-secondary" id="sessions-revoke-others" disabled={*working}
@@ -463,6 +469,11 @@ pub fn security_card(props: &SecurityProps) -> Html {
                         if !security.email_available {
                             <p class="profile-muted" data-testid="email-unavailable">
                                 {"This server cannot send email, so addresses cannot be verified and reset codes cannot be mailed. A recovery key still works."}
+                            </p>
+                        }
+                        if security.email_available && security.email_restricted {
+                            <p class="profile-muted" data-testid="email-restricted">
+                                {"This is a test server: it sends email only to approved test mailboxes. A code requested for any other address will not arrive. A recovery key still works."}
                             </p>
                         }
                         if !security.email_verified {

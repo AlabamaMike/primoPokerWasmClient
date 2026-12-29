@@ -163,6 +163,7 @@ pub fn reset_password_page() -> Html {
             failure.set(None);
             let secret = (*password).clone();
             let (failure, busy, navigator) = (failure.clone(), busy.clone(), navigator.clone());
+            let (errors, focus) = (errors.clone(), focus.clone());
             wasm_bindgen_futures::spawn_local(async move {
                 match support_service::reset_password(&parsed, &secret).await {
                     Ok(()) => {
@@ -174,8 +175,13 @@ pub fn reset_password_page() -> Html {
                         }
                     }
                     Err(error) if support_service::is_invalid_code(&error) => failure.set(Some(
-                        "The server did not accept this. The code or key may be wrong, already used or more than 15 minutes old, or the new password may be one the server refuses. Nothing was changed.".to_string(),
+                        "The code or key was not accepted. It may be wrong, already used or more than 15 minutes old. Nothing was changed.".to_string(),
                     )),
+                    // The server names the part of its rule the password broke.
+                    Err(error) if support_service::is_password_policy(&error) => {
+                        errors.set(std::collections::HashMap::from([("reset-password", describe(&error))]));
+                        focus.set((focus.0.wrapping_add(1), Some("reset-password")));
+                    }
                     Err(error) => failure.set(Some(describe(&error))),
                 }
                 busy.set(false);

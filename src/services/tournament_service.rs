@@ -123,6 +123,8 @@ pub struct Tournament {
     pub name: String,
     pub status: TournamentStatus,
     pub creator_id: String,
+    /// The organiser's username. Absent on events from an older server.
+    pub creator_username: Option<String>,
     /// `texas_holdem` or `omaha`.
     pub game_type: String,
     /// `no_limit` or `pot_limit`.
@@ -142,7 +144,11 @@ pub struct Tournament {
     pub starts_at: Option<f64>,
     /// The creator has paused new registrations and waitlist promotions.
     pub paused: bool,
+    /// A direct seat is available.
     pub registration_open: bool,
+    /// A full scheduled event still takes names for its queue. `None` from
+    /// a server that does not say: see `takes_waitlist`.
+    pub waitlist_open: Option<bool>,
     /// How many players are queued for a place.
     pub waitlisted: u32,
     pub prize_pool: i64,
@@ -181,6 +187,9 @@ impl Tournament {
     /// Put every name this snapshot carries into the name cache, so
     /// `display_name` / `known_name` answer for its players on any page.
     fn remember_names(self) -> Self {
+        if let Some(username) = &self.creator_username {
+            remember_name(&self.creator_id, username);
+        }
         for player in self.entrant_details.iter().chain(self.waitlist_details.iter().flatten()) {
             remember_name(&player.id, &player.username);
         }
@@ -194,6 +203,14 @@ impl Tournament {
 
     pub fn is_scheduled(&self) -> bool {
         self.starts_at.is_some()
+    }
+
+    /// The waiting list is open to new names. The server says so with
+    /// `waitlistOpen`; one that does not is taken to queue for any full
+    /// scheduled event that is not paused.
+    pub fn takes_waitlist(&self) -> bool {
+        self.waitlist_open
+            .unwrap_or_else(|| self.is_full() && self.is_scheduled() && !self.paused)
     }
 
     pub fn is_full(&self) -> bool {
@@ -489,7 +506,8 @@ pub async fn resolve_names(tournament: &Tournament, with_tables: bool) -> bool {
         .iter()
         .chain(tournament.waitlist.iter().flatten())
         .chain(tournament.finishes.iter().map(|finish| &finish.player_id))
-        .chain(std::iter::once(&tournament.creator_id))
+        // The organiser needs a lookup only when the event does not name them.
+        .chain(tournament.creator_username.is_none().then_some(&tournament.creator_id))
         .filter(|id| !id.is_empty())
         .cloned()
         .collect();
@@ -573,4 +591,40 @@ pub async fn resolve_names(tournament: &Tournament, with_tables: bool) -> bool {
     }
 
     NAMES.with(|names| names.borrow().values().flatten().count()) > before
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn event(extra: serde_json::Value) -> Tournament {
+        let mut value = json!({"id": "t", "creatorId": "host", "maxPlayers": 2, "registered": 2,
+            "startsAt": 1.0, "registrationOpen": false});
+        value.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn waitlist_follows_the_server_flag() {
+        assert!(event(json!({"waitlistOpen": true})).takes_waitlist());
+        // Full field and full queue: the server says no although the event is full and scheduled.
+        assert!(!event(json!({"waitlistOpen": false})).takes_waitlist());
+    }
+
+    #[test]
+    fn waitlist_is_inferred_without_the_flag() {
+        assert!(event(json!({})).takes_waitlist());
+        assert!(!event(json!({"paused": true})).takes_waitlist());
+        assert!(!event(json!({"registered": 1})).takes_waitlist());
+        assert!(!event(json!({"startsAt": null})).takes_waitlist());
+    }
+
+    #[test]
+    fn organiser_name_comes_from_the_event() {
+        let named = event(json!({"creatorUsername": "pt_host"})).remember_names();
+        assert_eq!(named.creator_username.as_deref(), Some("pt_host"));
+        assert_eq!(known_name("host").as_deref(), Some("pt_host"));
+        assert_eq!(event(json!({})).creator_username, None);
+    }
 }
