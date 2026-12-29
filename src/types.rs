@@ -27,9 +27,15 @@ pub enum AppRoute {
     Hand { game_id: String },
     #[at("/profile")]
     Profile,
-    /// The signed-in player's support cases.
     #[at("/notifications")]
     Notifications,
+    /// The signed-in player's clubs, invitations and requests.
+    #[at("/clubs")]
+    Clubs,
+    /// One private club (members only).
+    #[at("/clubs/:id")]
+    Club { id: String },
+    /// The signed-in player's support cases.
     #[at("/support")]
     Support,
     /// New case form. Query: `kind=support|report|appeal`, `player=<uuid>`,

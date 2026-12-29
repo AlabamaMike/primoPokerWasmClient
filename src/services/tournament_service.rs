@@ -125,6 +125,10 @@ pub struct Tournament {
     pub creator_id: String,
     /// The organiser's username. Absent on events from an older server.
     pub creator_username: Option<String>,
+    /// The private club the event belongs to. Club events are readable by
+    /// active members only (anyone else gets 404) and are left out of the
+    /// public list.
+    pub club_id: Option<String>,
     /// `texas_holdem` or `omaha`.
     pub game_type: String,
     /// `no_limit` or `pot_limit`.
@@ -225,6 +229,14 @@ impl Tournament {
         !player_id.is_empty() && self.creator_id == player_id
     }
 
+    /// The signed-in player may manage registration (pause, remove, start,
+    /// cancel): the creator, and for a club event every manager of the club.
+    /// The server does not name the managers; it shows them by sending the
+    /// queue (`waitlist`) with `/registrations`, as it does for the creator.
+    pub fn can_manage(&self, player_id: &str) -> bool {
+        self.is_creator(player_id) || (self.club_id.is_some() && self.waitlist.is_some())
+    }
+
     /// The creator may start it now: on-demand, registering, minimum met.
     pub fn can_start(&self) -> bool {
         self.status == TournamentStatus::Registering
@@ -284,6 +296,24 @@ pub struct NewTournament {
     pub time_bank: u32,
     /// ISO 8601 with a UTC offset or `Z`; `None` for an on-demand event.
     pub starts_at: Option<String>,
+    /// Host the event in this club (managers and owners): members only.
+    pub club_id: Option<String>,
+}
+
+/// What the server answers (403) when a club game cannot be created: the
+/// player may not host there, or the club is at its limit of open rooms.
+pub const CLUB_HOSTING_REFUSED: &str = "Club hosting permission required or game limit reached";
+/// Open tables and tournaments a club may have at once.
+pub const CLUB_MAX_OPEN_ROOMS: u32 = 20;
+
+/// The plain text for a refused club game, when `message` is that refusal.
+pub fn club_hosting_refusal(message: &str) -> Option<String> {
+    message.contains(CLUB_HOSTING_REFUSED).then(|| {
+        format!(
+            "Not created. Either you are no longer a manager or owner of this club, or the club already has its {} open tables and tournaments. Close an empty table or wait for a tournament to finish, then try again.",
+            CLUB_MAX_OPEN_ROOMS
+        )
+    })
 }
 
 /// One page of the public list.
@@ -333,9 +363,11 @@ pub async fn list_tournaments(
     })
 }
 
-/// `GET /api/tournaments/{id}` (public).
+/// `GET /api/tournaments/{id}`. Public for public events; a club event
+/// answers its members only, so the token is sent whenever there is one.
 pub async fn fetch_tournament(id: &str) -> Result<Tournament, PokerError> {
-    api::get::<Tournament>(&path(id, ""), Auth::None)
+    let auth = if api::access_token().is_some() { Auth::Bearer } else { Auth::None };
+    api::get::<Tournament>(&path(id, ""), auth)
         .await
         .map(Tournament::remember_names)
 }
@@ -365,6 +397,9 @@ pub async fn create_tournament(settings: &NewTournament) -> Result<Tournament, P
     });
     if let Some(starts_at) = &settings.starts_at {
         body["startsAt"] = json!(starts_at);
+    }
+    if let Some(club_id) = &settings.club_id {
+        body["clubId"] = json!(club_id);
     }
     api::post::<Value, Tournament>("/api/tournaments", &body, Auth::Bearer)
         .await
@@ -618,6 +653,25 @@ mod tests {
         assert!(!event(json!({"paused": true})).takes_waitlist());
         assert!(!event(json!({"registered": 1})).takes_waitlist());
         assert!(!event(json!({"startsAt": null})).takes_waitlist());
+    }
+
+    #[test]
+    fn club_managers_manage_registration() {
+        let club = json!({"clubId": "c1"});
+        // A manager who did not create the event gets the queue from the server.
+        let mut manager = club.clone();
+        manager["waitlist"] = json!([]);
+        assert!(event(manager).can_manage("someone"));
+        assert!(!event(club).can_manage("someone"));
+        // Outside a club only the creator manages, queue or not.
+        assert!(!event(json!({"waitlist": []})).can_manage("someone"));
+        assert!(event(json!({})).can_manage("host"));
+    }
+
+    #[test]
+    fn club_hosting_refusal_is_explained() {
+        assert!(club_hosting_refusal("Club hosting permission required or game limit reached").unwrap().contains("20 open"));
+        assert_eq!(club_hosting_refusal("Invalid tournament settings"), None);
     }
 
     #[test]

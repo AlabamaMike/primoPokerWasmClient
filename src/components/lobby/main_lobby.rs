@@ -442,9 +442,17 @@ impl Component for LobbyPage {
                         }
                         ctx.link().send_message(LobbyMsg::JoinRoom(table_id));
                     }
+                    Ok(None) if lobby_data::is_club_table(&table_id) => {
+                        // A club table the player is a member of: it has no
+                        // password and is not kept in this lobby.
+                        self.join_table_id.clear();
+                        if let Some(navigator) = ctx.link().navigator() {
+                            navigator.push(&AppRoute::Game { room_id: table_id });
+                        }
+                    }
                     Ok(None) => {
                         self.join_error = Some(
-                            "There is no table with that ID on this server. Check the ID with the player who shared it."
+                            "There is no table with that ID on this server, or it is a club table and you are not a member of that club. Check the ID with the player who shared it."
                                 .to_string(),
                         );
                     }
@@ -978,6 +986,9 @@ impl Component for LobbyPage {
                         </div>
                         <Link<AppRoute> to={AppRoute::Tournaments} classes="lobby-btn ghost tournaments-button">
                             {"Tournaments"}
+                        </Link<AppRoute>>
+                        <Link<AppRoute> to={AppRoute::Clubs} classes="lobby-btn ghost clubs-button">
+                            {"Clubs"}
                         </Link<AppRoute>>
                         <Link<AppRoute> to={AppRoute::Profile} classes="lobby-btn ghost profile-button">
                             {"Profile"}

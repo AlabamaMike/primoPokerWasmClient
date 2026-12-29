@@ -139,6 +139,9 @@ enum Stage {
     /// Seated (or sitting out with the socket open); the table drives the view.
     Live,
     Failed(String),
+    /// A private club's game that is closed to us now (see `ClubGone`).
+    /// The table view has been discarded and nothing reconnects.
+    ClubGone(ClubGone),
     /// The server closed our connection because the account is suspended
     /// or banned (close code 4003, "Account restricted").
     Restricted,
@@ -204,6 +207,29 @@ struct SatOut {
     chips: i64,
     seat: Option<i64>,
     why: Away,
+}
+
+/// Why a club game went away under us.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum ClubGone {
+    /// `club_access_revoked` / close 4003 "Club access revoked": we are
+    /// no longer an active member (removed, banned, left, or the club was
+    /// suspended).
+    Revoked,
+    /// A club manager closed the table (close 1000 "Table closed").
+    Closed,
+    /// The game answers 404 now: closed, or our membership ended.
+    Unavailable,
+}
+
+/// The private club a game belongs to.
+#[derive(Clone, PartialEq)]
+pub(crate) struct ClubRef {
+    pub id: String,
+    /// Empty until the club has been read.
+    pub name: String,
+    /// We are the club's owner or a manager.
+    pub can_host: bool,
 }
 
 /// Why the last chat message was not sent, shown above the chat box.
@@ -310,6 +336,14 @@ pub struct GamePage {
     /// The table said the account is restricted (`account_restricted`):
     /// "ban" or "suspension", and when it ends.
     restriction: Option<(String, Option<f64>)>,
+    /// The private club this game belongs to; `None` at a public game.
+    club: Option<ClubRef>,
+    /// The table said our club membership is gone (`club_access_revoked`).
+    club_revoked: bool,
+    /// A manager is asked to confirm closing the table.
+    close_confirm: bool,
+    /// The close request is under way.
+    closing: bool,
     /// When we sent our recent chat messages (see `MAX_CHATS_PER_WINDOW`).
     chat_times: Vec<f64>,
     /// The table's revision on the last frame of this connection.
@@ -425,6 +459,12 @@ pub struct GamePage {
 }
 
 pub enum GameMsg {
+    /// The club of this game was read: (club id, name and whether we host).
+    ClubLoaded(String, Result<(String, bool), String>),
+    /// A manager asks to close the empty club table (true), or backs out.
+    AskClose(bool),
+    CloseTable,
+    TableClosed(Result<(), String>),
     Loaded(Result<Option<TableSnapshot>, String>),
     SetBuyIn(String),
     SubmitBuyIn,
@@ -632,6 +672,10 @@ impl Component for GamePage {
             limit_hit: None,
             limit_refusals: 0,
             restriction: None,
+            club: None,
+            club_revoked: false,
+            close_confirm: false,
+            closing: false,
             invite_open: false,
             hidden: websocket_service::tab_hidden(),
             resume_probe_at: None,
@@ -698,7 +742,68 @@ impl Component for GamePage {
     }
 
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
+        if let GameMsg::Loaded(Ok(Some(snapshot))) = &msg {
+            self.note_club(ctx, snapshot.club_id.as_deref());
+        }
         match msg {
+            GameMsg::ClubLoaded(id, result) => {
+                let Some(club) = self.club.as_mut().filter(|club| club.id == id) else { return false };
+                // (A failure leaves the plain "Club game" label.)
+                let Ok((name, can_host)) = result else { return false };
+                club.name = name;
+                club.can_host = can_host;
+                true
+            }
+            GameMsg::AskClose(open) => {
+                self.close_confirm = open && self.can_close_table();
+                true
+            }
+            GameMsg::CloseTable => {
+                if !self.can_close_table() || self.closing {
+                    return false;
+                }
+                self.closing = true;
+                self.error = None;
+                let table_id = ctx.props().room_id.clone();
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    // (The lobby's club game list closes tables the same way.)
+                    let result = crate::components::lobby::lobby_data::close_club_table(&table_id).await;
+                    link.send_message(GameMsg::TableClosed(result));
+                });
+                true
+            }
+            GameMsg::TableClosed(result) => {
+                self.closing = false;
+                self.close_confirm = false;
+                match result {
+                    Ok(()) => {
+                        self.leaving = true;
+                        self.socket = None;
+                        self.connected = false;
+                        if let Some(navigator) = ctx.link().navigator() {
+                            navigator.push(&self.home_route());
+                        }
+                    }
+                    // 409: someone sat down meanwhile. Show the table as
+                    // it is now.
+                    Err(error) => {
+                        self.error = Some(format!("The table was not closed: {}", error));
+                        self.load_table(ctx);
+                    }
+                }
+                true
+            }
+            GameMsg::Loaded(Err(error))
+                if self.club.is_some()
+                    && matches!(self.stage, Stage::Live | Stage::BuyIn)
+                    && error.to_ascii_lowercase().contains("table not found") =>
+            {
+                // A club game answers 404 to anyone who is not an active
+                // member, and once it is closed: it is gone for us.
+                self.end_club(ClubGone::Unavailable);
+                true
+            }
             GameMsg::Loaded(Ok(Some(snapshot)))
                 if snapshot.tournament.is_some()
                     || snapshot.config.as_ref().map_or(false, |c| c.game_format == "tournament") =>
@@ -707,7 +812,13 @@ impl Component for GamePage {
                 true
             }
             GameMsg::Loaded(Ok(Some(snapshot))) => {
-                table_service::remember_table(&ctx.props().room_id);
+                if self.club.is_some() {
+                    // A club game is reached from its club, never from the
+                    // lobby's list of tables this browser has used.
+                    table_service::forget_table(&ctx.props().room_id);
+                } else {
+                    table_service::remember_table(&ctx.props().room_id);
+                }
                 if let Some(config) = &snapshot.config {
                     if self.buy_in.is_empty() {
                         self.buy_in = config.min_buy_in.to_string();
@@ -812,6 +923,9 @@ impl Component for GamePage {
                 true
             }
             GameMsg::Joined(Ok(())) => {
+                if self.club.is_some() {
+                    table_service::forget_table(&ctx.props().room_id);
+                }
                 if std::mem::take(&mut self.rest_rebuy) {
                     self.system("You rebought and sat down again");
                 }
@@ -1039,7 +1153,7 @@ impl Component for GamePage {
                     // The seat is in use from another tab: just go, without
                     // giving it up (see `abandon_seat`).
                     if let Some(navigator) = ctx.link().navigator() {
-                        navigator.push(&AppRoute::Lobby);
+                        navigator.push(&self.home_route());
                     }
                     false
                 } else if self.in_live_hand() {
@@ -1094,7 +1208,7 @@ impl Component for GamePage {
                 self.socket = None;
                 self.connected = false;
                 if let Some(navigator) = ctx.link().navigator() {
-                    navigator.push(&AppRoute::Lobby);
+                    navigator.push(&self.home_route());
                 }
                 false
             }
@@ -1534,11 +1648,78 @@ impl GamePage {
         }
     }
 
+    /// Take note of the club a table state names, and read the club once
+    /// (its name for the label, our role for the close control).
+    fn note_club(&mut self, ctx: &Context<Self>, club_id: Option<&str>) {
+        let Some(id) = club_id.filter(|id| !id.is_empty()) else { return };
+        if self.club.as_ref().is_some_and(|club| club.id == id) {
+            return;
+        }
+        self.club = Some(ClubRef { id: id.to_string(), name: String::new(), can_host: false });
+        let (id, link) = (id.to_string(), ctx.link().clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = table_service::club_of_game(&id).await;
+            link.send_message(GameMsg::ClubLoaded(id, result.map_err(error_text)));
+        });
+    }
+
+    /// Where "back" leads: the club page for a club game, else the lobby.
+    pub(super) fn home_route(&self) -> AppRoute {
+        match &self.club {
+            Some(club) => AppRoute::Club { id: club.id.clone() },
+            None => AppRoute::Lobby,
+        }
+    }
+
+    /// A club owner or manager may close a club cash table nobody sits at.
+    pub(super) fn can_close_table(&self) -> bool {
+        self.club.as_ref().is_some_and(|club| club.can_host)
+            && !self.is_tournament()
+            && self.players.is_empty()
+            && matches!(self.stage, Stage::BuyIn)
+    }
+
+    /// The club game is closed to us: discard the table, stop everything
+    /// that would reconnect, and say why (see `view`). The sign-in stays.
+    fn end_club(&mut self, why: ClubGone) {
+        if matches!(self.stage, Stage::ClubGone(_)) {
+            return;
+        }
+        self.club_revoked = why == ClubGone::Revoked;
+        self.stage = Stage::ClubGone(why);
+        self.socket = None;
+        self.connected = false;
+        self.retry = None;
+        self.halted = true;
+        self.repair_timer = None;
+        self.leave_timer = None;
+        self.drop_pending_action();
+        self.stand = None;
+        self.sat_out = None;
+        self.players.clear();
+        self.game = None;
+        self.hole_cards.clear();
+        self.revealed.clear();
+        self.winners.clear();
+        self.chat.clear();
+        self.log.clear();
+        self.hand_note = None;
+        self.error = None;
+        self.action_error = None;
+        self.invite_open = false;
+        self.confirm_leave = false;
+        self.close_confirm = false;
+        self.tourney = tournament::Tourney::default();
+        // A cash seat is settled by the server; the wallet has changed.
+        auth_service::forget_wallet();
+    }
+
     /// Friends can be invited from here: a seated player at a public cash
     /// table with a free seat. (The server only accepts listed public cash
     /// tables, and an invitation holds no seat.)
     pub(super) fn can_invite(&self) -> bool {
         self.stage == Stage::Live
+            && self.club.is_none()
             && !self.is_tournament()
             && !self.replaced
             && self.me().is_some()
@@ -2022,6 +2203,11 @@ impl GamePage {
                 self.restriction = Some((kind, expires_at));
                 self.retry = None;
             }
+            TableEvent::ClubAccessRevoked => {
+                // No longer a member of the club; the close with 4003
+                // "Club access revoked" follows. Nothing more is shown.
+                self.end_club(ClubGone::Revoked);
+            }
             TableEvent::UnknownBoard => return self.board_unknown(),
             TableEvent::SpectatorJoined { players, game, tourney } => {
                 // The state of the table a spectator switched to. It is
@@ -2096,6 +2282,17 @@ impl GamePage {
                         ));
                         self.reconnect_in(ctx, seconds as u32 * 1_000 + (js_sys::Math::random() * 1_000.0) as u32);
                     }
+                    return true;
+                }
+                if self.club_revoked || reason.eq_ignore_ascii_case("club access revoked") {
+                    // The same close code as a restricted account or an
+                    // expired session, but it is neither: the sign-in is
+                    // fine, only this club's games are closed to us.
+                    self.end_club(ClubGone::Revoked);
+                    return true;
+                }
+                if self.club.is_some() && code == 1000 && reason.eq_ignore_ascii_case("table closed") {
+                    self.end_club(ClubGone::Closed);
                     return true;
                 }
                 let restricted = self.restriction.is_some() || reason.eq_ignore_ascii_case("account restricted");

@@ -102,6 +102,8 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Hands
                     | AppRoute::Hand { .. }
                     | AppRoute::Notifications
+                    | AppRoute::Clubs
+                    | AppRoute::Club { .. }
                     | AppRoute::Support
                     | AppRoute::SupportNew
                     | AppRoute::SupportCase { .. }
@@ -257,6 +259,8 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Hands
             | AppRoute::Hand { .. }
             | AppRoute::Notifications
+            | AppRoute::Clubs
+            | AppRoute::Club { .. }
             | AppRoute::Support
             | AppRoute::SupportNew
             | AppRoute::SupportCase { .. }
@@ -283,6 +287,8 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Hand { game_id } => html! { <crate::components::history::HandDetailPage {game_id} /> },
         AppRoute::Profile => html! { <crate::components::profile::ProfilePage /> },
         AppRoute::Notifications => html! { <crate::components::notifications::NotificationsPage /> },
+        AppRoute::Clubs => html! { <crate::components::clubs::ClubsPage /> },
+        AppRoute::Club { id } => html! { <crate::components::clubs::ClubPage {id} /> },
         AppRoute::Support => html! { <crate::components::support::SupportPage /> },
         AppRoute::SupportNew => html! { <crate::components::support::SupportNewPage /> },
         AppRoute::SupportCase { id } => html! { <crate::components::support::SupportCasePage {id} /> },

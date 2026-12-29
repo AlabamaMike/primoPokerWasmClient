@@ -1,6 +1,7 @@
 // Services module - backend API access and session handling
 pub mod api;
 pub mod auth_service;
+pub mod club_service;
 pub mod history_service;
 pub mod notification_service;
 pub mod protocol;

@@ -35,6 +35,27 @@ pub fn forget_table(table_id: &str) {
     let _ = LocalStorage::set(KNOWN_TABLES_KEY, &ids);
 }
 
+/// How to read a table or a tournament: with the bearer token whenever
+/// there is one. A private club's games are described to the club's active
+/// members only (anyone else, signed in or not, gets 404 "Table not
+/// found"); public games answer either way.
+pub fn read_auth() -> Auth {
+    if api::access_token().is_some() {
+        Auth::Bearer
+    } else {
+        Auth::None
+    }
+}
+
+/// A club game's club, as the table page needs it: its name and whether
+/// we may host (owner or manager: they can close an empty cash table).
+/// From the club's lobby (`club_service::club_lobby`), which only active
+/// members can read.
+pub async fn club_of_game(club_id: &str) -> Result<(String, bool), PokerError> {
+    let club = crate::services::club_service::club_lobby(club_id).await?;
+    Ok((club.name, club.role.can_host()))
+}
+
 /// Current state of one table, or `None` when no such table exists.
 ///
 /// The backend answers a lookup of an unknown id with 200 and a placeholder
@@ -42,7 +63,7 @@ pub fn forget_table(table_id: &str) {
 /// snapshot only counts when its config carries the id that was asked for.
 pub async fn get_table(table_id: &str) -> Result<Option<TableSnapshot>, PokerError> {
     let snapshot: TableSnapshot =
-        api::get(&format!("/api/tables/{}", table_id), Auth::None).await?;
+        api::get(&format!("/api/tables/{}", table_id), read_auth()).await?;
     let exists = snapshot
         .config
         .as_ref()

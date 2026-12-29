@@ -239,6 +239,10 @@ pub struct TableSnapshot {
     /// Which of the tournament's tables this state describes (from one).
     #[serde(default)]
     pub table_number: Option<u32>,
+    /// The private club this game belongs to. Such a game is only ever
+    /// described to the club's active members (anyone else gets 404).
+    #[serde(default)]
+    pub club_id: Option<String>,
 }
 
 fn lenient_tournament<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Tournament>, D::Error> {
@@ -626,6 +630,10 @@ pub enum TableEvent {
     /// table closes the socket with 4003 "Account restricted" next.
     /// `kind` is "ban" or "suspension"; `expires_at` Unix milliseconds.
     AccountRestricted { kind: String, expires_at: Option<f64> },
+    /// We are no longer an active member of the club this game belongs to
+    /// (`club_access_revoked`); the table closes the socket with 4003
+    /// "Club access revoked" next.
+    ClubAccessRevoked,
     /// The socket closed (code, reason).
     Closed(u16, String),
     Other(String),
@@ -772,6 +780,7 @@ impl TableEvent {
                     TableEvent::Other(kind)
                 }
             },
+            "club_access_revoked" => TableEvent::ClubAccessRevoked,
             "account_restricted" => TableEvent::AccountRestricted {
                 kind: payload
                     .pointer("/restriction/type")
@@ -954,6 +963,21 @@ mod tests {
             }
             other => panic!("unexpected {:?}", other),
         }
+    }
+
+    #[test]
+    fn club_frames_and_snapshot() {
+        assert_eq!(
+            event(r#"{"type":"club_access_revoked","payload":{"clubId":"c1","stateVersion":10}}"#),
+            TableEvent::ClubAccessRevoked
+        );
+        let snapshot: TableSnapshot = serde_json::from_str(
+            r#"{"tableId":"t","clubId":"c1","config":{"id":"t","name":"pt club cash","gameType":"texas_holdem","maxPlayers":6,"minBuyIn":100,"maxBuyIn":1000,"smallBlind":5,"bigBlind":10,"isPrivate":true},"players":[],"gameState":null}"#,
+        )
+        .unwrap();
+        assert_eq!(snapshot.club_id.as_deref(), Some("c1"));
+        let public: TableSnapshot = serde_json::from_str(r#"{"tableId":"t","players":[]}"#).unwrap();
+        assert_eq!(public.club_id, None);
     }
 
     #[test]

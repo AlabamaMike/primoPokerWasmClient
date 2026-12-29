@@ -5,7 +5,7 @@ use yew::prelude::*;
 use yew_router::prelude::*;
 
 use super::{
-    hand_rank, money, now, Away, ChatNote, GameMsg, GamePage, LogKind, Stage, Stand, StandReason, Wager, CHAT_MAX_LEN,
+    hand_rank, money, now, Away, ChatNote, ClubGone, GameMsg, GamePage, LogKind, Stage, Stand, StandReason, Wager, CHAT_MAX_LEN,
     FINISHED_GRACE_MS, MAX_REPAIR_ATTEMPTS, MAX_RESEAT_ATTEMPTS,
 };
 use crate::components::lobby::InviteFriendsDialog;
@@ -107,8 +107,48 @@ impl GamePage {
                         Stage::NotFound => html! {
                             <div class="pp-notice">
                                 <h2>{"Table not found"}</h2>
-                                <p>{"There is no table with this ID. If an invitation, a seat alert or a shared link brought you here, the table has been removed since, or the link is incomplete."}</p>
-                                <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn">{"Back to lobby"}</Link<AppRoute>>
+                                <p>{"There is no table with this ID that you can open. If an invitation, a seat alert or a shared link brought you here, the table has been removed since, or the link is incomplete."}</p>
+                                <p class="pp-club-private">{"If this is a private club game: only active members of the club can open it, and the server does not tell anyone else that it exists. Open your clubs to see the games you can join."}</p>
+                                <div class="pp-notice-actions">
+                                    <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn">{"Back to lobby"}</Link<AppRoute>>
+                                    <Link<AppRoute> to={AppRoute::Clubs} classes="pp-btn subtle">{"Your clubs"}</Link<AppRoute>>
+                                </div>
+                            </div>
+                        },
+                        Stage::ClubGone(why) => html! {
+                            <div class="pp-notice pp-club-gone" role="alert" data-club-gone={match why {
+                                ClubGone::Revoked => "revoked",
+                                ClubGone::Closed => "closed",
+                                ClubGone::Unavailable => "unavailable",
+                            }}>
+                                { match why {
+                                    ClubGone::Revoked => html! {
+                                        <>
+                                            <h2>{"You no longer have access to this club's games"}</h2>
+                                            <p>{"You are no longer an active member of the club this game belongs to, so the table has been closed for you. You are still signed in."}</p>
+                                            <p class="pp-note">{"If you had a seat at a cash table, the server cashes it out to your wallet. If you were all-in, the hand is played out first and your share is paid when it ends; until then the amount shows as pending in your wallet. A tournament stack stays in the event and is blinded off."}</p>
+                                        </>
+                                    },
+                                    ClubGone::Closed => html! {
+                                        <>
+                                            <h2>{"This club table has been closed"}</h2>
+                                            <p>{"A club manager closed the table. Nobody was seated, so no chips were in play."}</p>
+                                        </>
+                                    },
+                                    ClubGone::Unavailable => html! {
+                                        <>
+                                            <h2>{"This club game is no longer available"}</h2>
+                                            <p>{"The table has been closed, or you are no longer an active member of its club. Chips you had at a cash table are returned to your wallet by the server."}</p>
+                                        </>
+                                    },
+                                } }
+                                <div class="pp-notice-actions">
+                                    if let (Some(club), false) = (&self.club, *why == ClubGone::Revoked) {
+                                        <Link<AppRoute> to={AppRoute::Club { id: club.id.clone() }} classes="pp-btn">{"Back to the club"}</Link<AppRoute>>
+                                    }
+                                    <Link<AppRoute> to={AppRoute::Clubs} classes={classes!("pp-btn", (*why != ClubGone::Revoked).then_some("subtle"))}>{"Your clubs"}</Link<AppRoute>>
+                                    <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle">{"Lobby"}</Link<AppRoute>>
+                                </div>
                             </div>
                         },
                         Stage::Failed(error) => html! {
@@ -191,7 +231,9 @@ impl GamePage {
                             <span class="pp-game-kind">{format!("{}, {}", game_name(&config.game_type), structure_name(&config.betting_structure))}</span>
                             if tournament {
                                 <span class="pp-game-format">{"Tournament"}</span>
+                                { self.view_club_label() }
                             } else {
+                                { self.view_club_label() }
                                 <span>{format!("Blinds {}/{}", money(config.small_blind), money(config.big_blind))}</span>
                                 <span>{format!("{} of {} seats taken", self.players.len(), config.max_players)}</span>
                                 if self.can_invite() {
@@ -206,7 +248,7 @@ impl GamePage {
                         }
                     </div>
                 </div>
-                if !tournament {
+                if !tournament && self.club.is_none() {
                     <div class="pp-table-id">
                         <label for="pp-table-id-field">{"Table ID (share to invite)"}</label>
                         <input id="pp-table-id-field" readonly=true value={ctx.props().room_id.clone()}
@@ -224,12 +266,24 @@ impl GamePage {
                         // Phones have no site navigation on this page: say
                         // where the button leads.
                         <span class="pp-wide-only">{"Leave table"}</span>
-                        <span class="pp-narrow-only"><span aria-hidden="true">{"‹ "}</span>{"Leave to lobby"}</span>
+                        <span class="pp-narrow-only"><span aria-hidden="true">{"‹ "}</span>{ if self.club.is_some() { "Leave to club" } else { "Leave to lobby" } }</span>
+                    } else if self.club.is_some() {
+                        <span aria-hidden="true" class="pp-narrow-only">{"‹ "}</span>{"Back to club"}
                     } else {
                         <span aria-hidden="true" class="pp-narrow-only">{"‹ "}</span>{"Back to lobby"}
                     }
                 </button>
             </header>
+        }
+    }
+
+    /// "Club game · <club>", linking to the club's page.
+    fn view_club_label(&self) -> Html {
+        let Some(club) = &self.club else { return html! {} };
+        html! {
+            <Link<AppRoute> to={AppRoute::Club { id: club.id.clone() }} classes="pp-club-label">
+                { if club.name.is_empty() { "Club game".to_string() } else { format!("Club game · {}", club.name) } }
+            </Link<AppRoute>>
         }
     }
 
@@ -250,7 +304,7 @@ impl GamePage {
                     <p>{"A seat opens when a player leaves. If an invitation or a seat alert brought you here, the seat was taken before you arrived: neither holds a seat."}</p>
                     <div class="pp-notice-actions">
                         <button type="button" class="pp-btn" onclick={link.callback(|_| GameMsg::Reconnect)}>{"Check again"}</button>
-                        <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle">{"Back to lobby"}</Link<AppRoute>>
+                        <Link<AppRoute> to={self.home_route()} classes="pp-btn subtle">{ if self.club.is_some() { "Back to club" } else { "Back to lobby" } }</Link<AppRoute>>
                     </div>
                 } else {
                     if self.table_active {
@@ -266,7 +320,9 @@ impl GamePage {
                             min={config.min_buy_in.to_string()} max={config.max_buy_in.to_string()}
                             value={self.buy_in.clone()} disabled={joining}
                             oninput={link.callback(|e: InputEvent| GameMsg::SetBuyIn(input_value(&e)))} />
-                        if config.is_private {
+                        if self.club.is_some() {
+                            <p class="pp-note pp-club-note">{"This is a private club game: only the club's members can sit down, and there is no table password."}</p>
+                        } else if config.is_private {
                             <p class="pp-note">{"This table is private: sitting down needs the password its players share."}</p>
                             <label for="pp-password-field">{"Table password"}</label>
                             <input id="pp-password-field" type="password" autocomplete="off"
@@ -277,6 +333,25 @@ impl GamePage {
                             { if joining { "Sitting down..." } else { "Sit down" } }
                         </button>
                     </form>
+                }
+                if self.can_close_table() {
+                    <div class="pp-close-table">
+                        if self.close_confirm {
+                            <p role="alert">{"Close this table for good? Nobody is seated, so no chips are in play. It disappears from the club's games and cannot be reopened."}</p>
+                            <div class="pp-notice-actions">
+                                <button type="button" class="pp-btn danger" disabled={self.closing}
+                                    onclick={link.callback(|_| GameMsg::CloseTable)}>
+                                    { if self.closing { "Closing..." } else { "Close the table" } }
+                                </button>
+                                <button type="button" class="pp-btn subtle" disabled={self.closing}
+                                    onclick={link.callback(|_| GameMsg::AskClose(false))}>{"Keep it open"}</button>
+                            </div>
+                        } else {
+                            <p class="pp-note">{"As a club manager you can close this table while nobody is seated."}</p>
+                            <button type="button" class="pp-btn subtle pp-close-table-btn"
+                                onclick={link.callback(|_| GameMsg::AskClose(true))}>{"Close table"}</button>
+                        }
+                    </div>
                 }
             </div>
         }
@@ -476,7 +551,9 @@ impl GamePage {
             return (self.tournament_idle_text(), false);
         }
         if self.players.len() < 2 {
-            let text = if self.me().is_some() {
+            let text = if self.me().is_some() && self.club.is_some() {
+                "You are the only player here. Other members can sit down from the club's page; a hand starts when a second player sits down."
+            } else if self.me().is_some() {
                 "You are the only player here. Share the table ID to invite someone; a hand starts when a second player sits down."
             } else {
                 "Waiting for players to sit down."
@@ -648,7 +725,7 @@ impl GamePage {
                         { if self.rest_joining { "Sitting down..." } else { action } }
                     </button>
                 </div>
-                if config.is_private && self.sat_out.is_some() {
+                if config.is_private && self.club.is_none() && self.sat_out.is_some() {
                     <label for="pp-rebuy-password">{"Table password"}</label>
                     <input id="pp-rebuy-password" type="password" autocomplete="off" value={self.password.clone()}
                         oninput={link.callback(|e: InputEvent| GameMsg::SetPassword(input_value(&e)))} />

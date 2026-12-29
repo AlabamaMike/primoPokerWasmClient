@@ -41,7 +41,8 @@ use yew_router::prelude::*;
 use yew_router::scope_ext::RouterScopeExt;
 
 use super::{error_text, money, now, GameMsg, GamePage, Stage};
-use crate::services::api::{self, Auth};
+use crate::services::api;
+use crate::services::table_service;
 use crate::services::protocol::{PlayerDto, TableSnapshot, TourneyInfo};
 use crate::services::tournament_service::{self, Finish, Tournament, TournamentStatus};
 use crate::services::auth_service;
@@ -395,7 +396,7 @@ impl GamePage {
             let path = format!("/api/tables/{}?table={}", ctx.props().room_id, number);
             let link = ctx.link().clone();
             wasm_bindgen_futures::spawn_local(async move {
-                if let Ok(snapshot) = api::get::<TableSnapshot>(&path, Auth::None).await {
+                if let Ok(snapshot) = api::get::<TableSnapshot>(&path, table_service::read_auth()).await {
                     for player in &snapshot.players {
                         tournament_service::remember_name(&player.id, &player.username);
                     }
@@ -409,7 +410,8 @@ impl GamePage {
         let id = ctx.props().room_id.clone();
         let link = ctx.link().clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let result = tournament_service::fetch_tournament(&id).await;
+            // (With the token: a club's event is described to members only.)
+            let result = api::get::<Tournament>(&format!("/api/tournaments/{}", id), table_service::read_auth()).await;
             link.send_message(GameMsg::EventLoaded(result.map(Box::new).map_err(error_text)));
         });
     }
@@ -418,7 +420,7 @@ impl GamePage {
         let path = format!("/api/tables/{}?table={}", ctx.props().room_id, number);
         let link = ctx.link().clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let result = api::get::<TableSnapshot>(&path, Auth::None).await;
+            let result = api::get::<TableSnapshot>(&path, table_service::read_auth()).await;
             link.send_message(GameMsg::WatchLoaded(number, result.map(Box::new).map_err(error_text)));
         });
     }

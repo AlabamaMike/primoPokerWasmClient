@@ -111,7 +111,10 @@ fn friendly(action: &Action, message: String) -> (String, bool) {
         (Action::JoinWaitlist, "Waitlist unavailable") => {
             "The waiting list is not open right now: registration is paused, a place has just opened, or the waiting list is full."
         }
-        (_, "Only the creator can manage registration") => "Only the organiser can do that.",
+        (_, "Only the creator can manage registration") => "Only the organiser, or a manager of the club for a club event, can do that.",
+        (_, "Club membership required") => "Only active members of the club can do that. You are no longer one.",
+        (_, "Tournament closed") => "This club tournament has ended.",
+        (_, "Table not found") => "This tournament is no longer available to you. If it is a club event, you may no longer be a member of the club.",
         (Action::Register, text) if text.to_lowercase().contains("insufficient") => {
             "Your bankroll does not cover the buy-in."
         }
@@ -429,7 +432,10 @@ impl Component for TournamentPage {
                         <div class="rooms-empty" role="alert">
                             <h4>{"Tournament not found"}</h4>
                             <p>{"It may have been removed, or the link is incomplete."}</p>
+                            <p class="tournament-club-only">{"If this is a club event, only active members of that club can open it: the server does not show a club's games to anyone else. Check your clubs, or ask a club manager for an invitation."}</p>
                             <Link<AppRoute> to={AppRoute::Tournaments} classes="lobby-btn primary">{"See all tournaments"}</Link<AppRoute>>
+                            {" "}
+                            <Link<AppRoute> to={AppRoute::Clubs} classes="lobby-btn secondary tournament-to-clubs">{"My clubs"}</Link<AppRoute>>
                         </div>
                     } else if let Some(error) = &self.load_error {
                         <div class="lobby-notice error inline" role="alert">
@@ -445,6 +451,14 @@ impl Component for TournamentPage {
         let link = ctx.link();
         let my_id = self.my_id();
         let is_creator = t.is_creator(&my_id);
+        // The creator, and for a club event every manager of the club.
+        let can_manage = t.can_manage(&my_id);
+        let back = match &t.club_id {
+            Some(club_id) => html! {
+                <Link<AppRoute> to={AppRoute::Club { id: club_id.clone() }} classes="tournament-back club-back">{"‹ Back to the club"}</Link<AppRoute>>
+            },
+            None => back,
+        };
         let registered_me = t.registered_me || t.is_entrant(&my_id);
         let status_class = match t.status {
             TournamentStatus::Registering => "registering",
@@ -753,7 +767,7 @@ impl Component for TournamentPage {
         };
 
         // ------------------------------------------------------- organiser
-        let creator_panel = if is_creator && t.status == TournamentStatus::Registering {
+        let creator_panel = if can_manage && t.status == TournamentStatus::Registering {
             let start_reason = if t.is_scheduled() {
                 Some("A scheduled tournament starts by itself at its start time.".to_string())
             } else if t.registered < t.min_players.max(2) {
@@ -766,7 +780,9 @@ impl Component for TournamentPage {
             html! {
                 <section class="tournament-panel tournament-organiser" aria-label="Organiser controls">
                     <h3>{"Organiser controls"}</h3>
-                    if !registered_me {
+                    if !is_creator {
+                        <p class="lobby-hint tournament-club-manager-note">{"You manage this club, so you can run this event although another manager created it."}</p>
+                    } else if !registered_me {
                         <p class="lobby-hint">{"You created this tournament but are not registered to play in it."}</p>
                     }
                     <div class="tournament-control">
@@ -857,7 +873,7 @@ impl Component for TournamentPage {
         let shares: Vec<f64> = if t.prize_percentages.is_empty() { vec![100.0] } else { t.prize_percentages.clone() };
 
         // ------------------------------------------------------- entrants
-        let can_remove = is_creator && t.status == TournamentStatus::Registering;
+        let can_remove = can_manage && t.status == TournamentStatus::Registering;
         let remove_controls = |player_id: &String| {
             // The organiser leaves with Unregister, like anyone else.
             if !can_remove || *player_id == my_id {
@@ -902,8 +918,17 @@ impl Component for TournamentPage {
                         if before_play && t.is_full() { <span class="tournament-badge full">{"Full"}</span> }
                         if registered_me && !t.status.is_over() { <span class="tournament-badge mine">{"Registered"}</span> }
                         if is_creator { <span class="tournament-badge host">{"You are the organiser"}</span> }
+                        else if can_manage { <span class="tournament-badge host club-manager">{"You manage this club event"}</span> }
                     </div>
                 </header>
+
+                if let Some(club_id) = &t.club_id {
+                    <p class="tournament-club-label" role="note">
+                        <span class="tournament-badge club">{"Club event"}</span>
+                        {" Only active members of the club can see, register for or watch this tournament. It is not in the public list, and its link opens for members only. "}
+                        <Link<AppRoute> to={AppRoute::Club { id: club_id.clone() }} classes="tournament-club-link">{"Open the club"}</Link<AppRoute>>
+                    </p>
+                }
 
                 if let Some(error) = &self.load_error {
                     <div class="lobby-notice error inline" role="alert">

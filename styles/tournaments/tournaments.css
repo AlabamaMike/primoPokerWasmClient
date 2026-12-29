@@ -576,3 +576,28 @@
     text-decoration: underline;
     font-weight: 600;
 }
+
+/* ---------- club events ---------- */
+
+.tournaments-page .tournament-badge.club { color: #7dd3fc; border-color: rgba(125, 211, 252, 0.45); }
+
+.tournaments-page .tournament-club-label {
+    margin: 0;
+    padding: 0.7rem 0.9rem;
+    background: var(--lb-panel);
+    border: 1px solid rgba(125, 211, 252, 0.3);
+    border-radius: 10px;
+    color: var(--lb-muted);
+    font-size: 0.9rem;
+    line-height: 1.5;
+}
+
+.tournaments-page .tournament-club-link {
+    color: var(--lb-gold);
+    font-weight: 600;
+}
+
+.tournaments-page .tournament-club-only {
+    color: var(--lb-muted);
+    max-width: 38rem;
+}

@@ -149,8 +149,37 @@ assets/                    # logos and textures
   `primo-notify-reconnect` (each connect: re-read `/api/friends`),
   `primo-notify-social` (a friend item arrived or left the list) and
   `primo-inbox` (the module's own UI). Items link to `/lobby?panel=friends`,
+  `/clubs/:id`,
   `/game/:id` (after looking at the table again), `/tournaments/:id`,
   `/support/:id` and `/profile#account-security`.
+- **Clubs** (`services::club_service`, `components/clubs/`, `/clubs`,
+  `/clubs/:id`): private groups whose tables and tournaments only members
+  see. Every club call carries the bearer token. `GET /api/clubs` lists my
+  memberships with `state` `active`, `invited` or `pending`; `POST
+  /api/clubs` creates (name 3-50, description up to 500, ten owned at most,
+  409 beyond); `POST /api/clubs/join {code}` asks to join and a moderator
+  approves. `GET /api/clubs/:id/lobby` is one read for the whole page
+  (members with `isOnline`, standings, raw `tables` and `tournaments` for
+  `components::lobby::ClubGames`, and by role `requests`, `history` and
+  `joinCode`). It answers `404 CLUB_NOT_FOUND` to anyone who is not an
+  active member of an active club, so the page then asks the membership
+  list why and shows invited / waiting / suspended / not available, never
+  the lobby. All changes are `POST /api/clubs/:id/<action>` through
+  `club_service::act`: nothing is drawn before the club has been read again;
+  `409` re-reads first; `synchronized: false` is reported as saved while an
+  open game catches up; `403`, `404`, `429 CLUB_RATE_LIMIT` (30 a minute,
+  with the wait) and `429 CLUB_REPORT_LIMIT` (10 a day) get their own
+  wording (`club_service::failure_text`). Remove, ban, replacing the code,
+  transfer, leave and archive ask for confirmation. The join code is only
+  ever pasted into a field and sent in a request body; it is never read
+  from or written to a URL, storage or a log, is left out of `Debug`
+  output, and is masked on screen until a manager chooses "Show code".
+  Inbox kinds `club_invite`, `club_request`, `club_joined`,
+  `club_announcement`, `club_game` and `club_seat` (`ref` = club id) link to
+  `/clubs/<ref>`; when one arrives or is withdrawn the window event
+  `primo-club` (CustomEvent, detail `{clubId}`) makes an open club page or
+  club list read again. At phone widths the header's page links, with
+  "Clubs", sit in a "Menu" disclosure (`#nav-toggle`, `#nav-menu`).
 - **Password recovery** (`/forgot-password`, `/reset-password`): the same
   confirmation whatever the address; a reset takes the 48-character emailed
   code or recovery key and a password of 8-128 characters with upper case,

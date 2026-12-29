@@ -415,6 +415,9 @@ fn tournament_row(props: &RowProps) -> Html {
             <Link<AppRoute> to={AppRoute::Tournament { id: t.id.clone() }} classes="tournament-row-link">
                 <div class="tournament-row-main">
                     <span class="tournament-row-name">{&t.name}</span>
+                    if t.club_id.is_some() {
+                        <span class="tournament-badge club">{"Club event · members only"}</span>
+                    }
                     <span class="tournament-row-game">{format!("{} · {} · {}", t.game_name(), t.betting_name(), payout_summary(t))}</span>
                     if let Some(host) = t.creator_username.as_deref().filter(|name| !hosting && !name.is_empty()) {
                         <span class="tournament-row-host">{format!("Hosted by {}", host)}</span>
