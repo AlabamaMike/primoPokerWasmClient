@@ -314,7 +314,7 @@ impl GamePage {
                     }
                     <form class="pp-buy-in" onsubmit={on_submit}>
                         <label for="pp-buy-in-field">
-                            {format!("Buy-in ({} to {})", money(config.min_buy_in), money(config.max_buy_in))}
+                            {format!("Buy-in ({} to {} chips)", money(config.min_buy_in), money(config.max_buy_in))}
                         </label>
                         <input id="pp-buy-in-field" type="number" inputmode="numeric" step="1"
                             min={config.min_buy_in.to_string()} max={config.max_buy_in.to_string()}
@@ -382,7 +382,7 @@ impl GamePage {
                     <h2 id="pp-leave-title">{"Leave in the middle of a hand?"}</h2>
                     <p id="pp-leave-text">
                         { if my_stake > 0 {
-                            format!("You will fold this hand and give up the {} you have put into the pot.", money(my_stake))
+                            format!("You will fold this hand and give up the {} chips you have put into the pot.", money(my_stake))
                         } else {
                             "You will fold this hand.".to_string()
                         } }
@@ -715,7 +715,7 @@ impl GamePage {
         });
         html! {
             <form class="pp-rebuy" onsubmit={on_submit}>
-                <label for="pp-rebuy-field">{format!("{} ({} to {})", title, money(config.min_buy_in), money(config.max_buy_in))}</label>
+                <label for="pp-rebuy-field">{format!("{} ({} to {} chips)", title, money(config.min_buy_in), money(config.max_buy_in))}</label>
                 <div class="pp-row">
                     <input id="pp-rebuy-field" type="number" inputmode="numeric" step="1"
                         min={config.min_buy_in.to_string()} max={config.max_buy_in.to_string()}
@@ -787,7 +787,7 @@ impl GamePage {
             });
             let on_input = link.callback(|e: InputEvent| GameMsg::SetBet(input_value(&e)));
             let slider_value = total.unwrap_or(min).clamp(min, max);
-            let field_label = if opening { "Bet amount" } else { "Raise to (your total bet this round)" };
+            let field_label = if opening { "Bet amount in chips" } else { "Raise to, in chips (your total bet this round)" };
             html! {
                 <form class="pp-wager" onsubmit={on_submit}>
                     <div class="pp-row pp-quick" role="group" aria-label="Bet sizes">
@@ -808,7 +808,6 @@ impl GamePage {
                             min={min.to_string()} max={max.to_string()} step="1"
                             value={slider_value.to_string()} oninput={on_input.clone()} />
                         <span class="pp-money-field">
-                            <span aria-hidden="true">{"$"}</span>
                             <input type="number" inputmode="numeric" class="pp-bet-input" aria-label={field_label}
                                 aria-invalid={valid.is_none().to_string()} disabled={!ready}
                                 min={min.to_string()} max={max.to_string()} step="1"
@@ -828,7 +827,7 @@ impl GamePage {
                     } else if pot_limit && !all_in && valid == Some(max) {
                         <p class="pp-note">{format!("Pot limit: {} is the most you can make it", money(max))}</p>
                     } else if !opening {
-                        <p class="pp-note">{format!("Adds {} to the {} in front of you", money(valid.unwrap_or(min) - my_bet), money(my_bet))}</p>
+                        <p class="pp-note">{format!("Adds {} chips to the {} in front of you", money(valid.unwrap_or(min) - my_bet), money(my_bet))}</p>
                     }
                     <button type="submit" class="pp-action raise" disabled={!ready || valid.is_none()}>
                         {label}<kbd aria-hidden="true">{"R"}</kbd>
@@ -879,13 +878,13 @@ impl GamePage {
                 if to_call > 0 && !can_call {
                     <p class="pp-note warn">
                         {format!(
-                            "The call is {} and you have {}. This server does not accept an all-in call for less, so the only action it will take from you is a fold.",
+                            "The call is {} chips and you have {}. This server does not accept an all-in call for less, so the only action it will take from you is a fold.",
                             money(to_call), money(me.chips)
                         )}
                     </p>
                 } else if all_in_call {
                     <p class="pp-note">{format!(
-                        "The bet is {} more and you have {}: calling puts you all in for what you have.",
+                        "The bet is {} chips more and you have {}: calling puts you all in for what you have.",
                         money(to_call), money(me.chips)
                     )}</p>
                 } else if wager.is_none() && to_call == 0 && me.chips <= 0 {
@@ -915,13 +914,13 @@ impl GamePage {
             let (status, note, title, action) = match sat_out.why {
                 Away::SatOut { cashed_out: true } => (
                     "You are sitting out and watching the table.",
-                    format!("Your {} went back to your wallet and your seat is free for others. Sitting down again is a new buy-in.", money(sat_out.chips)),
+                    format!("Your {} chips went back to your wallet and your seat is free for others. Sitting down again is a new buy-in.", money(sat_out.chips)),
                     "Buy-in",
                     "Sit back down",
                 ),
                 Away::SatOut { cashed_out: false } => (
                     "You are sitting out and watching the table.",
-                    format!("You stood up with {}. Your seat is free for others until you sit down again.", money(sat_out.chips)),
+                    format!("You stood up with {} chips. Your seat is free for others until you sit down again.", money(sat_out.chips)),
                     "Buy-in",
                     "Sit back down",
                 ),

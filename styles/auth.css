@@ -697,3 +697,11 @@
     object-fit: cover;
     display: block;
 }
+
+/* The unit beside the big bankroll figure. */
+.bankroll-unit {
+    font-size: 0.45em;
+    font-weight: 600;
+    color: #cbd5e1;
+    letter-spacing: 0;
+}

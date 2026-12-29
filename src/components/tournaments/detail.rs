@@ -700,7 +700,7 @@ impl Component for TournamentPage {
                                 <button type="button" class="lobby-btn primary tournament-register" disabled={busy || short} onclick={act(Action::Register)}>
                                     { if doing(&Action::Register) { "Registering…".to_string() }
                                       else if short { "Not enough chips".to_string() }
-                                      else { format!("Register for {}", chips(t.buy_in)) } }
+                                      else { format!("Register for {} chips", chips(t.buy_in)) } }
                                 </button>
                             </div>
                         </>
@@ -801,7 +801,7 @@ impl Component for TournamentPage {
                             <p class="lobby-hint">{"The server has not published the standings."}</p>
                         } else {
                             <table class="tournament-standings">
-                                <thead><tr><th scope="col">{"Place"}</th><th scope="col">{"Player"}</th><th scope="col" class="num">{"Prize"}</th></tr></thead>
+                                <thead><tr><th scope="col">{"Place"}</th><th scope="col">{"Player"}</th><th scope="col" class="num">{"Prize (chips)"}</th></tr></thead>
                                 <tbody>
                                     { for finishes.iter().map(|finish| html! {
                                         <tr class={classes!((finish.player_id == my_id).then_some("mine"), (finish.place == 1).then_some("winner"))}>
@@ -1105,14 +1105,14 @@ impl Component for TournamentPage {
                         </section>
 
                         <section class="tournament-panel" aria-label="Prizes">
-                            <h3>{format!("Prizes · pool {}", chips(t.prize_pool))}</h3>
+                            <h3>{format!("Prizes · pool {} chips", chips(t.prize_pool))}</h3>
                             <table class="tournament-standings prizes">
                                 <thead>
                                     <tr>
                                         <th scope="col">{"Place"}</th>
                                         <th scope="col" class="num">{"Share"}</th>
-                                        <th scope="col" class="num">{ if before_play { "Now" } else { "Chips" } }</th>
-                                        if before_play { <th scope="col" class="num">{"If full"}</th> }
+                                        <th scope="col" class="num">{ if before_play { "Now (chips)" } else { "Chips" } }</th>
+                                        if before_play { <th scope="col" class="num">{"If full (chips)"}</th> }
                                     </tr>
                                 </thead>
                                 <tbody>

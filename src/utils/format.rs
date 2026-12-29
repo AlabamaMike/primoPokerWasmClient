@@ -17,12 +17,12 @@ pub fn chips(amount: i64) -> String {
     }
 }
 
-/// Bankroll as shown in the header and profile, e.g. `"$10,000"`.
+/// Bankroll as shown in the header and profile, e.g. `"10,000"`.
 pub fn money(amount: i64) -> String {
     if amount < 0 {
-        format!("-${}", chips(-amount))
+        format!("-{}", chips(-amount))
     } else {
-        format!("${}", chips(amount))
+        chips(amount)
     }
 }
 
@@ -121,8 +121,8 @@ mod tests {
         assert_eq!(chips(1000), "1,000");
         assert_eq!(chips(1234567), "1,234,567");
         assert_eq!(chips(-45000), "-45,000");
-        assert_eq!(money(10000), "$10,000");
-        assert_eq!(money(-250), "-$250");
+        assert_eq!(money(10000), "10,000");
+        assert_eq!(money(-250), "-250");
     }
 
     #[test]
