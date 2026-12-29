@@ -90,6 +90,7 @@ fn open_target(target: &Target, navigator: &Navigator) {
         Target::Tournament(id) => navigator.push(&AppRoute::Tournament { id: id.clone() }),
         Target::Case(id) => navigator.push(&AppRoute::SupportCase { id: id.clone() }),
         Target::Security => go_to("/profile#account-security", navigator, AppRoute::Profile),
+        Target::Club(id) => navigator.push(&AppRoute::Club { id: id.clone() }),
         Target::None => {}
     }
 }
@@ -375,7 +376,7 @@ pub fn notifications_page() -> Html {
                 <p class="nt-empty">{"Loading…"}</p>
             } else if inbox.items.is_empty() {
                 <p class="nt-empty" id="nt-empty">
-                    {"Nothing here yet. Friend requests, table invitations, tournament reminders and results, support updates and announcements are listed here for 30 days."}
+                    {"Nothing here yet. Friend requests, table and club invitations, club news, tournament reminders and results, support updates and announcements are listed here for 30 days."}
                 </p>
             } else {
                 <ul class="nt-list" id="nt-list">
@@ -401,12 +402,12 @@ pub fn notifications_page() -> Html {
 // ---------------------------------------------------------------------------
 
 const CATEGORIES: [(&str, &str); 6] = [
-    ("social", "Friend requests and their answers"),
+    ("social", "Friend requests and their answers; club invitations, requests to join and approvals"),
     ("presence", "Friends coming online and going offline (shown in the lobby)"),
-    ("tables", "Table invitations and seats opening at tables I watch"),
-    ("tournaments", "Tournament reminders and results"),
+    ("tables", "Table invitations, seats opening at tables I watch, new club tables"),
+    ("tournaments", "Tournament reminders and results, new club tournaments"),
     ("support", "Updates to my support cases"),
-    ("announcements", "Announcements and service notices"),
+    ("announcements", "Announcements and service notices, including announcements from my clubs"),
 ];
 
 fn category(in_app: &InApp, key: &str) -> bool {

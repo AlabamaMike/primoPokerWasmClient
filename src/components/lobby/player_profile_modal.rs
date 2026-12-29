@@ -360,6 +360,9 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
                             }) }
                         </ul>
                     }
+                    if !matches!(player.relation, Relation::Me | Relation::Blocked) {
+                        <super::club_invite::ClubInvite player_id={player.id.clone()} username={player.username.clone()} />
+                    }
                 </div>
 
                 <footer class="lobby-dialog-foot">

@@ -139,12 +139,21 @@ fn says_not_found(message: &str) -> bool {
 /// answers 404 "Table not found"; the old one answered with a placeholder table
 /// carrying a different id.
 pub async fn fetch_table(table_id: &str) -> Result<Option<LobbyTable>, PokerError> {
-    let state: TableState =
-        match api::get(&format!("/api/tables/{}", table_id), Auth::None).await {
-            Ok(state) => state,
-            Err(PokerError::GameError(message)) if says_not_found(&message) => return Ok(None),
-            Err(error) => return Err(error),
-        };
+    // Sent with the token when there is one: a club table answers its members
+    // only, and says so with `clubId`, which is how the lobby tells it from a
+    // table that is gone.
+    let auth = if api::access_token().is_some() { Auth::Bearer } else { Auth::None };
+    let raw: Value = match api::get(&format!("/api/tables/{}", table_id), auth).await {
+        Ok(raw) => raw,
+        Err(PokerError::GameError(message)) if says_not_found(&message) => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    if raw.get("clubId").and_then(Value::as_str).is_some_and(|club| !club.is_empty()) {
+        // Club games live on their club's page, never in this lobby.
+        note_club_table(table_id);
+        return Ok(None);
+    }
+    let state: TableState = serde_json::from_value(raw)?;
     let config = match state.config {
         Some(config) if config.id.is_empty() || config.id == table_id => config,
         _ => return Ok(None),
@@ -306,7 +315,18 @@ async fn fetch_listing() -> Result<Option<Vec<LobbyTable>>, PokerError> {
             .or_else(|| listing.get("tables").and_then(Value::as_array))
             .cloned()
             .unwrap_or_default();
-        for table in entries.iter().filter_map(table_from_listing) {
+        // Club games are never listed publicly; should a row carry `clubId`
+        // all the same, it stays out of the lobby.
+        let public = entries.iter().filter(|entry| {
+            let club = entry.get("clubId").and_then(Value::as_str).is_some_and(|club| !club.is_empty());
+            if club {
+                if let Some(id) = entry.get("id").or_else(|| entry.get("tableId")).and_then(Value::as_str) {
+                    note_club_table(id);
+                }
+            }
+            !club
+        });
+        for table in public.filter_map(table_from_listing) {
             // The listing's order shifts between requests; skip repeats.
             if !tables.iter().any(|known| known.room.id == table.room.id) {
                 tables.push(table);
@@ -400,7 +420,11 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
             }
             Ok(None) => {
                 answered = true;
-                if !is_listed {
+                if is_club_table(id) {
+                    // A club table this browser remembered (opened from the
+                    // club): not a lobby table and not a missing one.
+                    table_service::forget_table(id);
+                } else if !is_listed {
                     stale.push(StaleTable {
                         id: id.clone(),
                         gone: true,
@@ -487,9 +511,30 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
     })
 }
 
+thread_local! {
+    /// Ids of tables known to belong to a club (see `fetch_table`).
+    static CLUB_TABLES: std::cell::RefCell<std::collections::HashSet<String>> =
+        std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// Record that a table belongs to a club, so the public lobby leaves it out.
+pub fn note_club_table(table_id: &str) {
+    CLUB_TABLES.with(|tables| tables.borrow_mut().insert(table_id.to_string()));
+}
+
+pub fn is_club_table(table_id: &str) -> bool {
+    CLUB_TABLES.with(|tables| tables.borrow().contains(table_id))
+}
+
 /// Create a table (`POST /api/tables`) with the chosen betting structure
-/// (`no_limit` or `pot_limit`) and remember it in this browser.
-pub async fn create_table(config: &RoomConfig, betting: &str) -> Result<GameRoom, PokerError> {
+/// (`no_limit` or `pot_limit`). A public or password table is remembered in
+/// this browser; with `club_id` it becomes a club table instead: members
+/// only, no password (the server refuses one), reached from the club's page.
+pub async fn create_table(
+    config: &RoomConfig,
+    betting: &str,
+    club_id: Option<&str>,
+) -> Result<GameRoom, PokerError> {
     let mut body = json!({
         "name": config.name.trim(),
         "gameType": game_type_to_wire(&config.game_type),
@@ -504,8 +549,17 @@ pub async fn create_table(config: &RoomConfig, betting: &str) -> Result<GameRoom
         "timeBank": 30,
         "isPrivate": config.is_private,
     });
-    if let Some(password) = config.password.as_ref().filter(|password| !password.is_empty()) {
-        body["password"] = json!(password);
+    match club_id {
+        Some(club_id) => {
+            // The server sets private visibility itself.
+            body.as_object_mut().map(|body| body.remove("isPrivate"));
+            body["clubId"] = json!(club_id);
+        }
+        None => {
+            if let Some(password) = config.password.as_ref().filter(|password| !password.is_empty()) {
+                body["password"] = json!(password);
+            }
+        }
     }
     let created: Value = api::post("/api/tables", &body, Auth::Bearer).await?;
     let table_id = created
@@ -513,7 +567,11 @@ pub async fn create_table(config: &RoomConfig, betting: &str) -> Result<GameRoom
         .and_then(Value::as_str)
         .ok_or_else(|| PokerError::GameError("The server did not return a table id".to_string()))?
         .to_string();
-    table_service::remember_table(&table_id);
+    if club_id.is_some() {
+        note_club_table(&table_id);
+    } else {
+        table_service::remember_table(&table_id);
+    }
     BETTING.with(|cache| cache.borrow_mut().insert(table_id.clone(), betting.to_string()));
     Ok(GameRoom {
         id: table_id,
@@ -529,6 +587,37 @@ pub async fn create_table(config: &RoomConfig, betting: &str) -> Result<GameRoom
         is_active: false,
         created_at: chrono::Utc::now(),
     })
+}
+
+/// The text for a refused `POST /api/tables/{id}/close`.
+fn close_refusal(message: &str) -> String {
+    let lower = message.to_lowercase();
+    if lower.contains("empty cash table") {
+        "Someone is seated or a hand is being settled: a table can be closed once everyone has left.".to_string()
+    } else if lower.contains("manager required") {
+        "Only a manager or the owner of the club can close its tables.".to_string()
+    } else if says_not_found(message) {
+        "It is already closed, or you are no longer a member of the club.".to_string()
+    } else {
+        message.to_string()
+    }
+}
+
+/// Close an empty club cash table (`POST /api/tables/{id}/close`, managers
+/// and owners of the club). 409 while anyone is seated, 403 for other
+/// members, 404 once closed and for everyone outside the club.
+pub async fn close_club_table(table_id: &str) -> Result<(), String> {
+    match api::post::<Value, Value>(&format!("/api/tables/{}/close", table_id), &json!({}), Auth::Bearer).await {
+        Ok(_) => {
+            table_service::forget_table(table_id);
+            Ok(())
+        }
+        Err(error) => {
+            let reason = error_text(error);
+            note_rate_limit(&reason);
+            Err(close_refusal(&reason))
+        }
+    }
 }
 
 /// `no_limit` -> `No-limit`.
@@ -1881,6 +1970,14 @@ pub fn page_hidden() -> bool {
 #[cfg(test)]
 mod release_5a1_tests {
     use super::*;
+
+    #[test]
+    fn close_refusals_are_explained() {
+        assert!(close_refusal("Close an empty cash table only").contains("once everyone has left"));
+        assert!(close_refusal("Club manager required").contains("manager or the owner"));
+        assert!(close_refusal("Table not found").contains("already closed"));
+        assert_eq!(close_refusal("Close failed"), "Close failed");
+    }
 
     #[test]
     fn friend_refusals_are_read_from_the_code() {

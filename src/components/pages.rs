@@ -272,6 +272,22 @@ pub fn help_page() -> Html {
             </section>
 
             <section>
+                <h2 id="clubs">{"Clubs"}</h2>
+                <ul>
+                    <li>{"A club is a private group with its own tables and tournaments. Only its members can see or join those games, and nothing about a club is shown to anyone else. Open Clubs from the menu to see yours."}</li>
+                    <li>{"Anyone can create a club (name of 3 to 50 characters, optional description up to 500) and becomes its owner. You can own up to 10 clubs at a time."}</li>
+                    <li>{"There are two ways in. A moderator can invite you: the invitation appears under Clubs and in your notifications, and you become a member when you accept. Or someone gives you the club's join code: paste it under Clubs to ask to join, and a moderator of the club approves or rejects the request. A code alone never makes you a member. You can withdraw a request or decline an invitation."}</li>
+                    <li>{"Roles: members play, can leave, and can report the club to Primo Poker staff (the report is private; up to 10 in 24 hours). Moderators also invite, approve and reject requests, remove and ban members, lift bans and see the club's history (the latest 100 actions). Managers also create and close the club's games, change its name and description, see and replace the join code, and send announcements to all members. The owner also assigns roles, can hand the club to another member (the former owner becomes a manager) and can archive it."}</li>
+                    <li>{"The join code is shown only to managers and the owner, hidden until they choose to show it. Replacing it makes the old code useless at once. Treat it like a password: send it privately."}</li>
+                    <li>{"Leaving, being removed or being banned ends your access to the club's games at once. Chips you have at one of its cash tables return to your bankroll through the normal settlement, and entries to events that have not started are released. A banned player cannot ask to join or be invited until a moderator lifts the ban."}</li>
+                    <li>{"The owner cannot leave without first making another member the owner. Archiving a club is permanent and is refused while any of its games is still open."}</li>
+                    <li>{"Club standings count only that club's games: cash hands played and won, the cash result, tournaments played and won, prizes, and the tournament result (prizes minus buy-ins). Net chips is the cash result plus the tournament result. Club games do not count towards the public rankings."}</li>
+                    <li>{"Staff can suspend a club. Its games are then closed and its page is unavailable to everyone until staff restore it."}</li>
+                    <li>{"Club changes are limited to 30 a minute per player. If a change is refused because the club changed in the meantime, the page is read again and you can retry."}</li>
+                </ul>
+            </section>
+
+            <section>
                 <h2>{"Hand history and statistics"}</h2>
                 <ul>
                     <li>{"\"Hands\" at the top of the page lists every completed hand you were dealt in over the last 90 days, newest first, with your result. Open a hand to see the board, the betting round by round, the pots and the hands shown at showdown. Cards that were never shown are not recorded."}</li>
@@ -305,7 +321,7 @@ pub fn help_page() -> Html {
             <section>
                 <h2 id="notifications">{"Notifications"}</h2>
                 <ul>
-                    <li>{"The bell at the top lists what happened while you were looking elsewhere: friend requests and their answers, table invitations, a seat opening at a table you asked to watch, tournament reminders and results, support updates, announcements and security alerts. The number is how many you have not read. Items are kept for 30 days."}</li>
+                    <li>{"The bell at the top lists what happened while you were looking elsewhere: friend requests and their answers, table invitations, a seat opening at a table you asked to watch, club invitations, requests, announcements and new club games, tournament reminders and results, support updates, announcements and security alerts. The number is how many you have not read. Items are kept for 30 days."}</li>
                     <li>{"New items also pop up briefly in a corner while you are signed in. They never take the keyboard, can be closed with the cross, and are held back while it is your turn to act at a table. Everything that pops up is also in the list."}</li>
                     <li>{"An invitation or an open seat is not a reservation. The table is looked at again when you follow the item: if it has closed or filled up in the meantime you are told so, and no chips are held for you."}</li>
                     <li>{"Marking an item read, or everything read, applies to all your tabs and devices at once."}</li>

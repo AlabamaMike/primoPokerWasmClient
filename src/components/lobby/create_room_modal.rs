@@ -58,6 +58,9 @@ pub struct CreateRoomModalProps {
     /// (current backend); the old one does neither.
     #[prop_or_default]
     pub public_listing: bool,
+    /// Create the table in this club (id, name): members only, no password.
+    #[prop_or_default]
+    pub club: Option<(String, String)>,
     pub on_close: Callback<()>,
     /// The created table and, for a private table, its password.
     pub on_created: Callback<(GameRoom, Option<String>)>,
@@ -357,8 +360,9 @@ impl Component for CreateRoomModal {
                 self.creating = true;
                 let betting = self.betting;
                 let link = ctx.link().clone();
+                let club_id = ctx.props().club.as_ref().map(|(id, _)| id.clone());
                 wasm_bindgen_futures::spawn_local(async move {
-                    match lobby_data::create_table(&config, betting).await {
+                    match lobby_data::create_table(&config, betting, club_id.as_deref()).await {
                         Ok(room) => link.send_message(CreateRoomMsg::Created(room)),
                         Err(error) => link.send_message(CreateRoomMsg::Failed(error_text(error))),
                     }
@@ -373,7 +377,9 @@ impl Component for CreateRoomModal {
             }
             CreateRoomMsg::Failed(error) => {
                 self.creating = false;
-                self.server_error = Some(error);
+                self.server_error = Some(
+                    crate::services::tournament_service::club_hosting_refusal(&error).unwrap_or(error),
+                );
                 true
             }
             CreateRoomMsg::Close => {
@@ -489,8 +495,13 @@ impl Component for CreateRoomModal {
                     <span class="focus-sentinel" tabindex="0" aria-hidden="true" onfocus={wrap_to(&self.submit_button)}></span>
                     <header class="lobby-dialog-head">
                         <div>
-                            <h3 id="create-room-title">{"Create a table"}</h3>
-                            <p class="lobby-dialog-sub">{"Cash game. You can share the table's invite link once it exists."}</p>
+                            if let Some((_, club_name)) = &ctx.props().club {
+                                <h3 id="create-room-title">{"New club table"}</h3>
+                                <p class="lobby-dialog-sub">{format!("Cash game for members of {}.", club_name)}</p>
+                            } else {
+                                <h3 id="create-room-title">{"Create a table"}</h3>
+                                <p class="lobby-dialog-sub">{"Cash game. You can share the table's invite link once it exists."}</p>
+                            }
                         </div>
                         <button ref={self.close_button.clone()} type="button" class="lobby-dialog-close" aria-label="Close" disabled={busy} onclick={close.clone()}>{"×"}</button>
                     </header>
@@ -620,6 +631,14 @@ impl Component for CreateRoomModal {
                             />
                         </div>
 
+                        if let Some((_, club_name)) = &ctx.props().club {
+                            <fieldset class="lobby-fieldset club-privacy">
+                                <legend>{"Who can play"}</legend>
+                                <p class="lobby-hint">
+                                    {format!("Only active members of {} can see, watch or sit at this table. It has no password and never appears in the public list. A club can have up to {} open tables and tournaments.", club_name, crate::services::tournament_service::CLUB_MAX_OPEN_ROOMS)}
+                                </p>
+                            </fieldset>
+                        } else {
                         <fieldset class="lobby-fieldset" disabled={busy}>
                             <legend>{"Privacy"}</legend>
                             <label class="filter-check">
@@ -655,6 +674,7 @@ impl Component for CreateRoomModal {
                                 </p>
                             }
                         </fieldset>
+                        }
                     </div>
 
                     <footer class="lobby-dialog-foot">

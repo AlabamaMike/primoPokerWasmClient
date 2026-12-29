@@ -988,3 +988,10 @@
 @media (max-width: 640px) {
     :root:has(.pp-game-page.acting) { --pp-action-bar-clearance: 17.5rem; }
 }
+
+/* Private club games */
+.pp-game-page a.pp-club-label { padding: 0 0.45rem; color: #e0e7ff; background: rgba(99, 102, 241, 0.35); border: 1px solid rgba(165, 180, 252, 0.6); border-radius: 4px; font-weight: 600; text-decoration: none; overflow-wrap: anywhere; }
+.pp-game-page a.pp-club-label:hover,
+.pp-game-page a.pp-club-label:focus-visible { background: rgba(99, 102, 241, 0.55); text-decoration: underline; }
+.pp-game-page .pp-close-table { margin-top: 1rem; padding-top: 0.8rem; border-top: 1px solid rgba(148, 163, 184, 0.25); }
+.pp-game-page .pp-close-table .pp-note { margin: 0 0 0.5rem; }

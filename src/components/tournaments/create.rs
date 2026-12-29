@@ -24,6 +24,9 @@ const NAME_MAX_CHARS: usize = 50;
 pub struct CreateTournamentProps {
     /// The player's bankroll, when the wallet could be read.
     pub bankroll: Option<i64>,
+    /// Host the event in this club (id, name): members only.
+    #[prop_or_default]
+    pub club: Option<(String, String)>,
     pub on_close: Callback<()>,
     /// The created event (the dialog has finished with it).
     pub on_created: Callback<Tournament>,
@@ -292,6 +295,7 @@ impl CreateTournamentModal {
             } else {
                 None
             },
+            club_id: None,
         })
     }
 }
@@ -386,9 +390,10 @@ impl Component for CreateTournamentModal {
                 if self.invalid_count() > 0 {
                     return true;
                 }
-                let Some(settings) = self.settings() else {
+                let Some(mut settings) = self.settings() else {
                     return true;
                 };
+                settings.club_id = ctx.props().club.as_ref().map(|(id, _)| id.clone());
                 self.busy = true;
                 let link = ctx.link().clone();
                 wasm_bindgen_futures::spawn_local(async move {
@@ -435,7 +440,7 @@ impl Component for CreateTournamentModal {
                 self.server_error = Some(if error.contains("Invalid tournament settings") {
                     "The server did not accept these settings. Check the values and try again.".to_string()
                 } else {
-                    error
+                    tournaments::club_hosting_refusal(&error).unwrap_or(error)
                 });
                 true
             }
@@ -571,8 +576,13 @@ impl Component for CreateTournamentModal {
                     <span class="focus-sentinel" tabindex="0" aria-hidden="true" onfocus={wrap_to(&self.submit_button)}></span>
                     <header class="lobby-dialog-head">
                         <div>
-                            <h3 id="create-tournament-title">{"Create a tournament"}</h3>
-                            <p class="lobby-dialog-sub">{"One buy-in each, no rebuys or late entry. Play continues until one player has all the chips."}</p>
+                            if let Some((_, club_name)) = &ctx.props().club {
+                                <h3 id="create-tournament-title">{"New club tournament"}</h3>
+                                <p class="lobby-dialog-sub">{format!("For active members of {} only: it is not in the public tournament list. One buy-in each, no rebuys or late entry.", club_name)}</p>
+                            } else {
+                                <h3 id="create-tournament-title">{"Create a tournament"}</h3>
+                                <p class="lobby-dialog-sub">{"One buy-in each, no rebuys or late entry. Play continues until one player has all the chips."}</p>
+                            }
                         </div>
                         <button ref={self.close_button.clone()} type="button" class="lobby-dialog-close" aria-label="Close" disabled={busy} onclick={close.clone()}>{"×"}</button>
                     </header>

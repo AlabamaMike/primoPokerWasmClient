@@ -18,6 +18,24 @@ pub fn header(props: &HeaderProps) -> Html {
     let navigator = use_navigator();
     let route = use_route::<AppRoute>();
     let signing_out = use_state(|| false);
+    // Phone widths: the page links sit in a menu that opens from the bar.
+    let menu_open = use_state(|| false);
+    {
+        let menu_open = menu_open.clone();
+        use_effect_with(route.clone(), move |_| menu_open.set(false));
+    }
+    let on_menu = {
+        let menu_open = menu_open.clone();
+        Callback::from(move |_: MouseEvent| menu_open.set(!*menu_open))
+    };
+    let on_menu_key = {
+        let menu_open = menu_open.clone();
+        Callback::from(move |event: KeyboardEvent| {
+            if event.key() == "Escape" {
+                menu_open.set(false);
+            }
+        })
+    };
 
     let on_logout = {
         let signing_out = signing_out.clone();
@@ -41,7 +59,8 @@ pub fn header(props: &HeaderProps) -> Html {
 
     let nav_link = |to: AppRoute, label: &str| {
         let current = route.as_ref() == Some(&to)
-            || (to == AppRoute::Tournaments && matches!(route, Some(AppRoute::Tournament { .. })));
+            || (to == AppRoute::Tournaments && matches!(route, Some(AppRoute::Tournament { .. })))
+            || (to == AppRoute::Clubs && matches!(route, Some(AppRoute::Club { .. })));
         html! {
             <Link<AppRoute> to={to} classes={classes!("nav-link", current.then_some("active"))}>
                 {label.to_string()}
@@ -57,13 +76,27 @@ pub fn header(props: &HeaderProps) -> Html {
                     <span class="brand-name">{"Primo Poker"}</span>
                 </Link<AppRoute>>
 
-                <div class="nav-links">
+                <div class="nav-links" onkeydown={on_menu_key}>
                     if let Some(user) = &props.user {
-                        {nav_link(AppRoute::Lobby, "Lobby")}
-                        {nav_link(AppRoute::Tournaments, "Tournaments")}
-                        {nav_link(AppRoute::Hands, "Hands")}
-                        {nav_link(AppRoute::Support, "Support")}
-                        {nav_link(AppRoute::Profile, "Profile")}
+                        <button
+                            type="button"
+                            class="nav-toggle"
+                            id="nav-toggle"
+                            aria-expanded={if *menu_open { "true" } else { "false" }}
+                            aria-controls="nav-menu"
+                            onclick={on_menu}
+                        >
+                            <span class="nav-toggle-bars" aria-hidden="true"></span>
+                            {"Menu"}
+                        </button>
+                        <div class={classes!("nav-menu", menu_open.then_some("open"))} id="nav-menu">
+                            {nav_link(AppRoute::Lobby, "Lobby")}
+                            {nav_link(AppRoute::Tournaments, "Tournaments")}
+                            {nav_link(AppRoute::Clubs, "Clubs")}
+                            {nav_link(AppRoute::Hands, "Hands")}
+                            {nav_link(AppRoute::Support, "Support")}
+                            {nav_link(AppRoute::Profile, "Profile")}
+                        </div>
                         <crate::components::notifications::Bell />
                         <div class="header-user">
                             <Link<AppRoute> to={AppRoute::Profile} classes="header-user-name">

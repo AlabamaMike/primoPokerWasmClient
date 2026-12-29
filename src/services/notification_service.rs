@@ -16,6 +16,8 @@
 //   `primo-presence`          CustomEvent, detail `{playerId, online}`
 //   `primo-notify-reconnect`  each time the socket (re)connects
 //   `primo-notify-social`     a friend_* item arrived or went away
+//   `primo-club`              CustomEvent, detail `{clubId}`: a club_* item for
+//                             that club arrived or went away
 //   `primo-inbox`             the inbox, toasts or link state changed
 use std::cell::RefCell;
 
@@ -40,6 +42,9 @@ pub const PRESENCE_EVENT: &str = "primo-presence";
 pub const RECONNECT_EVENT: &str = "primo-notify-reconnect";
 /// A friend request, acceptance or refusal arrived, or one left the list.
 pub const SOCIAL_EVENT: &str = "primo-notify-social";
+/// Fired on `window` (CustomEvent, detail `{clubId}`) when a `club_*` item
+/// arrives or goes away: that club changed and should be read again.
+pub const CLUB_EVENT: &str = "primo-club";
 /// Inbox, toasts or connection state changed (for this module's own UI).
 pub const INBOX_EVENT: &str = "primo-inbox";
 
@@ -164,7 +169,15 @@ pub enum Target {
     Case(String),
     /// Account security on the profile.
     Security,
+    /// A private club's page (`ref` of every `club_*` item).
+    Club(String),
     None,
+}
+
+/// `club_invite`, `club_request`, `club_joined`, `club_announcement`,
+/// `club_game`, `club_seat`, and any club kind added later.
+pub fn is_club(kind: &str) -> bool {
+    kind.starts_with("club_")
 }
 
 pub fn is_social(kind: &str) -> bool {
@@ -179,6 +192,9 @@ pub fn target(item: &Notification) -> Target {
         "tournament" | "tournament_result" => reference().map_or(Target::None, Target::Tournament),
         "support" => reference().map_or(Target::None, Target::Case),
         "security" => Target::Security,
+        // Also for a club game or seat: the club's lobby is read afresh
+        // there, and says whether the game is still open.
+        kind if is_club(kind) => reference().map_or(Target::None, Target::Club),
         _ => Target::None,
     }
 }
@@ -190,6 +206,7 @@ pub fn action_label(target: &Target) -> &'static str {
         Target::Tournament(_) => "Open the tournament",
         Target::Case(_) => "Open the case",
         Target::Security => "Review account security",
+        Target::Club(_) => "Open the club",
         Target::None => "",
     }
 }
@@ -217,12 +234,25 @@ fn grouped(amount: i64) -> String {
     out
 }
 
+/// `detail.startsAt` (ISO text or Unix milliseconds) as "5 Mar 2027, 14:30 UTC".
+fn starts_text(detail: &Value) -> Option<String> {
+    let rfc = match detail.get("startsAt")? {
+        Value::String(text) if !text.trim().is_empty() => text.trim().to_string(),
+        Value::Number(number) => chrono::DateTime::<chrono::Utc>::from_timestamp_millis(number.as_f64()? as i64)?
+            .to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
+        _ => return None,
+    };
+    Some(crate::utils::format::timestamp(&rfc))
+}
+
 /// The item as one plain sentence, from its kind, username and detail.
 pub fn describe(item: &Notification) -> String {
     let who = item.username.as_deref().map(str::trim).filter(|name| !name.is_empty()).unwrap_or("A player");
     let message = || {
         item.detail.get("message").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty())
     };
+    let named = || item.detail.get("name").and_then(Value::as_str).map(str::trim).filter(|name| !name.is_empty());
+    let club = |otherwise: &str| named().map_or_else(|| otherwise.to_string(), |name| format!("the club {}", name));
     match item.kind.as_str() {
         "friend_request" => format!("{} sent you a friend request.", who),
         "friend_accepted" => format!("{} accepted your friend request.", who),
@@ -247,6 +277,25 @@ pub fn describe(item: &Notification) -> String {
         "support" => "There is an update on one of your support cases.".to_string(),
         "announcement" => message().map_or_else(|| "Announcement from Primo Poker.".to_string(), |text| format!("Announcement: {}", text)),
         "service" => message().map_or_else(|| "Service notice from Primo Poker.".to_string(), |text| format!("Service notice: {}", text)),
+        // For the first four `detail.name` is the club; for a game or a
+        // seat it is the table or tournament.
+        "club_invite" => format!("{} invited you to {}.", who, club("a club")),
+        "club_request" => format!("{} asked to join {}.", who, club("one of your clubs")),
+        "club_joined" => format!("You are now a member of {}.", club("a club")),
+        "club_announcement" => match message() {
+            Some(text) => format!("{} announced in {}: {}", who, club("one of your clubs"), text),
+            None => format!("{} sent an announcement in {}.", who, club("one of your clubs")),
+        },
+        "club_game" => match (starts_text(&item.detail), named()) {
+            (Some(when), Some(name)) => format!("A tournament was scheduled in one of your clubs: {}, starting {}.", name, when),
+            (Some(when), None) => format!("A tournament was scheduled in one of your clubs, starting {}.", when),
+            (None, Some(name)) => format!("A game opened in one of your clubs: {}.", name),
+            (None, None) => "A game opened in one of your clubs.".to_string(),
+        },
+        "club_seat" => format!(
+            "A seat opened at {}. It may be taken before you get there.",
+            named().map_or_else(|| "a club table".to_string(), |name| format!("the club table {}", name))
+        ),
         _ => message().map_or_else(|| "You have a new notification.".to_string(), str::to_string),
     }
 }
@@ -293,6 +342,10 @@ impl Preferences {
     pub fn allows(&self, kind: &str) -> bool {
         match kind {
             kind if is_social(kind) => self.in_app.social,
+            "club_invite" | "club_request" | "club_joined" => self.in_app.social,
+            "club_announcement" => self.in_app.announcements,
+            "club_seat" => self.in_app.tables,
+            "club_game" => self.in_app.tables || self.in_app.tournaments,
             "table_invite" | "seat_available" => self.in_app.tables,
             "tournament" | "tournament_result" => self.in_app.tournaments,
             "support" => self.in_app.support,
@@ -384,6 +437,8 @@ pub struct Change {
     pub fresh: Vec<Notification>,
     /// A friend_* item arrived or left the latest page.
     pub social: bool,
+    /// Clubs (`ref`) whose `club_*` items arrived or went away.
+    pub clubs: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -417,6 +472,22 @@ impl Inbox {
             is_social(&old.kind) && covered(old.id) && !snapshot.items.iter().any(|item| item.id == old.id)
         });
 
+        // Clubs with a new item, or with one that went away (the server
+        // withdraws a player's club items when the membership changes).
+        let mut clubs: Vec<String> = Vec::new();
+        let mut note = |item: &Notification| {
+            if let Some(club) = item.reference.as_ref().filter(|club| is_club(&item.kind) && !clubs.contains(club)) {
+                clubs.push(club.clone());
+            }
+        };
+        if !first {
+            snapshot.items.iter().filter(|item| item.id > self.high_water).for_each(&mut note);
+        }
+        self.items
+            .iter()
+            .filter(|old| covered(old.id) && !snapshot.items.iter().any(|item| item.id == old.id))
+            .for_each(&mut note);
+
         let had_older = floor.is_some_and(|floor| self.items.iter().any(|item| item.id < floor));
         let mut older: Vec<Notification> = match (floor, snapshot.next_before) {
             (Some(floor), Some(_)) => self.items.drain(..).filter(|item| item.id < floor).collect(),
@@ -437,7 +508,7 @@ impl Inbox {
         self.items.extend(older);
         self.unread = snapshot.unread;
         self.loaded = true;
-        Change { fresh, social: arrived || left }
+        Change { fresh, social: arrived || left, clubs }
     }
 
     /// Add a page of older items read with `before`.
@@ -636,17 +707,23 @@ fn signed_in_account() -> Option<String> {
 }
 
 fn dispatch_presence(player_id: &str, online: bool) {
+    dispatch_detail(PRESENCE_EVENT, &[("playerId", player_id.into()), ("online", online.into())]);
+}
+
+/// Fire a CustomEvent on the window with these members as its `detail`.
+fn dispatch_detail(name: &str, members: &[(&str, wasm_bindgen::JsValue)]) {
     let Some(window) = web_sys::window() else { return };
     let init = js_sys::Object::new();
     let detail = js_sys::Object::new();
-    let _ = js_sys::Reflect::set(&detail, &"playerId".into(), &player_id.into());
-    let _ = js_sys::Reflect::set(&detail, &"online".into(), &online.into());
+    for (key, value) in members {
+        let _ = js_sys::Reflect::set(&detail, &(*key).into(), value);
+    }
     let _ = js_sys::Reflect::set(&init, &"detail".into(), &detail);
     let event = js_sys::Reflect::get(&window, &"CustomEvent".into())
         .ok()
         .and_then(|constructor| constructor.dyn_into::<js_sys::Function>().ok())
         .and_then(|constructor| {
-            js_sys::Reflect::construct(&constructor, &js_sys::Array::of2(&PRESENCE_EVENT.into(), &init)).ok()
+            js_sys::Reflect::construct(&constructor, &js_sys::Array::of2(&name.into(), &init)).ok()
         })
         .and_then(|event| event.dyn_into::<Event>().ok());
     if let Some(event) = event {
@@ -972,7 +1049,7 @@ fn on_inbox_page() -> bool {
 fn apply(snapshot: Snapshot) {
     let now = js_sys::Date::now();
     let showing_list = on_inbox_page();
-    let (keys, social) = store(|store| {
+    let (keys, social, clubs) = store(|store| {
         let change = store.inbox.apply_snapshot(snapshot);
         let quiet = store.preferences.is_some_and(|preferences| preferences.is_quiet(now));
         let preferences = store.preferences;
@@ -997,7 +1074,7 @@ fn apply(snapshot: Snapshot) {
         }
         let overflow = store.toasts.len().saturating_sub(MAX_TOASTS);
         store.toasts.drain(..overflow);
-        (keys, change.social)
+        (keys, change.social, change.clubs)
     });
     for key in keys {
         Timeout::new(TOAST_MS, move || dismiss_toast(key)).forget();
@@ -1005,6 +1082,9 @@ fn apply(snapshot: Snapshot) {
     api::notify(INBOX_EVENT);
     if social {
         api::notify(SOCIAL_EVENT);
+    }
+    for club in clubs {
+        dispatch_detail(CLUB_EVENT, &[("clubId", club.as_str().into())]);
     }
 }
 
@@ -1251,6 +1331,68 @@ mod tests {
         // A snapshot without more pages replaces everything.
         inbox.apply_snapshot(snapshot(vec![item(41, "tournament", true)], None));
         assert_eq!(inbox.items.len(), 1);
+    }
+
+    #[test]
+    fn club_items_say_what_happened_and_lead_to_the_club() {
+        let club = |id: i64, kind: &str, detail: Value| {
+            let mut entry = item(id, kind, false);
+            entry.reference = Some("club-1".into());
+            entry.detail = detail;
+            entry
+        };
+        let invite = club(1, "club_invite", json!({"name": "pt Friday"}));
+        assert_eq!(describe(&invite), "pt_friend invited you to the club pt Friday.");
+        assert_eq!(target(&invite), Target::Club("club-1".into()));
+        assert_eq!(action_label(&target(&invite)), "Open the club");
+        assert_eq!(describe(&club(2, "club_request", json!({"name": "pt Friday"}))), "pt_friend asked to join the club pt Friday.");
+        assert_eq!(describe(&club(3, "club_joined", json!({"name": "pt Friday"}))), "You are now a member of the club pt Friday.");
+        assert_eq!(
+            describe(&club(4, "club_announcement", json!({"name": "pt Friday", "message": "<b>Game at 8</b>"}))),
+            "pt_friend announced in the club pt Friday: <b>Game at 8</b>"
+        );
+        assert_eq!(
+            describe(&club(5, "club_game", json!({"tableId": "t", "name": "pt knockout", "startsAt": "2027-03-05T14:30:00.000Z"}))),
+            "A tournament was scheduled in one of your clubs: pt knockout, starting 5 Mar 2027, 14:30 UTC."
+        );
+        assert_eq!(describe(&club(6, "club_game", json!({"tableId": "t", "name": "pt cash"}))), "A game opened in one of your clubs: pt cash.");
+        assert_eq!(
+            describe(&club(7, "club_seat", json!({"tableId": "t", "name": "pt cash"}))),
+            "A seat opened at the club table pt cash. It may be taken before you get there."
+        );
+        assert_eq!(describe(&club(8, "club_invite", Value::Null)), "pt_friend invited you to a club.");
+        let mut bare = club(9, "club_seat", Value::Null);
+        bare.reference = None;
+        assert_eq!(target(&bare), Target::None);
+        // Preferences: membership items are social, announcements announcements, games tables.
+        let mut preferences = Preferences::default();
+        preferences.in_app.social = false;
+        assert!(!preferences.allows("club_invite") && !preferences.allows("club_joined") && preferences.allows("club_announcement"));
+        preferences.in_app.tables = false;
+        assert!(!preferences.allows("club_seat") && preferences.allows("club_game"));
+    }
+
+    #[test]
+    fn club_items_arriving_or_leaving_name_their_club() {
+        let club = |id: i64, kind: &str, reference: &str| {
+            let mut entry = item(id, kind, false);
+            entry.reference = Some(reference.into());
+            entry
+        };
+        let mut inbox = Inbox::default();
+        // The first load announces nothing.
+        assert!(inbox.apply_snapshot(snapshot(vec![club(2, "club_invite", "c1"), item(1, "support", false)], None)).clubs.is_empty());
+        // A new item for c2; the invitation to c1 was withdrawn.
+        let change = inbox.apply_snapshot(snapshot(vec![club(3, "club_announcement", "c2"), item(1, "support", false)], None));
+        assert_eq!(change.clubs, vec!["c2".to_string(), "c1".to_string()]);
+        // Nothing club-related changed.
+        assert!(inbox.apply_snapshot(snapshot(vec![club(3, "club_announcement", "c2"), item(1, "support", false)], None)).clubs.is_empty());
+        // Two new items for one club: named once.
+        let change = inbox.apply_snapshot(snapshot(
+            vec![club(5, "club_game", "c2"), club(4, "club_seat", "c2"), club(3, "club_announcement", "c2"), item(1, "support", false)],
+            None,
+        ));
+        assert_eq!(change.clubs, vec!["c2".to_string()]);
     }
 
     #[test]
