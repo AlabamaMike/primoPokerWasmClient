@@ -259,7 +259,7 @@ pub fn club_games(props: &ClubGamesProps) -> Html {
                                         </div>
                                         <dl class="club-game-facts">
                                             <div><dt>{"Blinds"}</dt><dd>{format!("{}/{}", format_chips(table.small_blind), format_chips(table.big_blind))}</dd></div>
-                                            <div><dt>{"Buy-in"}</dt><dd>{format!("{} – {}", format_chips(table.min_buy_in), format_chips(table.max_buy_in))}</dd></div>
+                                            <div><dt>{"Buy-in (chips)"}</dt><dd>{format!("{} – {}", format_chips(table.min_buy_in), format_chips(table.max_buy_in))}</dd></div>
                                             <div><dt>{"Seats"}</dt><dd class="club-seat-count">{format!("{}/{}", table.players, table.max_players)}</dd></div>
                                             <div><dt>{"Now"}</dt><dd>{state.1}</dd></div>
                                         </dl>
@@ -335,7 +335,7 @@ pub fn club_games(props: &ClubGamesProps) -> Html {
                                             </span>
                                         </div>
                                         <dl class="club-game-facts">
-                                            <div><dt>{"Buy-in"}</dt><dd>{format_chips(event.buy_in)}</dd></div>
+                                            <div><dt>{"Buy-in (chips)"}</dt><dd>{format_chips(event.buy_in)}</dd></div>
                                             <div><dt>{"Entrants"}</dt><dd>{format!("{}/{}", event.registered.max(event.entrants.len() as u32), event.max_players)}</dd></div>
                                             <div class="wide"><dt>{when.0}</dt><dd>{when.1}</dd></div>
                                         </dl>

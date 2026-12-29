@@ -596,7 +596,7 @@ impl Component for CreateRoomModal {
                         </fieldset>
 
                         <fieldset class="lobby-fieldset" disabled={busy}>
-                            <legend>{"Buy-in"}</legend>
+                            <legend>{"Buy-in (chips)"}</legend>
                             <div class="lobby-field-row">
                                 { field(Field::MinBuyIn, "create-room-min", "Minimum buy-in", &self.min_buy_in, true, "800", None) }
                                 { field(Field::MaxBuyIn, "create-room-max", "Maximum buy-in", &self.max_buy_in, true, "2000", None) }

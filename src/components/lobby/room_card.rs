@@ -108,7 +108,7 @@ pub fn room_card(props: &RoomCardProps) -> Html {
                     <dd class="room-blinds">{format_stakes(room.small_blind, room.big_blind)}</dd>
                 </div>
                 <div class="room-fact">
-                    <dt>{"Buy-in"}</dt>
+                    <dt>{"Buy-in (chips)"}</dt>
                     <dd>{format!("{} – {}", format_chips(room.min_buy_in), format_chips(room.max_buy_in))}</dd>
                 </div>
                 <div class="room-fact seats">
@@ -250,7 +250,7 @@ pub fn room_card(props: &RoomCardProps) -> Html {
                     <span class="room-activity">{format!("Opened {}", time_ago(created))}</span>
                 }
                 if table.avg_pot > 0 {
-                    <span class="room-activity">{format!("Avg pot {}", format_chips(table.avg_pot))}</span>
+                    <span class="room-activity">{format!("Avg pot {} chips", format_chips(table.avg_pot))}</span>
                 }
                 if table.hands_per_hour > 0 {
                     <span class="room-activity">{format!("{} hands/h", table.hands_per_hour)}</span>

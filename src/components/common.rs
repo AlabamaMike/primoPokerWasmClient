@@ -107,9 +107,13 @@ pub fn header(props: &HeaderProps) -> Html {
                             </Link<AppRoute>>
                             // Only a balance read from the wallet is shown as the bankroll.
                             if user.wallet_known {
-                                <span class="header-bankroll" title="Bankroll">
+                                // Play chips, never money: a chip mark for the eye
+                                // and the unit in words for screen readers.
+                                <span class="header-bankroll" title="Bankroll, in play chips">
                                     <span class="sr-only">{"Bankroll "}</span>
-                                    {format::money(user.chips)}
+                                    <span class="header-chip" aria-hidden="true"></span>
+                                    <span class="header-bankroll-amount">{format::money(user.chips)}</span>
+                                    <span class="sr-only">{" chips"}</span>
                                 </span>
                             }
                             <button

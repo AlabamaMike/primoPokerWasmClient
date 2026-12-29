@@ -179,13 +179,16 @@ pub fn profile_page() -> Html {
                         },
                         Remote::Ready(wallet) => html! {
                             <>
-                                <p class="bankroll-amount" data-testid="bankroll">{format::money(wallet.spendable())}</p>
+                                <p class="bankroll-amount">
+                                    <span data-testid="bankroll">{format::money(wallet.spendable())}</span>
+                                    <span class="bankroll-unit">{" chips"}</span>
+                                </p>
                                 <p class="profile-muted bankroll-caption">{"Available to play (play chips)"}</p>
                                 <dl class="profile-facts">
                                     <dt>{"Reserved at tables and tournaments"}</dt>
-                                    <dd data-testid="reserved">{format::money(wallet.reserved())}</dd>
+                                    <dd><span data-testid="reserved">{format::money(wallet.reserved())}</span>{" chips"}</dd>
                                     <dt>{"Total"}</dt>
-                                    <dd data-testid="wallet-total">{format::money(wallet.balance as i64)}</dd>
+                                    <dd><span data-testid="wallet-total">{format::money(wallet.balance as i64)}</span>{" chips"}</dd>
                                 </dl>
                                 <ChipsForm available={wallet.spendable()} on_done={on_reload.clone()} />
                                 <Link<AppRoute> to={AppRoute::Lobby} classes="btn btn-primary">{"Find a table"}</Link<AppRoute>>
@@ -246,8 +249,8 @@ pub fn profile_page() -> Html {
                                             <th scope="col">{"When"}</th>
                                             <th scope="col">{"Type"}</th>
                                             <th scope="col">{"Details"}</th>
-                                            <th scope="col" class="amount">{"Amount"}</th>
-                                            <th scope="col" class="amount">{"Available after"}</th>
+                                            <th scope="col" class="amount">{"Amount (chips)"}</th>
+                                            <th scope="col" class="amount">{"Available after (chips)"}</th>
                                         </tr>
                                     </thead>
                                     <tbody>

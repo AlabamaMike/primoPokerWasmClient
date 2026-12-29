@@ -474,7 +474,7 @@ pub fn season_form(props: &SeasonFormProps) -> Html {
                         <option value="" selected={draft.template_id.is_empty()}>{"Choose a template"}</option>
                         { for props.templates.iter().map(|template| html! {
                             <option value={template.id.clone()} selected={draft.template_id == template.id}>
-                                {format!("{} · {} · buy-in {} · up to {} players", template.name, template.game_words(), leagues::group(template.buy_in), template.max_players)}
+                                {format!("{} · {} · buy-in {} chips · up to {} players", template.name, template.game_words(), leagues::group(template.buy_in), template.max_players)}
                             </option>
                         }) }
                     </select>

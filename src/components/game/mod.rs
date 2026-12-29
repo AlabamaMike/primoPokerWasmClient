@@ -100,9 +100,9 @@ fn now() -> f64 {
 
 pub(crate) fn money(amount: i64) -> String {
     if amount < 0 {
-        format!("-${}", -amount)
+        format!("-{}", -amount)
     } else {
-        format!("${}", amount)
+        amount.to_string()
     }
 }
 
@@ -947,7 +947,7 @@ impl Component for GamePage {
                 let amount = self.buy_in.trim().parse::<i64>().unwrap_or(-1);
                 if amount < config.min_buy_in || amount > config.max_buy_in {
                     self.error = Some(format!(
-                        "Buy-in must be a whole number between {} and {}",
+                        "Buy-in must be a whole number of chips between {} and {}",
                         money(config.min_buy_in),
                         money(config.max_buy_in)
                     ));
@@ -2163,7 +2163,7 @@ impl GamePage {
                 match self.stand.take() {
                     Some(Stand::Leaving(StandReason::Redeal)) => self.send_join(chip_count, seat_index),
                     Some(Stand::Leaving(StandReason::Rebuy(amount))) => {
-                        self.system(format!("You rebought for {}", money(amount)));
+                        self.system(format!("You rebought for {} chips", money(amount)));
                         // If the join fails we are left watching, with the form.
                         self.sat_out = Some(away);
                         self.hole_cards.clear();
@@ -2174,7 +2174,7 @@ impl GamePage {
                         self.rebuy_input = self.buy_in_for(chip_count).to_string();
                         self.hole_cards.clear();
                         self.system(if cashed_out {
-                            format!("You stood up; {} went back to your wallet", money(chip_count))
+                            format!("You stood up; {} chips went back to your wallet", money(chip_count))
                         } else {
                             "You are sitting out".to_string()
                         });

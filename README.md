@@ -300,7 +300,11 @@ assets/                    # logos and textures
   is cleared once (no retry loop) and the login page explains it.
 - **Header**: shows the display name and bankroll (`/api/wallet`), refreshed on
   start, on page changes and when the tab regains focus. Anything that stores
-  the user (`auth_service::store_user`) updates it immediately.
+  the user (`auth_service::store_user`) updates it immediately. Chip amounts
+  carry no currency sign anywhere (`format::money` is the grouped number);
+  the header pill shows a chip mark and reads "Bankroll N chips" to screen
+  readers, and the profile writes "chips" beside each figure. The chip
+  inputs still accept a typed `$` and ignore it.
 - **Profile**: username and email can be changed (`PUT /api/players/me`
   stores exactly those two fields). Display name, bio, country, avatar
   address and the public/private flag are stored by the profile service

@@ -436,9 +436,9 @@ fn tournament_row(props: &RowProps) -> Html {
                     </span>
                 </div>
                 <dl class="tournament-row-facts">
-                    <div><dt>{"Buy-in"}</dt><dd>{chips(t.buy_in)}</dd></div>
+                    <div><dt>{"Buy-in (chips)"}</dt><dd>{chips(t.buy_in)}</dd></div>
                     <div><dt>{"Entrants"}</dt><dd>{format!("{}/{}", t.registered, t.max_players)}</dd></div>
-                    <div><dt>{"Prize pool"}</dt><dd>{pool}</dd></div>
+                    <div><dt>{"Prize pool (chips)"}</dt><dd>{pool}</dd></div>
                     <div class="when"><dt>{when.0}</dt><dd>{when.1}</dd></div>
                 </dl>
                 <span class="tournament-row-open" aria-hidden="true">{"›"}</span>

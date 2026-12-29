@@ -698,7 +698,7 @@ impl GamePage {
         }
     }
 
-    /// "Blinds go up after this hand: $20/$40".
+    /// "Blinds go up after this hand: 20/40".
     fn next_level_text(event: &Tournament) -> Option<String> {
         if event.status != TournamentStatus::Running || event.hands_per_level == 0 || event.hand_number == 0 {
             return None;
@@ -788,7 +788,7 @@ impl GamePage {
                             format!("You finished in {} place of {}", ordinal(finish.place), event.entrants.len())
                         } }</strong>
                         <span>{ if finish.prize > 0 {
-                            format!(" and won {}. It is in your wallet once the event has settled.", money(finish.prize))
+                            format!(" and won {} chips. They are in your wallet once the event has settled.", money(finish.prize))
                         } else {
                             ", outside the prizes.".to_string()
                         } }</span>
@@ -907,7 +907,7 @@ impl GamePage {
                     if let Some(finish) = mine {
                         <p class={classes!("pp-standings-mine", (finish.prize > 0).then_some("paid"))}>
                             { if finish.prize > 0 {
-                                format!("You finished {} of {} and won {}.", ordinal(finish.place), event.entrants.len(), money(finish.prize))
+                                format!("You finished {} of {} and won {} chips.", ordinal(finish.place), event.entrants.len(), money(finish.prize))
                             } else {
                                 format!("You finished {} of {}, outside the prizes.", ordinal(finish.place), event.entrants.len())
                             } }

@@ -534,7 +534,7 @@ impl ClubLeagues {
                                         <span class="club-game-line">{template.game_words()}</span>
                                     </div>
                                     <dl class="club-game-facts">
-                                        <div><dt>{"Buy-in"}</dt><dd>{format_chips(template.buy_in)}</dd></div>
+                                        <div><dt>{"Buy-in (chips)"}</dt><dd>{format_chips(template.buy_in)}</dd></div>
                                         <div><dt>{"Field"}</dt><dd>{format!("{}–{}, {} a table", template.min_players, template.max_players, template.seats_per_table)}</dd></div>
                                         <div><dt>{"Prizes"}</dt><dd>{template.prize_words()}</dd></div>
                                         <div><dt>{"Blinds"}</dt><dd>{format!("from {}, up every {} hands", template.big_blind, template.hands_per_level)}</dd></div>
