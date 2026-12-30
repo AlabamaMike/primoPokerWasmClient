@@ -511,6 +511,9 @@ pub fn failure_text(error: &PokerError) -> String {
         PokerError::GameError(message) | PokerError::AuthenticationError(message) => message.as_str(),
         _ => return "The server sent a reply this page did not understand. Please try again.".to_string(),
     };
+    if let Some(text) = crate::components::lobby::lobby_data::coded_refusal(error) {
+        return text;
+    }
     match code.as_deref() {
         Some("CLUB_REPORT_LIMIT") => {
             return "You have sent 10 club reports in the last 24 hours, which is the limit. Try again tomorrow.".to_string()

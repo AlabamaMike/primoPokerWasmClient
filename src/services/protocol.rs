@@ -548,6 +548,59 @@ impl CloseCause {
     }
 }
 
+/// Why the table refuses this connection or ends this session: the `code`
+/// of the `error` frame the table sends before it closes the socket (with
+/// `browser=1`), or, when that frame was lost, the close code with its
+/// reason. None of these is answered by simply connecting again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// `AUTH_REQUIRED`, close 4001: the token was not accepted.
+    AuthRequired,
+    /// `TABLE_UNAVAILABLE`, close 4000: no such table, or one this player
+    /// may not open (the server does not say which).
+    TableUnavailable,
+    /// `TOURNAMENT_CLOSED`, close 4000: a finished club tournament, said to
+    /// the club's members only.
+    TournamentClosed,
+    /// `SESSION_REVOKED`, close 4003: this session was signed out (here or
+    /// from another device, or by a password reset).
+    SessionRevoked,
+    /// `TOKEN_EXPIRED`, close 4003: the session ran out; a refresh may
+    /// renew it.
+    TokenExpired,
+}
+
+impl Refusal {
+    pub fn of_code(code: &str) -> Option<Refusal> {
+        Some(match code {
+            "AUTH_REQUIRED" => Refusal::AuthRequired,
+            "TABLE_UNAVAILABLE" => Refusal::TableUnavailable,
+            "TOURNAMENT_CLOSED" => Refusal::TournamentClosed,
+            "SESSION_REVOKED" => Refusal::SessionRevoked,
+            "TOKEN_EXPIRED" => Refusal::TokenExpired,
+            _ => return None,
+        })
+    }
+
+    /// From a close alone (the frame before it was lost). A bare 4003, 4000
+    /// or 4001 without its reason says nothing and is `None`: the caller
+    /// then checks the sign-in and the table before connecting again.
+    pub fn of_close(code: u16, reason: &str) -> Option<Refusal> {
+        let reason = reason.trim().to_ascii_lowercase();
+        Some(match (code, reason.as_str()) {
+            (4001, "auth_required") => Refusal::AuthRequired,
+            (4000, "table_unavailable") => Refusal::TableUnavailable,
+            (4000, "tournament_closed") => Refusal::TournamentClosed,
+            (4003, "session revoked") => Refusal::SessionRevoked,
+            _ => return None,
+        })
+    }
+}
+
+/// The launch-control and seat-priority codes a table can answer a sit,
+/// buy-in, rebuy or chat with (HTTP `error.code` or an `error` frame).
+pub const GATE_CODES: [&str; 5] = ["MAINTENANCE", "FINANCIAL_FREEZE", "PLAYER_CAPACITY", "FEATURE_DISABLED", "SEAT_HELD"];
+
 /// When a staff mute of our chat ends (`CHAT_MUTED`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum MuteEnd {
@@ -675,6 +728,21 @@ pub enum TableEvent {
     /// (`club_access_revoked`); the table closes the socket with 4003
     /// "Club access revoked" next.
     ClubAccessRevoked,
+    /// The table refuses this connection or ended this session (an `error`
+    /// frame with one of the `Refusal` codes); the close follows.
+    Refused(Refusal),
+    /// `service_status`: the public launch status changed (maintenance
+    /// scheduled, started or over, a feature switched, a freeze). The
+    /// whole frame, for `status_service::note_frame`.
+    ServiceStatus(Value),
+    /// An `error` frame with one of `GATE_CODES`: what we just asked for
+    /// (a seat, chips, a chat line) is refused for now. `message` is the
+    /// server's own text (for `MAINTENANCE`, the staff's message).
+    Gated { code: String, message: String },
+    /// `table_moved`, on the socket of the table we were moved FROM: our
+    /// seat and stack are now at `table_id` (cash consolidation, with the
+    /// player's earlier consent).
+    TableMoved { source_table_id: String, table_id: String, seat_index: Option<i64> },
     /// The socket closed (code, reason).
     Closed(u16, String),
     Other(String),
@@ -800,6 +868,16 @@ impl TableEvent {
                         .and_then(|game| serde_json::from_value(game).ok()),
                 }
             }
+            "service_status" => TableEvent::ServiceStatus(serde_json::json!({ "type": "service_status", "payload": payload })),
+            "table_moved" if !text_field("tableId").is_empty() => TableEvent::TableMoved {
+                source_table_id: text_field("sourceTableId"),
+                table_id: text_field("tableId"),
+                seat_index: number_field("seatIndex"),
+            },
+            "seat_unavailable" if payload.get("code").and_then(Value::as_str) == Some("SEAT_HELD") => TableEvent::Gated {
+                code: "SEAT_HELD".to_string(),
+                message: String::new(),
+            },
             "tournament_moved" => match whole_number(&payload, "toTable") {
                 Some(to_table) => TableEvent::TournamentMoved {
                     from_table: whole_number(&payload, "fromTable"),
@@ -855,7 +933,14 @@ impl TableEvent {
     fn parse_error(payload: &Value) -> TableEvent {
         let text = payload.get("error").and_then(Value::as_str).unwrap_or_default();
         let retry_after = payload.get("retryAfter").and_then(Value::as_f64).map(|seconds| seconds.max(0.0).ceil() as u64);
-        match payload.get("code").and_then(Value::as_str).unwrap_or_default() {
+        let code = payload.get("code").and_then(Value::as_str).unwrap_or_default();
+        if let Some(refusal) = Refusal::of_code(code) {
+            return TableEvent::Refused(refusal);
+        }
+        if GATE_CODES.contains(&code) {
+            return TableEvent::Gated { code: code.to_string(), message: text.to_string() };
+        }
+        match code {
             "CHAT_FILTERED" => TableEvent::ChatRefused(ChatRefusal::Filtered),
             "CHAT_RATE_LIMITED" => TableEvent::ChatRefused(ChatRefusal::RateLimited { retry_after }),
             "CHAT_MUTED" => TableEvent::ChatRefused(ChatRefusal::Muted(
@@ -1046,6 +1131,61 @@ mod tests {
         assert_eq!(CloseCause::of(1006, ""), CloseCause::Other);
         assert_eq!(CloseCause::of(4000, ""), CloseCause::Other);
         assert_eq!(CloseCause::of(1000, ""), CloseCause::Other);
+    }
+
+    #[test]
+    fn refusals_are_read_from_the_first_frame_or_the_close() {
+        // As recorded on staging (release fb444c69569a), browser=1.
+        for (frame, refusal) in [
+            (r#"{"type":"error","payload":{"code":"AUTH_REQUIRED","error":"Authentication failed"}}"#, Refusal::AuthRequired),
+            (r#"{"type":"error","payload":{"code":"TABLE_UNAVAILABLE","error":"Table unavailable"}}"#, Refusal::TableUnavailable),
+            (r#"{"type":"error","payload":{"code":"TOURNAMENT_CLOSED","error":"Tournament closed"}}"#, Refusal::TournamentClosed),
+            (r#"{"type":"error","payload":{"code":"SESSION_REVOKED","error":"Sign in again","stateVersion":11}}"#, Refusal::SessionRevoked),
+            (r#"{"type":"error","payload":{"code":"TOKEN_EXPIRED","error":"Session expired"}}"#, Refusal::TokenExpired),
+        ] {
+            assert_eq!(event(frame), TableEvent::Refused(refusal));
+        }
+        assert_eq!(Refusal::of_close(4001, "AUTH_REQUIRED"), Some(Refusal::AuthRequired));
+        assert_eq!(Refusal::of_close(4000, "TABLE_UNAVAILABLE"), Some(Refusal::TableUnavailable));
+        assert_eq!(Refusal::of_close(4000, "TOURNAMENT_CLOSED"), Some(Refusal::TournamentClosed));
+        assert_eq!(Refusal::of_close(4003, "Session revoked"), Some(Refusal::SessionRevoked));
+        // A code without its reason, another table refusal, a lost close: nothing is assumed.
+        for (code, reason) in [(4003, ""), (4000, ""), (4001, ""), (1006, ""), (4000, "INVALID_TABLE_NUMBER"), (4003, "Session expired"), (4003, "Account restricted")] {
+            assert_eq!(Refusal::of_close(code, reason), None, "{} {:?}", code, reason);
+        }
+        // An ordinary error stays an error.
+        assert_eq!(event(r#"{"type":"error","payload":{"error":"Not your turn"}}"#), TableEvent::Error("Not your turn".to_string()));
+    }
+
+    #[test]
+    fn launch_frames_and_the_move_are_read() {
+        let status = r#"{"type":"service_status","payload":{"revision":34,"registration":"open","serverTime":1800000000000,"financialFreeze":false,"features":{"tournaments":true,"transfers":true,"deposits":true,"chat":false,"newTables":true},"maintenance":null}}"#;
+        match event(status) {
+            TableEvent::ServiceStatus(frame) => assert_eq!(frame["payload"]["revision"], 34),
+            other => panic!("{:?}", other),
+        }
+        // What the table answers a chat line, a seat or chips with (`failure()` bodies).
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"success":false,"error":"chat is disabled","code":"FEATURE_DISABLED"}}"#),
+            TableEvent::Gated { code: "FEATURE_DISABLED".to_string(), message: "chat is disabled".to_string() }
+        );
+        assert_eq!(
+            event(r#"{"type":"error","payload":{"success":false,"error":"Scheduled service update","code":"MAINTENANCE"}}"#),
+            TableEvent::Gated { code: "MAINTENANCE".to_string(), message: "Scheduled service update".to_string() }
+        );
+        for code in ["FINANCIAL_FREEZE", "PLAYER_CAPACITY", "SEAT_HELD"] {
+            let frame = format!(r#"{{"type":"error","payload":{{"success":false,"error":"x","code":"{}"}}}}"#, code);
+            assert_eq!(event(&frame), TableEvent::Gated { code: code.to_string(), message: "x".to_string() });
+        }
+        assert_eq!(
+            event(r#"{"type":"seat_unavailable","payload":{"seatIndex":2,"code":"SEAT_HELD"}}"#),
+            TableEvent::Gated { code: "SEAT_HELD".to_string(), message: String::new() }
+        );
+        // As recorded on staging: the move, on the source table's socket.
+        assert_eq!(
+            TableEvent::parse_frame(r#"{"type":"table_moved","payload":{"tableId":"64008eaf","seatIndex":1,"sourceTableId":"47458d6e","stateVersion":13}}"#),
+            (Some(13), Some(TableEvent::TableMoved { source_table_id: "47458d6e".to_string(), table_id: "64008eaf".to_string(), seat_index: Some(1) }))
+        );
     }
 
     #[test]

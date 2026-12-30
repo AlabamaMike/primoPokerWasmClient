@@ -61,6 +61,8 @@ pub enum Msg {
     HideCreate,
     Created(Tournament),
     Bankroll(Option<(i64, i64)>),
+    /// The launch status changed: the create button may switch on or off.
+    StatusChanged,
 }
 
 pub struct TournamentsPage {
@@ -80,6 +82,7 @@ pub struct TournamentsPage {
     now: f64,
     _refresh: Interval,
     _clock: Interval,
+    _status: Option<gloo_events::EventListener>,
 }
 
 impl TournamentsPage {
@@ -134,6 +137,7 @@ impl Component for TournamentsPage {
             now: now_ms(),
             _refresh: refresh,
             _clock: clock,
+            _status: crate::components::lobby::lobby_data::on_launch_status(ctx.link().callback(|_| Msg::StatusChanged)),
         };
         page.load(ctx, false);
         let link = ctx.link().clone();
@@ -172,6 +176,7 @@ impl Component for TournamentsPage {
                 }
                 false
             }
+            Msg::StatusChanged => true,
             Msg::Second => {
                 self.now = now_ms();
                 self.user = auth_service::stored_user();
@@ -251,6 +256,7 @@ impl Component for TournamentsPage {
         let my_id = self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default();
         let bankroll = self.bankroll.map(|(available, _)| available);
         let show_create = link.callback(|_: MouseEvent| Msg::ShowCreate);
+        let create_blocked = crate::components::lobby::lobby_data::tournaments_blocked();
 
         let empty_text = match self.tab {
             Tab::Registering => ("No tournaments are open for registration", "Create one and other players will see it here."),
@@ -281,7 +287,8 @@ impl Component for TournamentsPage {
                     </div>
                     <div class="lobby-header-actions">
                         <Link<AppRoute> to={AppRoute::Lobby} classes="lobby-btn ghost">{"Cash tables"}</Link<AppRoute>>
-                        <button type="button" class="lobby-btn primary create-tournament-btn" onclick={show_create.clone()}>
+                        <button type="button" class="lobby-btn primary create-tournament-btn" onclick={show_create.clone()}
+                            disabled={create_blocked.is_some()} title={create_blocked}>
                             {"Create tournament"}
                         </button>
                     </div>

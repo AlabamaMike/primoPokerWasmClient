@@ -11,6 +11,7 @@ pub mod league_forms;
 pub mod level_summary;
 pub mod lobby_data;
 pub mod main_lobby;
+pub mod matchmaking;
 pub mod player_profile_modal;
 pub mod player_sidebar;
 pub mod private_join_modal;

@@ -13,11 +13,13 @@ use crate::utils::format;
 
 mod appeal;
 mod case;
+mod feedback;
 mod new;
 mod recovery;
 
 pub use appeal::AppealPage;
 pub use case::SupportCasePage;
+pub use feedback::FeedbackPage;
 pub use new::{SupportNewPage, RETURN_QUERY_KEY};
 pub use recovery::{ForgotPasswordPage, ResetPasswordPage};
 
@@ -236,7 +238,10 @@ pub fn support_page() -> Html {
                     <h1>{"Support"}</h1>
                     <p class="sp-sub">{"Your help requests, player reports and appeals, most recently updated first. Support staff answer here."}</p>
                 </div>
-                <Link<AppRoute> to={AppRoute::SupportNew} classes="btn btn-primary" >{"New case"}</Link<AppRoute>>
+                <div class="sp-header-actions">
+                    <Link<AppRoute> to={AppRoute::Feedback} classes="btn btn-secondary" ><span id="sp-feedback">{"Send feedback"}</span></Link<AppRoute>>
+                    <Link<AppRoute> to={AppRoute::SupportNew} classes="btn btn-primary" >{"New case"}</Link<AppRoute>>
+                </div>
             </header>
             { match &*state {
                 ListState::Loading => html! {

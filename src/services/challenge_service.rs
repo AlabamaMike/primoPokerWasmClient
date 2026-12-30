@@ -233,16 +233,18 @@ impl Objective {
         ((self.current.min(self.target) as f64 / self.target as f64) * 100.0).floor() as u32
     }
 
-    /// The count for display, never above the target.
+    /// The count for display: the raw count, which carries on past the
+    /// target ("105 of 100"); only the bar stops at 100%. A completed
+    /// objective never shows less than its target.
     pub fn shown(&self) -> u64 {
         if self.is_complete() {
-            self.target
+            self.current.max(self.target)
         } else {
-            self.current.min(self.target)
+            self.current
         }
     }
 
-    /// "1 of 10".
+    /// "1 of 10"; past the target, "105 of 100".
     pub fn count_text(&self) -> String {
         format!("{} of {}", crate::utils::format::chips(self.shown() as i64), crate::utils::format::chips(self.target as i64))
     }
@@ -1373,14 +1375,18 @@ mod tests {
     }
 
     #[test]
-    fn progress_is_clamped_to_the_target() {
-        let over = Objective { target: 1, current: 2, completed_at: Some(1.0), ..Objective::default() };
+    fn the_bar_is_clamped_and_the_count_is_raw() {
+        // The count carries on past the target; only the bar stops.
+        let over = Objective { target: 100, current: 105, completed_at: Some(1.0), ..Objective::default() };
         assert_eq!(over.percent(), 100);
-        assert_eq!(over.shown(), 1);
-        assert_eq!(over.count_text(), "1 of 1");
-        // Counts above the target without a completion time still stop at 100.
+        assert_eq!(over.shown(), 105);
+        assert_eq!(over.count_text(), "105 of 100");
+        // Counts above the target without a completion time still stop the bar at 100.
         let odd = Objective { target: 2, current: 7, ..Objective::default() };
-        assert_eq!((odd.percent(), odd.shown()), (100, 2));
+        assert_eq!((odd.percent(), odd.shown()), (100, 7));
+        // Completed with a count that lags behind: never less than the target.
+        let lagging = Objective { target: 3, current: 2, completed_at: Some(1.0), ..Objective::default() };
+        assert_eq!((lagging.percent(), lagging.count_text()), (100, "3 of 3".to_string()));
         let part = Objective { target: 10, current: 2, ..Objective::default() };
         assert_eq!((part.percent(), part.count_text()), (20, "2 of 10".to_string()));
         let third = Objective { target: 3, current: 2, ..Objective::default() };

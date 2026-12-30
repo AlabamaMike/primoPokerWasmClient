@@ -273,12 +273,14 @@ fn summary_card(report: &Report) -> Html {
 }
 
 fn positions_card(report: &Report) -> Html {
-    let rows = report.positions_in_order();
+    // In the order the server sent them: round the table from the button,
+    // with hands whose seats were not recorded last.
+    let rows = &report.positions;
     html! {
         <section class="pg-card" aria-labelledby="st-positions-title">
             <h2 id="st-positions-title">{"By position"}</h2>
             <table class="cl-table st-table st-stack" id="st-positions">
-                <caption class="sr-only">{"Results and betting figures by seat position, in table order. Each rate has its sample under it."}</caption>
+                <caption class="sr-only">{"Results and betting figures by seat position, round the table starting at the button. A position with no hands has no row. Each rate has its sample under it."}</caption>
                 <thead>
                     <tr>
                         <th scope="col">{"Position"}</th>
@@ -513,6 +515,9 @@ pub fn statistics_page() -> Html {
     let shown = use_state(|| None::<(Filters, Rc<Report>)>);
     // What was changed about the address or refused by the server.
     let notices = use_state(Vec::<Problem>::new);
+    // The query key of the filter the server refused (`error.field`), for
+    // marking its control.
+    let refused = use_state(|| None::<&'static str>);
     // Bumped to ask again for the same filters.
     let again = use_state(|| 0u32);
     let control = use_mut_ref(Control::default);
@@ -543,6 +548,7 @@ pub fn statistics_page() -> Html {
     {
         let (phase, shown, notices, control, navigator) =
             (phase.clone(), shown.clone(), notices.clone(), control.clone(), navigator.clone());
+        let refused = refused.clone();
         use_effect_with((filters.clone(), *again), move |(filters, _)| {
             let filters = filters.clone();
             let ticket = {
@@ -639,12 +645,18 @@ pub fn statistics_page() -> Html {
                                 return;
                             }
                         }
-                        Err(Failure::Invalid) => {
-                            // Say which filter, and go back to the server's
-                            // default view (one more request, then no more).
+                        Err(Failure::Invalid(field)) => {
+                            // Say which filter (the server names it), mark
+                            // it, and go back to the server's default view
+                            // (one more request, then no more).
                             let was_default = filters == Filters::default();
+                            let (named, key) = match field.as_deref().map(statistics::refused_field) {
+                                Some((label, key)) => (label, key),
+                                None => (refused_filter(&filters).to_string(), None),
+                            };
+                            refused.set(key);
                             notices.set(vec![Problem {
-                                filter: refused_filter(&filters),
+                                filter: named.into(),
                                 text: if was_default {
                                     "The server did not accept the request.".to_string()
                                 } else {
@@ -763,9 +775,22 @@ pub fn statistics_page() -> Html {
         })
     };
     let clear_notices = {
-        let notices = notices.clone();
-        move || notices.set(Vec::new())
+        let (notices, refused) = (notices.clone(), refused.clone());
+        move || {
+            notices.set(Vec::new());
+            refused.set(None);
+        }
     };
+    // The control of a refused filter is marked; the dates fall back to the
+    // period when their inputs are not on screen.
+    let dates_shown = *custom_open;
+    let marked = |key: &'static str| match *refused {
+        Some(found) if found == key => true,
+        Some("startDate" | "endDate") if key == "days" => !dates_shown,
+        _ => false,
+    };
+    let mark_class = |key: &'static str| classes!("form-input", marked(key).then_some("error"));
+    let mark_invalid = |key: &'static str| marked(key).then_some("true");
 
     let on_format = {
         let (go, filters, clear) = (go.clone(), filters.clone(), clear_notices.clone());
@@ -915,7 +940,7 @@ pub fn statistics_page() -> Html {
                 <div class="st-filter-row">
                     <label class="st-filter" for="st-format">
                         <span>{"Format"}</span>
-                        <select id="st-format" class="form-input" onchange={on_format}>
+                        <select id="st-format" class={mark_class("format")} aria-invalid={mark_invalid("format")} onchange={on_format}>
                             { for Format::ALL.iter().map(|choice| html! {
                                 <option value={choice.wire()} selected={*choice == filters.format}>{ choice.label() }</option>
                             }) }
@@ -923,7 +948,7 @@ pub fn statistics_page() -> Html {
                     </label>
                     <label class="st-filter" for="st-game">
                         <span>{"Game"}</span>
-                        <select id="st-game" class="form-input" onchange={on_game}>
+                        <select id="st-game" class={mark_class("gameType")} aria-invalid={mark_invalid("gameType")} onchange={on_game}>
                             { for Game::ALL.iter().map(|choice| html! {
                                 <option value={choice.wire()} selected={*choice == filters.game}>{ choice.label() }</option>
                             }) }
@@ -931,7 +956,7 @@ pub fn statistics_page() -> Html {
                     </label>
                     <label class="st-filter" for="st-scope">
                         <span>{"Games included"}</span>
-                        <select id="st-scope" class="form-input" onchange={on_scope}>
+                        <select id="st-scope" class={mark_class("scope")} aria-invalid={mark_invalid("scope")} onchange={on_scope}>
                             { for Scope::ALL.iter().map(|choice| html! {
                                 <option value={choice.wire()} selected={*choice == filters.scope}>{ choice.label() }</option>
                             }) }
@@ -939,7 +964,7 @@ pub fn statistics_page() -> Html {
                     </label>
                     <label class="st-filter" for="st-period">
                         <span>{"Period"}</span>
-                        <select id="st-period" class="form-input" onchange={on_period}>
+                        <select id="st-period" class={mark_class("days")} aria-invalid={mark_invalid("days")} onchange={on_period}>
                             { for day_choices.iter().map(|days| html! {
                                 <option value={days.to_string()} selected={period_value == days.to_string()}>
                                     { if *days == 1 { "Today".to_string() } else { format!("Last {} days", days) } }
@@ -950,7 +975,7 @@ pub fn statistics_page() -> Html {
                     </label>
                     <label class="st-filter" for="st-interval">
                         <span>{"Trend grouping"}</span>
-                        <select id="st-interval" class="form-input" onchange={on_interval} aria-describedby="st-interval-note">
+                        <select id="st-interval" class={mark_class("interval")} aria-invalid={mark_invalid("interval")} onchange={on_interval} aria-describedby="st-interval-note">
                             { for Interval::ALL.iter().map(|choice| html! {
                                 <option value={choice.wire()} selected={*choice == filters.interval}>{ choice.label() }</option>
                             }) }
@@ -964,7 +989,7 @@ pub fn statistics_page() -> Html {
                             <input
                                 type="date" id="st-start" class="form-input" required=true
                                 min={oldest.clone()} max={newest.clone()} value={draft.0.clone()} oninput={on_start}
-                                aria-invalid={draft_problem.as_ref().is_some_and(|found| found.filter == "Start date").then_some("true")}
+                                aria-invalid={(marked("startDate") || draft_problem.as_ref().is_some_and(|found| found.filter == "Start date")).then_some("true")}
                                 aria-describedby="st-dates-note st-dates-problem"
                             />
                         </label>
@@ -973,7 +998,7 @@ pub fn statistics_page() -> Html {
                             <input
                                 type="date" id="st-end" class="form-input" required=true
                                 min={oldest.clone()} max={newest.clone()} value={draft.1.clone()} oninput={on_end}
-                                aria-invalid={draft_problem.as_ref().is_some_and(|found| found.filter == "End date").then_some("true")}
+                                aria-invalid={(marked("endDate") || draft_problem.as_ref().is_some_and(|found| found.filter == "End date")).then_some("true")}
                                 aria-describedby="st-dates-note st-dates-problem"
                             />
                         </label>
@@ -1023,11 +1048,11 @@ pub fn statistics_page() -> Html {
                 },
                 (Phase::Limited(left), _) => html! {
                     <div class="sp-state-box" role="status" id="st-limited">
-                        <p>{"That was a lot of requests in a short time, so the server asked this page to wait."}</p>
+                        <p>{"Statistics can be read 30 times a minute for your account, counting this page, the summary on your profile and every device you are signed in on. That limit was reached, so the server asked this page to wait."}</p>
                         if *left > 0 {
                             <p id="st-limited-wait" aria-live="off">{ format!("Trying again in {} s.", left) }</p>
                         } else {
-                            <p>{"It is still asking to wait. Try again in a minute."}</p>
+                            <p>{"It is still asking to wait. Asking again does not make the wait longer; try again in a minute."}</p>
                             <button type="button" class="btn btn-secondary" id="st-retry" onclick={retry.clone()}>{"Try again"}</button>
                         }
                     </div>

@@ -235,6 +235,14 @@ fn register_failure(error: &PokerError) -> (&'static str, String) {
         PokerError::GameError(message) | PokerError::AuthenticationError(message) => message.as_str(),
         _ => "",
     };
+    // The launch controls: each code has one sentence, and the status is
+    // read again because this page's idea of it was out of date.
+    if let Some(code) = api::error_code(error) {
+        if let Some(text) = crate::services::status_service::rejected(&code) {
+            let field = if matches!(code.as_str(), "INVITE_REQUIRED" | "INVITE_INVALID") { "reg-invite" } else { "form" };
+            return (field, text.to_string());
+        }
+    }
     if message.contains("Username or email already exists") {
         ("form", "That username or email already belongs to an account".to_string())
     } else if message.contains("Username already exists") {
@@ -453,9 +461,14 @@ struct RegisterForm {
     display_name: String,
     password: String,
     confirm: String,
+    /// The invitation code as typed. Kept in memory only.
+    invite: String,
+    /// True in invitation mode: the code is required.
+    invite_required: bool,
 }
 
-const REGISTER_FIELDS: [&str; 5] = [
+const REGISTER_FIELDS: [&str; 6] = [
+    "reg-invite",
     "reg-username",
     "reg-email",
     "reg-display-name",
@@ -471,6 +484,11 @@ impl RegisterForm {
             "reg-display-name" if self.display_name.trim().is_empty() => Ok(()),
             "reg-display-name" => validation::validate_profile_display_name(&self.display_name),
             "reg-password" => validation::validate_password(&self.password),
+            "reg-invite" => match auth_service::invite_code(&self.invite) {
+                Ok(None) if self.invite_required => Err("Enter the invitation code you were given".to_string()),
+                Ok(_) => Ok(()),
+                Err(problem) => Err(problem),
+            },
             "reg-confirm-password" => {
                 if self.confirm.is_empty() {
                     Err("Enter your password again".to_string())
@@ -487,6 +505,19 @@ impl RegisterForm {
 
 #[function_component(RegisterPage)]
 pub fn register_page() -> Html {
+    // Who may register is read before the form is offered, and followed.
+    crate::components::status::use_status();
+    use_effect_with((), |_| {
+        // Arriving from another page with a status already known: read it
+        // again, so the form matches the mode as it is now. (With none
+        // known, `use_status` has just asked.)
+        if crate::services::status_service::status().is_some() {
+            crate::services::status_service::refresh();
+        }
+    });
+    let mode = crate::services::status_service::registration();
+    let invite_required = mode == Some(crate::services::status_service::Registration::Invite);
+    let closed = mode == Some(crate::services::status_service::Registration::Closed);
     let form = use_state(RegisterForm::default);
     let errors = use_state(HashMap::<&'static str, String>::new);
     let loading = use_state(|| false);
@@ -532,9 +563,10 @@ pub fn register_page() -> Html {
             if *loading {
                 return;
             }
+            let checked = RegisterForm { invite_required, ..(*form).clone() };
             let found: HashMap<&'static str, String> = REGISTER_FIELDS
                 .iter()
-                .filter_map(|field| form.check(field).err().map(|message| (*field, message)))
+                .filter_map(|field| checked.check(field).err().map(|message| (*field, message)))
                 .collect();
             if let Some(first) = REGISTER_FIELDS.iter().find(|field| found.contains_key(*field)) {
                 errors.set(found);
@@ -552,6 +584,8 @@ pub fn register_page() -> Html {
                     &data.email,
                     &data.password,
                     &data.display_name,
+                    // Checked above; left out entirely when empty.
+                    auth_service::invite_code(&data.invite).ok().flatten().as_deref(),
                 )
                 .await;
                 // On success the shell's route guard leaves this page.
@@ -577,7 +611,43 @@ pub fn register_page() -> Html {
                     <p class="error-banner" id="register-error" role="alert" tabindex="-1">{error}</p>
                 }
 
+                if closed {
+                    // No new accounts for now: no form. Signing in and
+                    // account recovery stay.
+                    <div class="auth-closed" id="register-closed" role="status">
+                        <p>{crate::services::status_service::explain("REGISTRATION_CLOSED").unwrap_or_default()}</p>
+                        <p class="auth-closed-links">
+                            <Link<AppRoute> to={AppRoute::Login} classes="auth-button auth-button-link">{"Sign in"}</Link<AppRoute>>
+                        </p>
+                        <p class="auth-footer-text">
+                            <Link<AppRoute> to={AppRoute::ForgotPassword} classes="auth-link">{"Forgot your password?"}</Link<AppRoute>>
+                        </p>
+                    </div>
+                } else {
                 <form class="auth-form" onsubmit={on_submit} novalidate=true>
+                    if invite_required {
+                        <p class="auth-mode-note" id="register-invite-note" role="note">
+                            {"Registration is by invitation for now. You need the code you were given."}
+                        </p>
+                    }
+                    <FormField
+                        id="reg-invite"
+                        label="Invitation code"
+                        placeholder="32 characters"
+                        autocomplete="off"
+                        hint={ if invite_required {
+                            "Paste the code exactly as you received it: 32 characters, digits and the letters a to f.".to_string()
+                        } else {
+                            "Only if you were given one: 32 characters, digits and the letters a to f. Leave empty otherwise.".to_string()
+                        } }
+                        value={form.invite.clone()}
+                        on_input={edit("reg-invite", |form, value| form.invite = value)}
+                        on_blur={blur("reg-invite", |form| form.invite.trim().is_empty())}
+                        error={errors.get("reg-invite").cloned()}
+                        disabled={*loading}
+                        required={invite_required}
+                        optional={!invite_required}
+                    />
                     <FormField
                         id="reg-username"
                         label="Username"
@@ -661,6 +731,7 @@ pub fn register_page() -> Html {
                         }
                     </button>
                 </form>
+                }
 
                 <p class="auth-footer-text">
                     {"Already have an account? "}

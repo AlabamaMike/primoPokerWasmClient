@@ -15,6 +15,7 @@
 // can no longer continue). Each says which defect it covers and why it stays
 // inert once the backend is fixed, so it can be deleted later.
 pub mod hand_rank;
+mod launch;
 mod progress;
 pub mod replay;
 mod tournament;
@@ -30,11 +31,14 @@ use yew::prelude::*;
 use yew_router::scope_ext::RouterScopeExt;
 
 use crate::services::protocol::{
-    CardDto, ChatRefusal, CloseCause, GameStateDto, HandResultDto, MuteEnd, PlayerDto, TableConfig, TableEvent, TableSnapshot,
+    CardDto, ChatRefusal, CloseCause, GameStateDto, HandResultDto, MuteEnd, PlayerDto, Refusal, TableConfig, TableEvent, TableSnapshot,
 };
 use crate::services::websocket_service::{self, TableSocket};
 use crate::services::tournament_service::{Tournament, TournamentStatus};
-use crate::services::{api, auth_service, notification_service, progression_service, table_service, tournament_service};
+use crate::services::{
+    api, auth_service, matchmaking_service, notification_service, progression_service, status_service, table_service,
+    tournament_service,
+};
 use crate::types::{AppRoute, PokerError, User};
 
 /// Reconnection attempts before giving up: with the backoff below that is
@@ -196,6 +200,16 @@ pub(crate) enum Away {
     Bust,
     /// The server gave our seat up for another reason.
     Removed,
+    /// Maintenance began: the table settled every seat after the hand and
+    /// the stack went back to the wallet.
+    Maintenance,
+    /// The table released our seat without our asking and the server's
+    /// record is being read: this may be a move to a busier table.
+    Moving,
+    /// The move's result is still unknown after several readings.
+    MoveUnsettled,
+    /// The move did not complete; the chips are in the wallet.
+    MoveFailed,
 }
 
 /// Our last stack and seat while we watch without a seat.
@@ -365,6 +379,32 @@ pub struct GamePage {
     /// The player's own levels and badges (see `progress.rs`).
     progress: progress::Progress,
     _progress_events: EventListener,
+    /// Launch status (`primo-status`) and matchmaking state
+    /// (`primo-matchmaking-state`, `primo-matchmaking`) changed.
+    _launch_events: [EventListener; 3],
+    /// The table refused this connection or ended the session (the `error`
+    /// frame before the close); the close that follows changes nothing.
+    refusal: Option<Refusal>,
+    /// Closes with 4000 and no frame since the last state reply.
+    bare_refusals: u8,
+    /// A finished event's sockets are closed for good: connect no more.
+    event_closed: bool,
+    /// Where the page stands with a move to a busier table.
+    move_state: launch::MoveState,
+    move_timer: Option<Timeout>,
+    /// Said once at the table we were moved to.
+    pub(crate) arrival: Option<launch::Arrival>,
+    /// The server's record of funded seats is being read before the buy-in
+    /// form is offered (a seat matchmaking funded is never bought twice).
+    pub(crate) seat_check: bool,
+    /// This table's id, for the code that has no `ctx` at hand.
+    room: String,
+    seat_reloads: u8,
+    /// The consent control: a change is on its way; the last refusal.
+    pub(crate) consent_busy: bool,
+    pub(crate) consent_error: Option<String>,
+    /// The table refused a chat line because chat is off or paused.
+    pub(crate) chat_gate: Option<String>,
     /// Credential rechecks after `4003` closes since the last state reply.
     session_rechecks: u32,
     /// When the table last closed the connection for sending too much.
@@ -523,6 +563,33 @@ pub enum GameMsg {
     /// After a `4003` close: the session still works (`Some(true)`), is
     /// gone (`Some(false)`), or the server could not be asked.
     CredentialsChecked(Option<bool>),
+    /// The launch status changed (`primo-status`): render again.
+    LaunchChanged,
+    /// Matchmaking state changed; `true` when the inbox says a move happened.
+    MatchChanged(bool),
+    /// The server's matchmaking record was read (true) or could not be.
+    MatchRead(bool),
+    /// Time to read the record again for a released seat.
+    MoveCheck,
+    /// The player set the consent to be moved to a busier table.
+    Consent(bool),
+    ConsentSet(Result<bool, String>),
+    DismissArrival,
+}
+
+/// The text for a refused sit, buy-in or rebuy: the launch and seat
+/// priority codes get their own sentence (and the launch status is read
+/// again); anything else keeps the server's words. Never retried here.
+fn join_error(error: PokerError, asked: launch::Asked) -> String {
+    let code = api::error_code(&error).unwrap_or_default().to_string();
+    let said = error_text(error);
+    match launch::gate_text(&code, asked, &said) {
+        Some(text) => {
+            let _ = status_service::rejected(&code);
+            text
+        }
+        None => said,
+    }
 }
 
 fn error_text(error: PokerError) -> String {
@@ -635,6 +702,17 @@ impl Component for GamePage {
                 link.send_message(GameMsg::ProgressChanged);
             })
         };
+        let launch_events = {
+            let window = web_sys::window().expect("the page runs in a browser window");
+            let status = ctx.link().clone();
+            let state = ctx.link().clone();
+            let inbox = ctx.link().clone();
+            [
+                EventListener::new(&window, status_service::STATUS_EVENT, move |_| status.send_message(GameMsg::LaunchChanged)),
+                EventListener::new(&window, matchmaking_service::STATE_EVENT, move |_| state.send_message(GameMsg::MatchChanged(false))),
+                EventListener::new(&window, matchmaking_service::CHANGED_EVENT, move |_| inbox.send_message(GameMsg::MatchChanged(true))),
+            ]
+        };
         let visibility = {
             let document = web_sys::window()
                 .and_then(|window| window.document())
@@ -694,6 +772,19 @@ impl Component for GamePage {
             _club_events: club_events,
             progress: progress::Progress::default(),
             _progress_events: progress_events,
+            _launch_events: launch_events,
+            refusal: None,
+            bare_refusals: 0,
+            event_closed: false,
+            move_state: launch::MoveState::Idle,
+            move_timer: None,
+            arrival: launch::take_arrival(&ctx.props().room_id),
+            seat_check: false,
+            room: ctx.props().room_id.clone(),
+            seat_reloads: 0,
+            consent_busy: false,
+            consent_error: None,
+            chat_gate: None,
             session_rechecks: 0,
             rate_closed_at: None,
             halted: false,
@@ -911,6 +1002,13 @@ impl Component for GamePage {
                 } else {
                     self.players = snapshot.players;
                     self.stage = Stage::BuyIn;
+                    // A seat matchmaking funded here (Quick Seat, Accept, a
+                    // move) must never be bought a second time: read the
+                    // server's record before the form can be used.
+                    if self.club.is_none() && auth_service::is_signed_in() && matchmaking_service::supported() && self.seat_reloads != launch::SEAT_CHECK_DONE {
+                        self.seat_check = true;
+                        self.read_match(ctx);
+                    }
                 }
                 true
             }
@@ -957,6 +1055,15 @@ impl Component for GamePage {
                     ));
                     return true;
                 }
+                if self.seat_check {
+                    return false;
+                }
+                if let Some(hold) = launch::funding_hold() {
+                    // Nothing is sent: maintenance, the freeze, or a seat
+                    // request whose result is not known yet.
+                    self.error = Some(hold);
+                    return true;
+                }
                 self.error = None;
                 self.stage = Stage::Joining;
                 let table_id = ctx.props().room_id.clone();
@@ -964,7 +1071,7 @@ impl Component for GamePage {
                 let password = self.password.clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     let result = table_service::join_table(&table_id, amount, Some(&password)).await;
-                    link.send_message(GameMsg::Joined(result.map_err(error_text)));
+                    link.send_message(GameMsg::Joined(result.map_err(|error| join_error(error, launch::Asked::Seat))));
                 });
                 true
             }
@@ -1075,6 +1182,61 @@ impl Component for GamePage {
                     }
                     None => self.schedule_reconnect(ctx),
                 }
+                true
+            }
+            GameMsg::LaunchChanged => {
+                if status_service::feature_blocked(status_service::Feature::Chat).is_none() {
+                    self.chat_gate = None;
+                }
+                true
+            }
+            GameMsg::MatchChanged(inbox) => {
+                // The inbox says a seat of ours was moved: if this table
+                // released our seat, read the record now rather than later.
+                if inbox && matches!(self.move_state, launch::MoveState::Released { .. }) && self.move_timer.is_some() {
+                    self.move_timer = None;
+                    self.read_match(ctx);
+                }
+                true
+            }
+            GameMsg::MoveCheck => {
+                self.move_timer = None;
+                if matches!(self.move_state, launch::MoveState::Released { .. }) {
+                    self.read_match(ctx);
+                }
+                false
+            }
+            GameMsg::MatchRead(ok) => self.match_read(ctx, ok),
+            GameMsg::Consent(enabled) => {
+                if self.consent_busy || !self.can_consent() {
+                    return false;
+                }
+                self.consent_busy = true;
+                self.consent_error = None;
+                let table_id = ctx.props().room_id.clone();
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let result = matchmaking_service::set_consolidation(&table_id, enabled).await;
+                    link.send_message(GameMsg::ConsentSet(result.map_err(|error| error.message)));
+                });
+                true
+            }
+            GameMsg::ConsentSet(result) => {
+                self.consent_busy = false;
+                match result {
+                    Ok(enabled) => {
+                        self.system(if enabled {
+                            "You allowed the server to move you to a busier table when you are alone here"
+                        } else {
+                            "You will stay at this table when you are alone here"
+                        });
+                    }
+                    Err(error) => self.consent_error = Some(error),
+                }
+                true
+            }
+            GameMsg::DismissArrival => {
+                self.arrival = None;
                 true
             }
             GameMsg::TakeOver => {
@@ -1265,6 +1427,10 @@ impl Component for GamePage {
             GameMsg::Left => {
                 self.socket = None;
                 self.connected = false;
+                if !self.is_tournament() {
+                    // The seat matchmaking may have funded is given up.
+                    matchmaking_service::forget_funded_seat(&ctx.props().room_id);
+                }
                 if let Some(navigator) = ctx.link().navigator() {
                     navigator.push(&self.home_route());
                 }
@@ -1294,6 +1460,11 @@ impl Component for GamePage {
                 let Some(amount) = self.rebuy_amount() else { return false };
                 if self.stand.is_some() || self.rest_joining {
                     return false;
+                }
+                if let Some(hold) = launch::funding_hold().or_else(|| self.move_hold()) {
+                    self.action_error = Some(hold);
+                    self.action_error_at = now();
+                    return true;
                 }
                 if self.sat_out.is_some() {
                     self.rest_join(ctx, amount);
@@ -1358,6 +1529,24 @@ impl Component for GamePage {
             self.hand_note = None;
             self.error = None;
             self.action_error = None;
+            self.refusal = None;
+            self.bare_refusals = 0;
+            self.event_closed = false;
+            self.halted = false;
+            self.retry = None;
+            self.reconnects = 0;
+            self.move_state = launch::MoveState::Idle;
+            self.move_timer = None;
+            self.seat_check = false;
+            self.seat_reloads = 0;
+            self.consent_busy = false;
+            self.consent_error = None;
+            self.config = None;
+            self.club = None;
+            self.buy_in.clear();
+            self.rebuy_input.clear();
+            self.room = ctx.props().room_id.clone();
+            self.arrival = launch::take_arrival(&ctx.props().room_id);
             self.stage = Stage::Loading;
             self.load_table(ctx);
         }
@@ -1562,7 +1751,7 @@ impl GamePage {
         let password = self.password.clone();
         wasm_bindgen_futures::spawn_local(async move {
             let result = table_service::join_table(&table_id, amount, Some(&password)).await;
-            link.send_message(GameMsg::Joined(result.map_err(error_text)));
+            link.send_message(GameMsg::Joined(result.map_err(|error| join_error(error, launch::Asked::Rebuy))));
         });
     }
 
@@ -1606,7 +1795,7 @@ impl GamePage {
             let _ = table_service::leave_table(&table_id).await;
             drop(socket);
             let result = table_service::join_table(&table_id, amount, Some(&password)).await;
-            link.send_message(GameMsg::Joined(result.map_err(error_text)));
+            link.send_message(GameMsg::Joined(result.map_err(|error| join_error(error, launch::Asked::Rebuy))));
         });
     }
 
@@ -1778,6 +1967,7 @@ impl GamePage {
         self.tourney = tournament::Tourney::default();
         // A cash seat is settled by the server; the wallet has changed.
         auth_service::forget_wallet();
+        matchmaking_service::forget_funded_seat(&self.room);
     }
 
     /// Friends can be invited from here: a seated player at a public cash
@@ -1806,6 +1996,11 @@ impl GamePage {
     fn open_socket(&mut self, ctx: &Context<Self>) {
         self.connected = false;
         self.socket = None;
+        if self.event_closed {
+            // `TOURNAMENT_CLOSED`: the event's tables take no connections.
+            return;
+        }
+        self.refusal = None;
         self.synced_at = None;
         self.state_version = None;
         self.synced_version = None;
@@ -2092,6 +2287,7 @@ impl GamePage {
             TableEvent::Synced { players, mut game, tourney } => {
                 self.synced_version = self.state_version;
                 self.session_rechecks = 0;
+                self.bare_refusals = 0;
                 self.settle_doubt();
                 if !self.take_tournament_state(ctx, tourney, &players) {
                     return true;
@@ -2174,6 +2370,10 @@ impl GamePage {
                         self.rest_join(ctx, amount);
                     }
                     _ => {
+                        if cashed_out {
+                            // The seat matchmaking may have funded is gone.
+                            matchmaking_service::forget_funded_seat(&ctx.props().room_id);
+                        }
                         self.sat_out = Some(away);
                         self.rebuy_input = self.buy_in_for(chip_count).to_string();
                         self.hole_cards.clear();
@@ -2292,6 +2492,20 @@ impl GamePage {
             TableEvent::TournamentEliminated { player_id, place, prize } => {
                 return self.note_elimination(&player_id, place, prize);
             }
+            TableEvent::ServiceStatus(frame) => {
+                // The shell keeps the status; maintenance, a freeze or a
+                // switched-off feature shows through it. Nothing at the
+                // table is hidden or stopped by this frame.
+                status_service::note_frame(&frame);
+            }
+            TableEvent::Refused(refusal) => return self.refused(ctx, refusal, true),
+            TableEvent::Gated { code, message } => self.gated(&code, &message),
+            TableEvent::TableMoved { source_table_id, table_id, seat_index } => {
+                let here = ctx.props().room_id.clone();
+                let (state, step) = launch::on_frame(&self.move_state, &here, &source_table_id, &table_id, seat_index);
+                self.move_state = state;
+                return self.move_step(ctx, step);
+            }
             TableEvent::Error(error) => {
                 self.action_pending = false;
                 self.action_sent_at = None;
@@ -2339,6 +2553,18 @@ impl GamePage {
                 // check of the sign-in or to a reconnect.
                 let cause = CloseCause::of(code, &reason);
                 let limit = self.limit_hit.take();
+                if self.refusal.take().is_some() {
+                    // The frame before this close said why, and the page
+                    // has acted on it already.
+                    return true;
+                }
+                if matches!(self.move_state, launch::MoveState::Going { .. }) {
+                    return false;
+                }
+                if let Some(refusal) = Refusal::of_close(code, &reason) {
+                    // The frame was lost; the close's own reason says it.
+                    return self.refused(ctx, refusal, false);
+                }
                 if cause == CloseCause::UnknownBoard || (!opened && self.socket_board.is_some() && code == 4000) {
                     // The table a spectator had chosen is gone; connect
                     // again on table one, without counting a failure.
@@ -2391,25 +2617,7 @@ impl GamePage {
                     // with has run out or been revoked. Ask the server once
                     // (that also renews the tokens when it can) and stop if
                     // the sign-in is really gone.
-                    self.retry = None;
-                    self.session_rechecks += 1;
-                    if self.session_rechecks > 2 {
-                        self.halted = true;
-                        self.error = Some("The server keeps ending this table connection as \"Session expired\". Sign out and in again to continue.".to_string());
-                        return true;
-                    }
-                    self.system("The server ended this connection (session expired); checking your sign-in");
-                    let link = ctx.link().clone();
-                    wasm_bindgen_futures::spawn_local(async move {
-                        let result = match auth_service::refresh_stored_user().await {
-                            Ok(_) => Some(true),
-                            Err(PokerError::AuthenticationError(_)) => Some(false),
-                            Err(_) if !auth_service::is_signed_in() => Some(false),
-                            Err(_) => None,
-                        };
-                        link.send_message(GameMsg::CredentialsChecked(result));
-                    });
-                    return true;
+                    return self.check_sign_in(ctx, "The server ended this connection (session expired); checking your sign-in");
                 }
                 if code == 1009 {
                     // A message of ours was too large or not text. Sending
@@ -2485,6 +2693,24 @@ impl GamePage {
                     self.retry = None;
                     self.system("This table was opened in another tab or device");
                     return true;
+                }
+                match launch::revalidate_for(code) {
+                    // 4001 with no frame and no reason: the sign-in is
+                    // checked before anything connects again.
+                    Some(launch::Revalidate::SignIn) => return self.check_sign_in(ctx, "The table closed the connection without saying why; checking your sign-in"),
+                    Some(launch::Revalidate::Table) => {
+                        // The lookup below says whether the table is still
+                        // there for us; twice without a state in between
+                        // is enough.
+                        self.bare_refusals += 1;
+                        if self.bare_refusals > 2 {
+                            self.retry = None;
+                            self.halted = true;
+                            self.error = Some("The table keeps refusing this connection without saying why (code 4000). It will not reconnect by itself: go back to the lobby and open the table again.".to_string());
+                            return true;
+                        }
+                    }
+                    None => {}
                 }
                 // Reload the table: that either reconnects us or, if the seat
                 // is gone, returns to the buy-in step.
@@ -2601,14 +2827,34 @@ impl GamePage {
                 // The server gave our seat up. Keep watching: the board and
                 // the result of the hand stay on screen, and the controls
                 // offer a new buy-in.
-                let why = if was_broke { Away::Bust } else { Away::Removed };
+                let draining = status_service::maintenance().is_some_and(|window| window.active);
+                let why = if was_broke {
+                    Away::Bust
+                } else if draining {
+                    Away::Maintenance
+                } else if self.can_be_moved() {
+                    Away::Moving
+                } else {
+                    Away::Removed
+                };
                 self.sat_out = Some(SatOut { chips: 0, seat: old_seat, why });
                 self.hole_cards.clear();
-                self.system(if was_broke {
-                    "You are out of chips and the server gave up your seat"
-                } else {
-                    "The server gave up your seat"
+                self.system(match why {
+                    Away::Bust => "You are out of chips and the server gave up your seat",
+                    Away::Maintenance => "Maintenance began: the table settled after the hand and your chips went back to your wallet",
+                    Away::Moving => "The table released your seat; checking whether you were moved to a busier table",
+                    _ => "The server gave up your seat",
                 });
+                // The stack was settled by the server: the wallet changed.
+                auth_service::forget_wallet();
+                matchmaking_service::forget_funded_seat(&ctx.props().room_id);
+                if why == Away::Moving && self.move_state == launch::MoveState::Idle {
+                    self.move_state = launch::MoveState::Released {
+                        checks: 0,
+                        known: matchmaking_service::last_match().map(|last| last.id),
+                    };
+                    self.move_check_in(ctx, 2_500);
+                }
             }
             None if self.stand.is_none() && self.sat_out.is_none() && !self.leaving && !self.rest_joining => {
                 // Connected without ever having had a seat here.

@@ -22,6 +22,14 @@
 //   {"type":"club_changed","clubId","action","unread","silent":true}
 //   {"type":"friendship_changed","ref","unread","silent":true}
 //   {"type":"preferences_changed","unread","silent":true}
+//   {"type":"matchmaking_changed","kind","unread","silent":true}
+//       the player's matchmaking ticket, offer or seat changed. `kind` is
+//       `seat_offered`, `offer_expired` or `table_move` when an inbox item
+//       was stored with it, `refresh` when not (tables notifications off).
+//       It is permission for nothing: the lobby reads its status again.
+// And one that is not about the inbox at all:
+//   {"type":"service_status","payload":{…public launch status…}}
+//       handed to `status_service::note_frame`.
 //
 // The socket is opened when a player is signed in, kept across pages, and
 // closed with every piece of state cleared when the session ends or changes
@@ -36,6 +44,9 @@
 //                             (`club_changed`; `action` is "inbox" when it is
 //                             only a club_* item arriving or going away)
 //   `primo-preferences`       the notification settings changed elsewhere
+//   `primo-matchmaking`       CustomEvent, detail `{kind}`: read
+//                             `GET /api/matchmaking` again
+//   `primo-status`            (from `status_service`) the launch status changed
 //   `primo-inbox`             the inbox, toasts or link state changed
 use std::cell::RefCell;
 
@@ -67,6 +78,11 @@ pub const CLUB_EVENT: &str = "primo-club";
 pub const FRIENDSHIP_EVENT: &str = "primo-friendship";
 /// The notification settings were changed on another tab or device.
 pub const PREFERENCES_EVENT: &str = "primo-preferences";
+/// `CustomEvent` on `window`, detail `{kind}`: the player's matchmaking
+/// ticket, offer or seat changed (`matchmaking_changed`). `kind` is
+/// `seat_offered`, `offer_expired`, `table_move` or `refresh`. Whoever shows
+/// matchmaking reads its status again; the event never funds a seat.
+pub const MATCHMAKING_EVENT: &str = "primo-matchmaking";
 /// Inbox, toasts or connection state changed (for this module's own UI).
 pub const INBOX_EVENT: &str = "primo-inbox";
 
@@ -164,6 +180,10 @@ pub enum Frame {
     FriendshipChanged { reference: String, unread: u32 },
     /// Silent: the notification settings changed on another connection.
     PreferencesChanged { unread: u32 },
+    /// Silent: the player's matchmaking ticket, offer or seat changed.
+    MatchmakingChanged { kind: String, unread: Option<u32> },
+    /// The public launch status (the whole frame, for `status_service`).
+    ServiceStatus(Value),
     /// Anything else: ignored, so a newer server can add frame types.
     Unknown,
 }
@@ -207,6 +227,13 @@ pub fn parse_frame(text: &str) -> Frame {
             None => Frame::Unknown,
         },
         Some("preferences_changed") => unread().map_or(Frame::Unknown, |unread| Frame::PreferencesChanged { unread }),
+        // The badge is replaced when the frame carries a count; the lobby is
+        // told either way.
+        Some("matchmaking_changed") => Frame::MatchmakingChanged {
+            kind: value.get("kind").and_then(Value::as_str).map(str::trim).filter(|kind| !kind.is_empty()).unwrap_or("refresh").to_string(),
+            unread: unread(),
+        },
+        Some("service_status") if value.get("payload").is_some_and(Value::is_object) => Frame::ServiceStatus(value),
         Some("notification_sync") => Snapshot::from_value(&value).map_or(Frame::Unknown, Frame::Sync),
         Some("friend_presence") => match (
             value.get("playerId").and_then(Value::as_str),
@@ -243,6 +270,9 @@ pub enum Target {
     /// The challenges page (`progression` items about challenges and
     /// rewards only).
     Challenges,
+    /// The lobby, where the matchmaking panel shows the ticket: an offered
+    /// seat is accepted (and paid for) there, never by opening the table.
+    Seating,
     None,
 }
 
@@ -282,6 +312,15 @@ pub fn target(item: &Notification) -> Target {
     match item.kind.as_str() {
         kind if is_social(kind) => Target::Friends,
         "table_invite" | "seat_available" => reference().map_or(Target::None, Target::Table),
+        // An offer is accepted in the lobby after the amount is confirmed;
+        // a lapsed one is requested again there.
+        "seat_offered" | "offer_expired" => Target::Seating,
+        // A move that went through: the destination table (`ref`), where
+        // the seat is already funded. One that did not: the lobby.
+        "table_move" => match item.detail.get("state").and_then(Value::as_str) {
+            Some("seated") => reference().map_or(Target::Seating, Target::Table),
+            _ => Target::Seating,
+        },
         "tournament" | "tournament_result" => reference().map_or(Target::None, Target::Tournament),
         "support" => reference().map_or(Target::None, Target::Case),
         "security" => Target::Security,
@@ -315,6 +354,7 @@ pub fn action_label(target: &Target) -> &'static str {
         Target::ClubSeason(..) => "Open the season",
         Target::Progress => "See your progress",
         Target::Challenges => "See your challenges",
+        Target::Seating => "Review in the lobby",
         Target::None => "",
     }
 }
@@ -342,6 +382,13 @@ fn grouped(amount: i64) -> String {
     out
 }
 
+/// Unix milliseconds as "14:30:05 UTC" (an offer lasts at most a minute, so
+/// the date adds nothing).
+fn clock_text(value: Option<&Value>) -> Option<String> {
+    let millis = value?.as_f64().filter(|millis| *millis > 0.0)? as i64;
+    Some(chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis)?.format("%H:%M:%S UTC").to_string())
+}
+
 /// `detail.startsAt` (ISO text or Unix milliseconds) as "5 Mar 2027, 14:30 UTC".
 fn starts_text(detail: &Value) -> Option<String> {
     let rfc = match detail.get("startsAt")? {
@@ -367,6 +414,26 @@ pub fn describe(item: &Notification) -> String {
         "friend_rejected" => format!("{} declined your friend request.", who),
         "table_invite" => format!("{} invited you to a table. No seat is held for you.", who),
         "seat_available" => "A seat opened at a table you were watching. It may be taken before you get there.".to_string(),
+        // Matchmaking. None of these moves chips by being read or opened.
+        "seat_offered" => match clock_text(item.detail.get("expiresAt")) {
+            Some(until) => format!(
+                "A seat is being held for you until {}. Accepting it in the lobby takes the buy-in from your wallet; nothing is taken before that.",
+                until
+            ),
+            None => "A seat is being held for you for a short time. Accepting it in the lobby takes the buy-in from your wallet; nothing is taken before that."
+                .to_string(),
+        },
+        "offer_expired" => {
+            "The seat that was held for you was not accepted in time and has been released. No chips were taken.".to_string()
+        }
+        "table_move" => match item.detail.get("state").and_then(Value::as_str) {
+            Some("seated") => "You were moved to a busier table with your chips, as you allowed. Your seat there is already paid for.".to_string(),
+            Some("failed") => {
+                "A move to a busier table did not go through after your old seat was cashed out. Those chips are in your wallet and you are not seated."
+                    .to_string()
+            }
+            _ => "A move to another table is being checked. Do not buy in again; look at your seat and wallet in the lobby.".to_string(),
+        },
         "tournament" => "A tournament you entered starts soon.".to_string(),
         "tournament_result" => {
             let place = item.detail.get("place").and_then(Value::as_i64).filter(|place| *place > 0);
@@ -475,7 +542,7 @@ impl Preferences {
             "club_announcement" => self.in_app.announcements,
             "club_seat" => self.in_app.tables,
             "club_game" => self.in_app.tables || self.in_app.tournaments,
-            "table_invite" | "seat_available" => self.in_app.tables,
+            "table_invite" | "seat_available" | "seat_offered" | "offer_expired" | "table_move" => self.in_app.tables,
             "tournament" | "tournament_result" => self.in_app.tournaments,
             "support" => self.in_app.support,
             "announcement" | "service" => self.in_app.announcements,
@@ -1078,6 +1145,13 @@ fn connect(may_refresh: bool) {
                 silent(unread);
                 reload_preferences_then_announce();
             }
+            Frame::MatchmakingChanged { kind, unread } => {
+                if let Some(unread) = unread {
+                    silent(unread);
+                }
+                dispatch_detail(MATCHMAKING_EVENT, &[("kind", kind.as_str().into())]);
+            }
+            Frame::ServiceStatus(frame) => crate::services::status_service::note_frame(&frame),
             Frame::Unknown => {}
         }
     });
@@ -1542,6 +1616,57 @@ pub async fn mark_all_read() -> Result<(), PokerError> {
 }
 
 #[cfg(test)]
+mod matchmaking_tests {
+    use super::*;
+
+    fn item(kind: &str, reference: Option<&str>, detail: Value) -> Notification {
+        let mut value = json!({"id": 9, "kind": kind, "createdAt": "2026-12-30T10:00:00.000Z", "readAt": null, "detail": detail});
+        if let Some(reference) = reference {
+            value["ref"] = json!(reference);
+        }
+        Notification::from_value(&value).expect("an item")
+    }
+
+    #[test]
+    fn matchmaking_items_say_what_happened_and_lead_to_the_right_place() {
+        let table = "0b0e7a52-1c7e-4a0e-9a53-1f0d7c1b2a11";
+        // An offer: accepted in the lobby, never by opening the table.
+        let offered = item("seat_offered", Some(table), json!({"ticketId": "t1", "expiresAt": 1_798_641_439_000u64}));
+        assert_eq!(target(&offered), Target::Seating);
+        assert_eq!(action_label(&Target::Seating), "Review in the lobby");
+        let text = describe(&offered);
+        assert!(text.contains("until 14:37:19 UTC") && text.contains("nothing is taken before that"), "{}", text);
+        assert!(!text.contains('$') && !text.contains(table));
+        assert!(describe(&item("seat_offered", Some(table), json!({}))).contains("for a short time"));
+        // Lapsed.
+        let expired = item("offer_expired", Some(table), json!({"ticketId": "t1"}));
+        assert_eq!(target(&expired), Target::Seating);
+        assert!(describe(&expired).contains("No chips were taken"));
+        // Moved: the destination table, already funded.
+        let moved = item("table_move", Some(table), json!({"sourceTableId": "old", "state": "seated", "seatIndex": 2, "buyIn": 180}));
+        assert_eq!(target(&moved), Target::Table(table.to_string()));
+        assert!(describe(&moved).contains("already paid for"));
+        // A move rejected after settlement: chips in the wallet, not seated.
+        let failed = item("table_move", Some(table), json!({"sourceTableId": "old", "state": "failed", "status": 409, "code": "SEAT_TAKEN"}));
+        assert_eq!(target(&failed), Target::Seating);
+        assert!(describe(&failed).contains("in your wallet") && describe(&failed).contains("not seated"));
+        // Anything uncertain never suggests buying in again.
+        let unsure = item("table_move", Some(table), json!({"state": "pending"}));
+        assert_eq!(target(&unsure), Target::Seating);
+        assert!(describe(&unsure).contains("Do not buy in again"));
+        // All three follow the tables category.
+        let mut preferences = Preferences::default();
+        for kind in ["seat_offered", "offer_expired", "table_move"] {
+            assert!(preferences.allows(kind));
+        }
+        preferences.in_app.tables = false;
+        for kind in ["seat_offered", "offer_expired", "table_move"] {
+            assert!(!preferences.allows(kind), "{}", kind);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -1980,6 +2105,20 @@ mod tests {
             Frame::ClubChanged { club_id: "c1".into(), action: "role".into(), unread: 1 }
         );
         assert_eq!(parse_frame(r#"{"type":"club_changed","action":"role","unread":1}"#), Frame::Unknown);
+        // Matchmaking: silent, with or without an inbox item behind it.
+        assert_eq!(
+            parse_frame(r#"{"type":"matchmaking_changed","kind":"seat_offered","unread":2,"silent":true}"#),
+            Frame::MatchmakingChanged { kind: "seat_offered".into(), unread: Some(2) }
+        );
+        assert_eq!(
+            parse_frame(r#"{"type":"matchmaking_changed","kind":"refresh","unread":0,"silent":true}"#),
+            Frame::MatchmakingChanged { kind: "refresh".into(), unread: Some(0) }
+        );
+        assert_eq!(parse_frame(r#"{"type":"matchmaking_changed"}"#), Frame::MatchmakingChanged { kind: "refresh".into(), unread: None });
+        // The launch status is passed on whole.
+        let status = r#"{"type":"service_status","payload":{"revision":34,"serverTime":5,"registration":"open","financialFreeze":true,"maintenance":null,"features":{}}}"#;
+        assert!(matches!(parse_frame(status), Frame::ServiceStatus(frame) if frame["payload"]["revision"] == 34));
+        assert_eq!(parse_frame(r#"{"type":"service_status"}"#), Frame::Unknown);
         assert_eq!(
             parse_frame(r#"{"type":"friendship_changed","ref":"50","unread":0,"silent":true}"#),
             Frame::FriendshipChanged { reference: "50".into(), unread: 0 }

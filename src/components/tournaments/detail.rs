@@ -71,6 +71,8 @@ pub enum Msg {
     Done(Action, Result<(), String>),
     /// `primo-club` with the club it is about, when the event names one.
     ClubChanged(Option<String>),
+    /// The launch status changed: entry may switch on or off.
+    StatusChanged,
     SetConsent(bool),
     ConfirmCancel(bool),
     ConfirmRemove(Option<String>),
@@ -107,6 +109,7 @@ pub struct TournamentPage {
     now: f64,
     _poll: Interval,
     _clock: Interval,
+    _status: Option<gloo_events::EventListener>,
     /// `primo-club`: the player's role or membership in a club changed.
     _club_listener: Option<gloo_events::EventListener>,
 }
@@ -114,6 +117,11 @@ pub struct TournamentPage {
 /// A backend refusal in the player's terms.
 /// The second value is false for a refusal this page has no advice for.
 fn friendly(action: &Action, message: String) -> (String, bool) {
+    // A launch refusal (maintenance, freeze, switch, capacity) is already
+    // the shared sentence and needs no further advice.
+    if crate::services::status_service::CODES.iter().any(|code| crate::services::status_service::explain(code) == Some(message.as_str())) {
+        return (message, true);
+    }
     let text = match (action, message.as_str()) {
         (Action::Register, "Already seated") => "You are already registered for this tournament.",
         (Action::JoinWaitlist, "Already seated") => "You are already registered or on the waiting list.",
@@ -126,7 +134,7 @@ fn friendly(action: &Action, message: String) -> (String, bool) {
         (Action::JoinWaitlist, "Waitlist unavailable") => {
             "The waiting list is not open right now: registration is paused, a place has just opened, or the waiting list is full."
         }
-        (_, "Only the creator can manage registration") => "Only the organiser can do that.",
+        (_, "Only the creator can manage registration") | (_, tournaments::ORGANISER_ONLY) => tournaments::ORGANISER_ONLY,
         (_, tournaments::CLUB_MANAGER_ONLY) => tournaments::CLUB_MANAGER_ONLY,
         (_, "Club membership required") => "Only active members of the club can do that. You are no longer one.",
         (_, "Tournament closed") => "This club tournament has ended.",
@@ -234,6 +242,7 @@ impl Component for TournamentPage {
             now: now_ms(),
             _poll: poll,
             _clock: clock,
+            _status: crate::components::lobby::lobby_data::on_launch_status(ctx.link().callback(|_| Msg::StatusChanged)),
             _club_listener: web_sys::window().map(|window| {
                 let link = ctx.link().clone();
                 gloo_events::EventListener::new(&window, crate::services::notification_service::CLUB_EVENT, move |event| {
@@ -287,6 +296,7 @@ impl Component for TournamentPage {
                 }
                 false
             }
+            Msg::StatusChanged => true,
             Msg::Second => {
                 self.now = now_ms();
                 // Countdowns only run before the start.
@@ -532,6 +542,9 @@ impl Component for TournamentPage {
         };
         let busy = self.busy.is_some();
         let doing = |action: &Action| self.busy.as_ref() == Some(action);
+        // Entry costs chips: off while tournaments are switched off, during
+        // maintenance and while chip movements are frozen.
+        let entry_blocked = crate::components::lobby::lobby_data::tournament_entry_blocked();
         let act = |action: Action| link.callback(move |_: MouseEvent| Msg::Do(action.clone()));
         let error_in = |creator_panel: bool| {
             self.action_error
@@ -659,7 +672,10 @@ impl Component for TournamentPage {
                                 if short { {" If your bankroll does not cover the buy-in when a place opens, you are skipped."} }
                             </p>
                             <div class="tournament-actions">
-                                <button type="button" class="lobby-btn primary tournament-waitlist" disabled={busy || !self.waitlist_consent}
+                                if let Some(reason) = entry_blocked {
+                                    <p class="lobby-hint warning launch-blocked" role="status">{reason}</p>
+                                }
+                                <button type="button" class="lobby-btn primary tournament-waitlist" disabled={busy || !self.waitlist_consent || entry_blocked.is_some()}
                                     onclick={act(Action::JoinWaitlist)}>
                                     { if doing(&Action::JoinWaitlist) { "Joining…" } else { "Join the waiting list" } }
                                 </button>
@@ -697,7 +713,10 @@ impl Component for TournamentPage {
                                 if short { {format!(" That is {} short of the buy-in.", chips_text(t.buy_in - bankroll.unwrap_or(0)))} }
                             </p>
                             <div class="tournament-actions">
-                                <button type="button" class="lobby-btn primary tournament-register" disabled={busy || short} onclick={act(Action::Register)}>
+                                if let Some(reason) = entry_blocked {
+                                    <p class="lobby-hint warning launch-blocked" role="status">{reason}</p>
+                                }
+                                <button type="button" class="lobby-btn primary tournament-register" disabled={busy || short || entry_blocked.is_some()} onclick={act(Action::Register)}>
                                     { if doing(&Action::Register) { "Registering…".to_string() }
                                       else if short { "Not enough chips".to_string() }
                                       else { format!("Register for {} chips", chips(t.buy_in)) } }

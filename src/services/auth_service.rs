@@ -503,18 +503,54 @@ pub async fn login(username: &str, password: &str, remember: bool) -> Result<Use
     Ok(start_session(response, remember, None).await)
 }
 
-/// Create an account and sign in. New accounts are remembered on this device.
+/// How many characters an invitation code has.
+pub const INVITE_CODE_LENGTH: usize = 32;
+
+/// Check an invitation code as typed: `Ok(None)` when the field was left
+/// empty, `Ok(Some(code))` for exactly 32 lowercase hexadecimal characters
+/// (spaces around it, as a paste brings, are dropped), otherwise what is
+/// wrong with it. Nothing is changed for the player: a code in capitals is
+/// not the code they were given.
+pub fn invite_code(typed: &str) -> Result<Option<String>, String> {
+    let code = typed.trim();
+    if code.is_empty() {
+        return Ok(None);
+    }
+    let length = code.chars().count();
+    if length != INVITE_CODE_LENGTH {
+        return Err(format!("An invitation code has exactly {} characters; this has {}. Paste it exactly as you received it.", INVITE_CODE_LENGTH, length));
+    }
+    if !code.bytes().all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err("An invitation code uses only the digits 0 to 9 and the lower-case letters a to f. Paste it exactly as you received it.".to_string());
+    }
+    Ok(Some(code.to_string()))
+}
+
+/// The body of `POST /api/auth/register`. `inviteCode` is present only when
+/// a code is used: an empty one would be refused as an invalid invitation.
+fn register_body(username: &str, email: &str, password: &str, invite: Option<&str>) -> Value {
+    let mut body = json!({
+        "username": username.trim(),
+        "email": email.trim(),
+        "password": password,
+    });
+    if let Some(code) = invite.map(str::trim).filter(|code| !code.is_empty()) {
+        body["inviteCode"] = json!(code);
+    }
+    body
+}
+
+/// Create an account and sign in. New accounts are remembered on this
+/// device. The invitation code travels in the request body only: it is
+/// never put in an address, in storage or in a log.
 pub async fn register(
     username: &str,
     email: &str,
     password: &str,
     display_name: &str,
+    invite: Option<&str>,
 ) -> Result<User, PokerError> {
-    let body = json!({
-        "username": username.trim(),
-        "email": email.trim(),
-        "password": password,
-    });
+    let body = register_body(username, email, password, invite);
     let response: AuthResponse = api::post("/api/auth/register", &body, Auth::None).await?;
     Ok(start_session(response, true, Some(display_name)).await)
 }
@@ -844,6 +880,46 @@ pub async fn update_profile(username: Option<&str>, email: Option<&str>) -> Resu
     }
     store_user(&user);
     Ok(user)
+}
+
+#[cfg(test)]
+mod invite_tests {
+    use super::*;
+
+    #[test]
+    fn an_invitation_code_is_exactly_32_lowercase_hex() {
+        let code = "0123456789abcdef0123456789abcdef";
+        assert_eq!(invite_code(code), Ok(Some(code.to_string())));
+        assert_eq!(invite_code(&format!("  {}\n", code)), Ok(Some(code.to_string())), "a paste with spaces around it");
+        assert_eq!(invite_code(""), Ok(None));
+        assert_eq!(invite_code("   "), Ok(None), "left empty: no code");
+        for wrong in [
+            "0123456789abcdef0123456789abcde",   // 31
+            "0123456789abcdef0123456789abcdef0", // 33
+            "0123456789ABCDEF0123456789ABCDEF",  // capitals
+            "0123456789abcdeg0123456789abcdef",  // g
+            "0123456789abcdef 123456789abcdef",  // a space inside
+            "0123456789abcdef-0123456789abcde",
+            "xyz",
+        ] {
+            assert!(invite_code(wrong).is_err(), "{:?}", wrong);
+        }
+        assert!(invite_code("xyz").unwrap_err().contains("this has 3"));
+        // The message never repeats the code.
+        assert!(!invite_code("0123456789ABCDEF0123456789ABCDEF").unwrap_err().contains("ABCDEF"));
+    }
+
+    #[test]
+    fn the_invite_key_is_left_out_when_no_code_is_used() {
+        let plain = register_body(" pt_a ", " a@example.com ", "Secret12!x", None);
+        assert_eq!(plain, json!({"username": "pt_a", "email": "a@example.com", "password": "Secret12!x"}));
+        assert!(plain.get("inviteCode").is_none());
+        assert!(register_body("pt_a", "a@example.com", "Secret12!x", Some("")).get("inviteCode").is_none());
+        assert!(register_body("pt_a", "a@example.com", "Secret12!x", Some("  ")).get("inviteCode").is_none());
+        let with = register_body("pt_a", "a@example.com", "Secret12!x", Some("0123456789abcdef0123456789abcdef"));
+        assert_eq!(with["inviteCode"], "0123456789abcdef0123456789abcdef");
+        assert_eq!(with.as_object().unwrap().len(), 4);
+    }
 }
 
 #[cfg(test)]

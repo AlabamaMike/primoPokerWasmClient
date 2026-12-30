@@ -705,3 +705,27 @@
     color: #cbd5e1;
     letter-spacing: 0;
 }
+
+/* Registration by invitation, and registration closed */
+.auth-mode-note,
+.auth-closed {
+    margin: 0 0 1rem;
+    padding: 0.7rem 0.9rem;
+    border: 1px solid rgba(246, 210, 122, 0.5);
+    border-radius: 10px;
+    background: rgba(246, 210, 122, 0.08);
+    color: #f1f5f9;
+    font-size: 0.95rem;
+}
+
+.auth-closed p {
+    margin: 0 0 0.9rem;
+}
+
+.auth-closed .auth-footer-text {
+    margin: 0;
+}
+
+.auth-button-link {
+    text-decoration: none;
+}

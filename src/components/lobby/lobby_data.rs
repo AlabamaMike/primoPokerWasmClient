@@ -83,12 +83,23 @@ pub struct LobbyTable {
     /// Table statistics from the listing (0 when the server has none yet).
     pub avg_pot: i64,
     pub hands_per_hour: i64,
+    /// Players on this table's waitlist (`waitingList`).
     pub waiting: i64,
+    /// Seats a player can take right now (`seats.available`): free seats
+    /// minus those reserved or held for waiting players. `None` when the
+    /// row does not say (a table looked up by id, an old server).
+    pub available: Option<i64>,
 }
 
 impl LobbyTable {
     pub fn is_full(&self) -> bool {
         self.room.current_players >= self.room.max_players
+    }
+
+    /// Every free seat is reserved or held for a waiting player: an
+    /// ordinary join would be refused with `SEAT_HELD`.
+    pub fn seats_held(&self) -> bool {
+        !self.is_full() && self.available.is_some_and(|available| available <= 0)
     }
 
     pub fn seat_of(&self, player_id: &str) -> Option<&SeatedPlayer> {
@@ -214,6 +225,7 @@ pub async fn fetch_table(table_id: &str) -> Result<Option<LobbyTable>, PokerErro
         avg_pot: 0,
         hands_per_hour: 0,
         waiting: 0,
+        available: None,
     }))
 }
 
@@ -268,6 +280,7 @@ fn table_from_listing(entry: &Value) -> Option<LobbyTable> {
         avg_pot: number(statistics.and_then(|s| s.get("avgPot"))).unwrap_or(0),
         hands_per_hour: number(statistics.and_then(|s| s.get("handsPerHour"))).unwrap_or(0),
         waiting: number(entry.get("waitingList")).unwrap_or(0),
+        available: number(seats.and_then(|s| s.get("available"))),
     })
 }
 
@@ -474,6 +487,7 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
                 avg_pot: listing.avg_pot,
                 hands_per_hour: listing.hands_per_hour,
                 waiting: listing.waiting,
+                available: listing.available,
                 ..detail.clone()
             }),
             (Some(listing), None) => Some(listing.clone()),
@@ -496,6 +510,7 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
                 avg_pot: listing.avg_pot,
                 hands_per_hour: listing.hands_per_hour,
                 waiting: listing.waiting,
+                available: listing.available,
                 ..detail.clone()
             },
             None => listing,
@@ -655,12 +670,62 @@ pub async fn join_with_password(table_id: &str, buy_in: i64, password: &str) -> 
 
 /// The message inside a backend error, without the error-kind prefix.
 pub fn error_text(error: PokerError) -> String {
+    if let Some(text) = coded_refusal(&error) {
+        return text;
+    }
     match error {
         PokerError::GameError(message)
         | PokerError::AuthenticationError(message)
         | PokerError::NetworkError(message) => message,
         other => other.to_string(),
     }
+}
+
+/// Re-render when the launch status changes (a feature switch, a freeze,
+/// maintenance starting or ending). Keep the listener for as long as the
+/// page lives.
+pub fn on_launch_status(callback: yew::Callback<()>) -> Option<gloo_events::EventListener> {
+    let window = web_sys::window()?;
+    Some(gloo_events::EventListener::new(&window, crate::services::status_service::STATUS_EVENT, move |_| callback.emit(())))
+}
+
+/// Why a new cash table cannot be created right now, if it cannot.
+pub fn new_table_blocked() -> Option<&'static str> {
+    crate::services::status_service::feature_blocked(crate::services::status_service::Feature::NewTables)
+}
+
+/// Why a tournament cannot be created right now, if it cannot.
+pub fn tournaments_blocked() -> Option<&'static str> {
+    crate::services::status_service::feature_blocked(crate::services::status_service::Feature::Tournaments)
+}
+
+/// Why a tournament cannot be entered right now (registering reserves the
+/// buy-in; the waiting list does so when a place opens): the tournament
+/// switch or maintenance first, then the chip freeze.
+pub fn tournament_entry_blocked() -> Option<&'static str> {
+    tournaments_blocked().or_else(crate::services::status_service::funding_blocked)
+}
+
+/// Codes that read the same wherever they come up in the lobby pages
+/// (joining, creating, registering). `None` for any other code.
+pub fn coded_text(code: &str) -> Option<&'static str> {
+    match code {
+        "SEAT_HELD" => Some("The free seat is held for a player on the waitlist. Join the waitlist to get your turn; no chips were taken."),
+        "TOURNAMENT_FORBIDDEN" => Some("Only the organiser can do that."),
+        "INVALID_CLUB_INPUT" => Some("The club was not recognised. Open the club again and start from there."),
+        "PAYLOAD_TOO_LARGE" => Some("That is more than the server takes in one request. Shorten it and try again."),
+        _ => crate::services::status_service::explain(code),
+    }
+}
+
+/// The sentence for a refusal whose code has one (see `coded_text`). A
+/// launch code also makes the launch status be read again; nothing is
+/// retried. Ask right after the call failed.
+pub fn coded_refusal(error: &PokerError) -> Option<String> {
+    let code = api::error_code(error)?;
+    let text = coded_text(&code)?;
+    let _ = crate::services::status_service::rejected(&code);
+    Some(text.to_string())
 }
 
 /// Pull a table id out of what a player pasted: a bare id or a `/game/<id>`
@@ -856,7 +921,7 @@ pub fn pick_quick_join(
         .iter()
         .filter(|table| {
             // Private tables need their password, so they are never picked.
-            !table.is_full() && !table.room.is_private && table.seat_of(my_id).is_none()
+            !table.is_full() && !table.seats_held() && !table.room.is_private && table.seat_of(my_id).is_none()
         })
         .collect();
     if open.is_empty() {
@@ -2067,6 +2132,26 @@ pub fn page_hidden() -> bool {
 #[cfg(test)]
 mod release_5a1_tests {
     use super::*;
+
+    #[test]
+    fn coded_refusals_have_one_sentence_everywhere() {
+        // Phase 7A.1 V2, V3, V5 and the held seat of 7C.
+        assert!(coded_text("SEAT_HELD").unwrap().contains("held for a player on the waitlist"));
+        assert!(coded_text("SEAT_HELD").unwrap().contains("no chips were taken"));
+        assert_eq!(coded_text("TOURNAMENT_FORBIDDEN"), Some(crate::services::tournament_service::ORGANISER_ONLY));
+        assert!(coded_text("INVALID_CLUB_INPUT").unwrap().contains("club was not recognised"));
+        assert!(coded_text("PAYLOAD_TOO_LARGE").unwrap().contains("Shorten it"));
+        // The launch codes of 7A use the site-wide sentences.
+        for code in ["PLAYER_CAPACITY", "FEATURE_DISABLED", "FINANCIAL_FREEZE", "MAINTENANCE"] {
+            assert_eq!(coded_text(code), crate::services::status_service::explain(code), "{}", code);
+            assert!(coded_text(code).is_some(), "{}", code);
+        }
+        // Codes with their own handling elsewhere are left alone.
+        for code in ["CLUB_FORBIDDEN", "MATCH_CONFLICT", "INVALID_PAGINATION", "SOMETHING_NEW", ""] {
+            assert_eq!(coded_text(code), None, "{}", code);
+        }
+    }
+
 
     #[test]
     fn close_refusals_are_explained() {

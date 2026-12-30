@@ -426,6 +426,15 @@ fn deposit_limit_text(limit: Option<u64>, until_reset_ms: Option<f64>) -> String
 
 fn chips_failure(error: &PokerError, adding: bool) -> String {
     let code = crate::services::api::error_code(error);
+    // Deposits switched off, chip movements suspended, maintenance: the same
+    // sentence as everywhere, and the status is read again so the buttons
+    // follow. Nothing is sent again by itself.
+    if let Some(text) = code.as_deref().and_then(crate::services::status_service::rejected) {
+        return match (code.as_deref(), adding) {
+            (Some("FEATURE_DISABLED"), true) => format!("{} Nothing was added.", crate::services::status_service::Feature::Deposits.off_text()),
+            _ => format!("{} Nothing was {}.", text, if adding { "added" } else { "removed" }),
+        };
+    }
     if code.as_deref() == Some("DAILY_DEPOSIT_LIMIT") {
         let until = crate::services::api::error_reset_at(error).map(|at| at - js_sys::Date::now());
         return deposit_limit_text(crate::services::api::error_limit(error), until);
@@ -462,6 +471,12 @@ fn chips_failure(error: &PokerError, adding: bool) -> String {
 /// Add or remove play chips.
 #[function_component(ChipsForm)]
 fn chips_form(props: &ChipsFormProps) -> Html {
+    // The launch status decides what can be started: deposits have their own
+    // switch; both directions stop for a suspension and during maintenance.
+    // The balance above stays as it is.
+    crate::components::status::use_status();
+    let add_blocked = crate::services::status_service::feature_blocked(crate::services::status_service::Feature::Deposits);
+    let remove_blocked = crate::services::status_service::funding_blocked();
     let amount = use_state(String::new);
     let error = use_state(|| None::<String>);
     let status = use_state(|| Saved::Idle);
@@ -481,6 +496,17 @@ fn chips_form(props: &ChipsFormProps) -> Html {
         Callback::from(move |event: MouseEvent| {
             event.prevent_default();
             if *status == Saved::Saving {
+                return;
+            }
+            // Checked again at the click: the status may have changed since
+            // the buttons were drawn.
+            let blocked = if adding {
+                crate::services::status_service::feature_blocked(crate::services::status_service::Feature::Deposits)
+            } else {
+                crate::services::status_service::funding_blocked()
+            };
+            if let Some(reason) = blocked {
+                status.set(Saved::Failed(reason.to_string()));
                 return;
             }
             let limit = if adding { validation::DEPOSIT_MAX } else { validation::WITHDRAW_MAX };
@@ -531,12 +557,17 @@ fn chips_form(props: &ChipsFormProps) -> Html {
                 value={(*amount).clone()}
                 on_input={on_input}
                 error={(*error).clone()}
-                disabled={busy}
+                disabled={busy || (add_blocked.is_some() && remove_blocked.is_some())}
             />
             <div class="chips-actions">
-                <button type="submit" class="btn btn-secondary" id="chips-add" onclick={run(true)} disabled={busy}>{"Add chips"}</button>
-                <button type="button" class="btn btn-secondary" id="chips-remove" onclick={run(false)} disabled={busy}>{"Remove chips"}</button>
+                <button type="submit" class="btn btn-secondary" id="chips-add" onclick={run(true)} disabled={busy || add_blocked.is_some()}
+                    aria-describedby={add_blocked.map(|_| "chips-blocked")}>{"Add chips"}</button>
+                <button type="button" class="btn btn-secondary" id="chips-remove" onclick={run(false)} disabled={busy || remove_blocked.is_some()}
+                    aria-describedby={remove_blocked.map(|_| "chips-blocked")}>{"Remove chips"}</button>
             </div>
+            if let Some(reason) = remove_blocked.or(add_blocked) {
+                <crate::components::status::BlockedNote id="chips-blocked" reason={reason} />
+            }
             { status_line(&status) }
         </form>
     }

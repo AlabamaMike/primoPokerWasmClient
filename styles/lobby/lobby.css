@@ -1544,3 +1544,194 @@
 /* Phase 6D: the title a player wears, under the name in the profile dialog. */
 .profile-worn-title { margin: 0.1rem 0 0; }
 .profile-worn-title:empty { display: none; }
+
+/* ---------- Matchmaking: Quick Seat, queue, ticket ---------- */
+.lobby-page .match-panel {
+    margin-top: 1rem;
+    padding: 1rem 1.25rem;
+    background: var(--lb-panel);
+    border: 1px solid var(--lb-border);
+    border-radius: var(--lb-radius);
+    min-width: 0;
+}
+
+.lobby-page .match-panel-head h3 {
+    margin: 0;
+    font-size: 1.05rem;
+}
+
+.lobby-page .match-panel-sub {
+    margin: 0.2rem 0 0;
+    color: var(--lb-muted);
+    font-size: 0.85rem;
+}
+
+.lobby-page .match-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.6rem;
+    margin-top: 0.85rem;
+}
+
+.lobby-page .match-loading,
+.lobby-page .match-blocked {
+    color: var(--lb-muted);
+    font-size: 0.85rem;
+}
+
+.lobby-page .match-blocked {
+    margin: 0.85rem 0 0;
+    color: var(--lb-amber);
+}
+
+.lobby-page .match-ticket,
+.lobby-page .match-unresolved,
+.lobby-page .match-last {
+    margin-top: 0.85rem;
+    padding: 0.8rem 1rem;
+    border: 1px solid var(--lb-border);
+    border-radius: 10px;
+    background: var(--lb-panel-raised);
+    overflow-wrap: anywhere;
+}
+
+.lobby-page .match-ticket h4,
+.lobby-page .match-unresolved h4 {
+    margin: 0 0 0.3rem;
+    font-size: 1rem;
+}
+
+.lobby-page .match-ticket p,
+.lobby-page .match-unresolved p {
+    margin: 0.3rem 0 0;
+    font-size: 0.88rem;
+}
+
+.lobby-page .match-ticket .match-rules {
+    color: var(--lb-muted);
+}
+
+.lobby-page .match-ticket.offered {
+    border-color: var(--lb-amber);
+    box-shadow: 0 0 0 1px var(--lb-amber) inset;
+}
+
+.lobby-page .match-ticket.expired {
+    opacity: 0.85;
+}
+
+.lobby-page .match-unresolved {
+    border-color: var(--lb-amber);
+}
+
+.lobby-page .match-clock {
+    font-variant-numeric: tabular-nums;
+    font-weight: 700;
+}
+
+.lobby-page .match-ticket.offered .match-clock {
+    font-size: 1.1rem;
+    color: #fde68a;
+}
+
+.lobby-page .match-ticket-actions,
+.lobby-page .match-unresolved-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.7rem;
+}
+
+.lobby-page .match-last {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    font-size: 0.88rem;
+}
+
+.lobby-page .match-receipt {
+    font-size: 0.8rem;
+    overflow-wrap: anywhere;
+}
+
+.lobby-page .match-dialog .match-form-row {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 0 0.85rem;
+}
+
+.lobby-page .match-dialog .match-form-row.three {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.lobby-page .match-dialog .lobby-select,
+.lobby-page .match-dialog .lobby-input {
+    width: 100%;
+    box-sizing: border-box;
+}
+
+.lobby-page .match-check {
+    display: flex;
+    align-items: flex-start;
+    gap: 0.55rem;
+    margin-bottom: 0.8rem;
+    font-size: 0.9rem;
+    cursor: pointer;
+}
+
+.lobby-page .match-check input {
+    margin-top: 0.2rem;
+    flex: none;
+}
+
+.lobby-page .match-check small {
+    display: block;
+    margin-top: 0.15rem;
+    color: var(--lb-muted);
+    font-size: 0.8rem;
+}
+
+.lobby-page .match-money {
+    margin: 0.4rem 0 0;
+    padding: 0.6rem 0.8rem;
+    border-left: 3px solid var(--lb-amber);
+    background: var(--lb-panel-raised);
+    border-radius: 6px;
+    font-size: 0.88rem;
+}
+
+.lobby-page .match-dialog .match-countdown {
+    margin: 0.6rem 0 0;
+    font-size: 0.9rem;
+}
+
+.lobby-page .match-no-match {
+    flex-wrap: wrap;
+    align-items: center;
+}
+
+.lobby-page .room-seat-open {
+    margin-left: 0.4rem;
+    color: var(--lb-muted);
+    font-size: 0.78rem;
+}
+
+.lobby-page .room-note.queued-note {
+    color: #fde68a;
+}
+
+@media (max-width: 520px) {
+    .lobby-page .match-dialog .match-form-row,
+    .lobby-page .match-dialog .match-form-row.three {
+        grid-template-columns: minmax(0, 1fr);
+    }
+
+    .lobby-page .match-actions .lobby-btn,
+    .lobby-page .match-ticket-actions .lobby-btn,
+    .lobby-page .match-unresolved-actions .lobby-btn {
+        flex: 1 1 100%;
+    }
+}

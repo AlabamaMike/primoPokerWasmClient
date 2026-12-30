@@ -12,6 +12,9 @@ pub struct HomePageProps {
 
 #[function_component(HomePage)]
 pub fn home_page(props: &HomePageProps) -> Html {
+    crate::components::status::use_status();
+    let registration_closed =
+        crate::services::status_service::registration() == Some(crate::services::status_service::Registration::Closed);
     html! {
         <div class="home-page">
             <section class="hero-section">
@@ -28,14 +31,21 @@ pub fn home_page(props: &HomePageProps) -> Html {
                             {"Your profile"}
                         </Link<AppRoute>>
                     } else {
-                        <Link<AppRoute> to={AppRoute::Register} classes="btn btn-primary btn-large">
-                            {"Create account"}
-                        </Link<AppRoute>>
+                        if !registration_closed {
+                            <Link<AppRoute> to={AppRoute::Register} classes="btn btn-primary btn-large">
+                                {"Create account"}
+                            </Link<AppRoute>>
+                        }
                         <Link<AppRoute> to={AppRoute::Login} classes="btn btn-secondary btn-large">
                             {"Sign in"}
                         </Link<AppRoute>>
                     }
                 </div>
+                if registration_closed && !props.signed_in {
+                    <p class="hero-note" id="home-registration-closed" role="status">
+                        {crate::services::status_service::explain("REGISTRATION_CLOSED").unwrap_or_default()}
+                    </p>
+                }
                 <p class="hero-note">
                     {"Play chips only. New to the game? "}
                     <Link<AppRoute> to={AppRoute::Rules}>{"Read the rules"}</Link<AppRoute>>
@@ -225,6 +235,18 @@ pub fn help_page() -> Html {
                     <li>{"Tick \"Remember me\" to stay signed in on this device after closing the browser. Without it, the session ends when you close the tab."}</li>
                     <li>{"You stay signed in while you keep playing: the session is renewed in the background. If it can no longer be renewed you are asked to sign in again and then returned to where you were."}</li>
                     <li>{"Keep your password somewhere safe."}</li>
+                    <li>{"Registration can be open, by invitation or closed. When it is by invitation, the Create account form asks for your invitation code: 32 characters, the digits 0 to 9 and the letters a to f. Paste it exactly as you received it. A code that is mistyped, expired, withdrawn or used up gets the same answer, so ask whoever invited you for a new one. When registration is open the code is optional; when it is closed the form is not offered, and signing in and password recovery still work. There is also a daily limit on new accounts, which resets at midnight UTC."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2 id="service-notices">{"Maintenance and service notices"}</h2>
+                <ul>
+                    <li>{"A coloured bar under the top of every page announces maintenance before it starts, with a countdown and the staff's message, and stays while it runs with the time it should end. The times come from the server's clock, not your device's."}</li>
+                    <li>{"During maintenance no new seats, games, registrations or chip movements are started and chat is paused. A hand in play is always finished first: the action clock, the result and the settlement stay on screen. Then a cash table settles and your chips go back to your wallet; a tournament keeps your entry and carries on after the maintenance."}</li>
+                    <li>{"\"Chip movements are suspended\" means deposits, chip removal and new buy-ins are paused for everyone. Your balance is safe and still shown. To take chips off a table during a suspension, leave the table."}</li>
+                    <li>{"Single features can be switched off for a while: creating tables, tournaments, deposits, transfers or chat. The control is then disabled with a note saying so. If you were refused while this page still offered something, it reads the current state again; nothing involving chips is ever repeated by itself afterwards, so check your balance and do it again yourself if you still want to."}</li>
+                    <li>{"When every player place is taken you are asked to wait until a seated player leaves. No chips are taken for a seat you did not get."}</li>
                 </ul>
             </section>
 
@@ -246,7 +268,7 @@ pub fn help_page() -> Html {
                 <ul>
                     <li>{"All chips are play chips. They cannot be bought, sold or cashed out for money."}</li>
                     <li>{"The chips you can play with are shown next to your name at the top of every page. Chips reserved for a seat or a tournament entry are not included; your profile shows available, reserved and total chips, and your transactions. Each transaction names its table or tournament and shows the chips available afterwards, with the reserved and total amounts when some were reserved. Transactions from before the server kept that split show one total that includes reserved chips."}</li>
-                    <li>{"On your profile you can add chips to your bankroll or remove them. The server limits how many chips can be moved in a day."}</li>
+                    <li>{"On your profile you can add chips to your bankroll or remove them. The server limits how many chips can be moved in a day. Adding chips can be switched off, and both are paused during maintenance or while chip movements are suspended; the buttons are then disabled and a note says why."}</li>
                 </ul>
             </section>
 
@@ -332,6 +354,7 @@ pub fn help_page() -> Html {
                 <h2 id="support">{"Support, reports and appeals"}</h2>
                 <ul>
                     <li>{"\"Support\" at the top of the page lists your cases. Use New case to ask for help, report another player or appeal a decision. Staff answer in the case; you can reply there, and reopen a case after it was resolved."}</li>
+                    <li>{"Feedback (at the bottom of every page, and on the Support page) is for telling the team what is broken, what could be better or how playing here feels. Choose the kind and the part of the game, add a rating from 1 to 5 if you like, and write a subject and a message of up to 2,000 characters. Only what you write is sent: no cards, table details, device details or logs are attached. Each feedback opens a support conversation where staff can answer, and counts towards the limit of 10 cases in 24 hours. If no answer comes back when you send it, the page looks at your cases first and only offers to send again when it is sure the feedback did not arrive. An unsent text is kept while you stay signed in and is gone when you sign out."}</li>
                     <li>{"A report needs the player it is about: start it from that player's profile, or from the table. The player is not told who reported them. You can open up to 10 cases in 24 hours."}</li>
                     <li>{"If your account is suspended or banned you cannot sign in: with the right password, the sign-in page says which of the two applies and when it ends, or that it lasts until staff lift it. Use \"Send an appeal\" there: it asks for your username or email and your password with the appeal, signs nobody in and does not store the password. Keep the appeal reference it shows; you need it to read the answer later."}</li>
                 </ul>
@@ -389,8 +412,9 @@ pub fn help_page() -> Html {
             <section>
                 <h2 id="notifications">{"Notifications"}</h2>
                 <ul>
-                    <li>{"The bell at the top lists what happened while you were looking elsewhere: friend requests and their answers, table invitations, a seat opening at a table you asked to watch, club invitations, requests, announcements and new club games, tournament reminders and results, new levels and badges, support updates, announcements and security alerts. The number is how many you have not read. Items are kept for 30 days."}</li>
+                    <li>{"The bell at the top lists what happened while you were looking elsewhere: friend requests and their answers, table invitations, a seat opening at a table you asked to watch, a seat offered to you from a waiting list, an offer that lapsed, a move to another table, club invitations, requests, announcements and new club games, tournament reminders and results, new levels and badges, support updates, announcements and security alerts. The number is how many you have not read. Items are kept for 30 days."}</li>
                     <li>{"New items also pop up briefly in a corner while you are signed in. They never take the keyboard, can be closed with the cross, and are held back while it is your turn to act at a table. Everything that pops up is also in the list."}</li>
+                    <li>{"A seat offered to you from a waiting list is held for a short time, at most a minute. The notification takes you to the lobby, where you see the amount and accept; chips leave your wallet only when you accept there, never by reading or opening the notification. If the offer has lapsed by the time you look, nothing was taken. These follow the same setting as table invitations: with that switched off you get no alert for an offered seat."}</li>
                     <li>{"An invitation or an open seat is not a reservation. The table is looked at again when you follow the item: if it has closed or filled up in the meantime you are told so, and no chips are held for you."}</li>
                     <li>{"Marking an item read, or everything read, applies to all your tabs and devices at once."}</li>
                     <li>{"On your profile, under Notifications in the app, choose which kinds are delivered and set quiet time (one hour, eight hours or until tomorrow morning). During quiet time nothing pops up and friends' online status is not pushed to you; items are kept and delivered when quiet time ends or you switch it off. Things that only change what you may do (a friend request being withdrawn, your role in a club changing, settings saved on another device) still update the page quietly during quiet time, without a pop-up. Security alerts cannot be turned off. These choices are separate from the optional emails."}</li>

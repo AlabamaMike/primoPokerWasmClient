@@ -15,6 +15,10 @@ pub struct HeaderProps {
 
 #[function_component(Header)]
 pub fn header(props: &HeaderProps) -> Html {
+    // Registration closed: the sign-up link goes, sign-in stays.
+    crate::components::status::use_status();
+    let registration_closed =
+        crate::services::status_service::registration() == Some(crate::services::status_service::Registration::Closed);
     let navigator = use_navigator();
     let route = use_route::<AppRoute>();
     let signing_out = use_state(|| false);
@@ -127,9 +131,11 @@ pub fn header(props: &HeaderProps) -> Html {
                         </div>
                     } else {
                         {nav_link(AppRoute::Login, "Sign in")}
-                        <Link<AppRoute> to={AppRoute::Register} classes="nav-link nav-cta">
-                            {"Create account"}
-                        </Link<AppRoute>>
+                        if !registration_closed {
+                            <Link<AppRoute> to={AppRoute::Register} classes="nav-link nav-cta">
+                                {"Create account"}
+                            </Link<AppRoute>>
+                        }
                     }
                 </div>
             </nav>
@@ -147,6 +153,7 @@ pub fn footer() -> Html {
                 <nav class="footer-links" aria-label="Footer">
                     <Link<AppRoute> to={AppRoute::Rules}>{"Poker rules"}</Link<AppRoute>>
                     <Link<AppRoute> to={AppRoute::Help}>{"Help"}</Link<AppRoute>>
+                    <Link<AppRoute> to={AppRoute::Feedback}>{"Feedback"}</Link<AppRoute>>
                 </nav>
                 <p class="footer-note">{"Play-chip poker. No real money is involved."}</p>
             </div>

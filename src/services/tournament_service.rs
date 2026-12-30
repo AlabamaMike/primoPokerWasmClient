@@ -339,6 +339,10 @@ pub fn club_hosting_refusal(code: Option<&str>, message: &str) -> Option<String>
     }
 }
 
+/// What anyone but the organiser is told when they try to manage a public
+/// tournament (`403 TOURNAMENT_FORBIDDEN`).
+pub const ORGANISER_ONLY: &str = "Only the organiser can do that.";
+
 /// What a club member who is not a manager is told when they try to manage
 /// a club event (`403 CLUB_FORBIDDEN`).
 pub const CLUB_MANAGER_ONLY: &str = "Only a manager or the owner of the club can do that.";
@@ -348,6 +352,7 @@ pub const CLUB_MANAGER_ONLY: &str = "Only a manager or the owner of the club can
 pub fn action_error_text(error: PokerError) -> String {
     match api::error_code(&error).as_deref() {
         Some("CLUB_FORBIDDEN") => CLUB_MANAGER_ONLY.to_string(),
+        Some("TOURNAMENT_FORBIDDEN") => ORGANISER_ONLY.to_string(),
         _ => error_text(error),
     }
 }
@@ -490,6 +495,9 @@ pub async fn cancel(id: &str) -> Result<Tournament, PokerError> {
 
 /// The message inside a backend error, without the error-kind prefix.
 pub fn error_text(error: PokerError) -> String {
+    if let Some(text) = crate::components::lobby::lobby_data::coded_refusal(&error) {
+        return text;
+    }
     match error {
         PokerError::GameError(message)
         | PokerError::AuthenticationError(message)

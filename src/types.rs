@@ -56,6 +56,8 @@ pub enum AppRoute {
     /// `name=<username>`, `game=<uuid>` (all optional).
     #[at("/support/new")]
     SupportNew,
+    #[at("/feedback")]
+    Feedback,
     /// One case with its thread.
     #[at("/support/:id")]
     SupportCase { id: String },
