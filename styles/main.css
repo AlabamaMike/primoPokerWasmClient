@@ -18,6 +18,7 @@
 @import url('./clubs.css');
 @import url('./progression.css');
 @import url('./statistics.css');
+@import url('./cosmetics.css');
 /* Import visual enhancements last to ensure they override base styles */
 @import url('./visual-enhancements.css');
 /* CSS Reset and Base Styles */

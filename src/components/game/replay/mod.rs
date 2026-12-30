@@ -22,6 +22,7 @@ use web_sys::HtmlInputElement;
 use yew::prelude::*;
 
 use super::view::{card_back, card_face, seat_position};
+use crate::components::cosmetics::{FramedAvatar, TitleText};
 use crate::services::protocol::CardDto;
 use crate::services::replay_service::{
     self, chips_text, price_text, CardSource, Equity, Replay, ReplayError, CALL_PRICE_EXPLAINED, EQUITY_EXPLAINED, EQUITY_LIMITS,
@@ -442,7 +443,11 @@ impl HandReplay {
                     if seat.big_blind { <span class="pp-badge" title="Big blind">{"BB"}</span> }
                     if seat.all_in { <span class="pp-badge allin">{"All in"}</span> }
                 </div>
-                <div class="pp-seat-name" title={seat.name.clone()}>{&seat.name}</div>
+                <div class="pp-seat-who">
+                    <FramedAvatar class="pp-seat-frame" player_id={Some(seat.id.clone())} initial={seat.name.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()} />
+                    <div class="pp-seat-name" title={seat.name.clone()}>{&seat.name}</div>
+                </div>
+                <TitleText class="pp-seat-title" player_id={Some(seat.id.clone())} />
                 <div class="pp-seat-chips">{chips_text(seat.stack)}</div>
                 {cards}
                 {status}

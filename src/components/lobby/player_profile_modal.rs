@@ -231,6 +231,13 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
         })
     };
 
+    // What the player wears comes with the public profile this dialog reads
+    // anyway: no request of its own, and nothing for a private profile.
+    let worn = match &*profile {
+        Loaded::Ready(ProfileInfo::Public { equipped, .. }, _) => equipped.clone(),
+        _ => Default::default(),
+    };
+
     let public_name = match &*profile {
         Loaded::Ready(ProfileInfo::Public { display_name, .. }, _)
             if !display_name.trim().is_empty() && *display_name != player.username =>
@@ -269,12 +276,19 @@ pub fn player_profile_modal(props: &PlayerProfileModalProps) -> Html {
                 <span class="focus-sentinel" tabindex="0" aria-hidden="true" onfocus={wrap_to(&last)}></span>
                 <header class="lobby-dialog-head">
                     <div class="profile-identity">
-                        <span class="player-avatar large" aria-hidden="true">{initial(&title)}</span>
+                        <crate::components::cosmetics::FramedAvatar frame={worn.frame.clone()} class="profile-framed">
+                            <span class="player-avatar large" aria-hidden="true">{initial(&title)}</span>
+                        </crate::components::cosmetics::FramedAvatar>
                         <div>
                             <h3 id="player-profile-title">
                                 {&title}
                                 if is_me { <span class="player-row-you">{" (you)"}</span> }
                             </h3>
+                            if worn.title.is_some() {
+                                <p class="profile-sub profile-worn-title">
+                                    <crate::components::cosmetics::TitleText title={worn.title.clone()} />
+                                </p>
+                            }
                             if public_name.is_some() {
                                 <p class="profile-sub">{format!("@{}", player.username)}</p>
                             }

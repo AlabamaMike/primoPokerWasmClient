@@ -8,6 +8,7 @@ use super::{
     hand_rank, money, now, Away, ChatNote, ClubGone, GameMsg, GamePage, LogKind, Stage, Stand, StandReason, Wager, CHAT_MAX_LEN,
     FINISHED_GRACE_MS, MAX_REPAIR_ATTEMPTS, MAX_RESEAT_ATTEMPTS,
 };
+use crate::components::cosmetics::{FramedAvatar, TitleText};
 use crate::components::lobby::InviteFriendsDialog;
 use crate::services::api;
 use crate::services::protocol::{CardDto, MuteEnd, PlayerDto};
@@ -513,7 +514,12 @@ impl GamePage {
                     if is_big_blind { <span class="pp-badge" title="Big blind">{"BB"}</span> }
                     if betting && in_hand && player.chips <= 0 { <span class="pp-badge allin">{"All in"}</span> }
                 </div>
-                <div class="pp-seat-name" title={player.username.clone()}>{&player.username}</div>
+                <div class="pp-seat-who">
+                    // Drawn only when the player wears a frame (see game.css).
+                    <FramedAvatar class="pp-seat-frame" player_id={Some(player.id.clone())} initial={player.username.chars().next().map(|c| c.to_uppercase().to_string()).unwrap_or_default()} />
+                    <div class="pp-seat-name" title={player.username.clone()}>{&player.username}</div>
+                </div>
+                <TitleText class="pp-seat-title" player_id={Some(player.id.clone())} />
                 if !is_me && self.user.is_some() {
                     <a class="pp-seat-report" target="_blank" rel="opener"
                         href={report_href(self.game.as_ref().and_then(|game| game.game_id.as_deref()), Some((&player.id, &player.username)))}

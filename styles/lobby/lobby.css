@@ -1540,3 +1540,7 @@
 .lobby-page .lobby-statistics-link:focus-visible {
     color: var(--lb-text);
 }
+
+/* Phase 6D: the title a player wears, under the name in the profile dialog. */
+.profile-worn-title { margin: 0.1rem 0 0; }
+.profile-worn-title:empty { display: none; }

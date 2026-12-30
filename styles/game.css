@@ -371,6 +371,45 @@
     color: var(--pp-gold);
 }
 
+/* Cosmetic rewards at a seat (the shared pieces of cosmetics.css). The
+   name's row holds a small initial disc only for a player who wears a
+   frame: the ring is the frame. A worn title is one short line under the
+   name. A player who wears nothing looks exactly as before. */
+.pp-game-page .pp-seat-who {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 0.25rem;
+    max-width: 100%;
+    min-width: 0;
+}
+.pp-game-page .pp-seat-who .pp-seat-name { min-width: 0; }
+.pp-game-page .pp-seat-frame { --cz-size: 0.95rem; margin: -2px 0; }
+.pp-game-page .pp-seat-frame:not(.cz-framed) { display: none; }
+.pp-game-page .pp-seat-title {
+    display: block;
+    max-width: 100%;
+    margin-top: -3px;
+    font-size: 0.66rem;
+    line-height: 1.15;
+}
+@media (max-width: 640px) {
+    /* The seats are packed here and one more line would push them into each
+       other: the title stays for screen readers, the frame's ring stays
+       visible. The full title is on the player's profile. */
+    .pp-game-page .pp-seat-title {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+    }
+}
+.pp-game-page .pp-seat.folded .pp-seat-title,
+.pp-game-page .pp-seat.folded .pp-seat-frame { opacity: 0.6; }
+
 .pp-game-page .pp-seat-chips {
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
     font-size: 0.82rem;
@@ -1016,6 +1055,7 @@
 .pp-game-page .pp-progress-level { font-weight: 700; color: #fde68a; }
 .pp-game-page .pp-progress-badge { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 0.35rem; }
 .pp-game-page .pp-progress-label { color: var(--pp-muted); }
+.pp-game-page .pp-progress-challenge { font-weight: 600; color: #fde68a; overflow-wrap: anywhere; }
 .pp-game-page .pp-progress-link { margin-left: auto; color: #fde68a; font-weight: 600; white-space: nowrap; }
 .pp-game-page .pp-tourney-progress { color: inherit; font-weight: 600; text-decoration: underline; white-space: nowrap; }
 .pp-game-page .pp-progress-link:focus-visible,

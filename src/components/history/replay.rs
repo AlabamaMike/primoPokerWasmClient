@@ -302,9 +302,13 @@ pub fn hand_replay_page(props: &HandReplayPageProps) -> Html {
 
 /// Where and when the hand was played, from the replay itself.
 fn summary(replay: &Replay) -> Html {
-    let place = replay.table_name.clone().unwrap_or_else(|| {
-        if replay.is_tournament() { "Tournament".to_string() } else { "Cash table".to_string() }
-    });
+    // An older record without a name is identified by its table id (the
+    // format is its own line below); with neither, a dash.
+    let (place, named) = match (&replay.table_name, &replay.table_id) {
+        (Some(name), _) => (name.clone(), true),
+        (None, Some(id)) => (format!("Table {}", id), false),
+        (None, None) => ("–".to_string(), false),
+    };
     let when = replay
         .completed_at
         .and_then(|millis| chrono::DateTime::<chrono::Utc>::from_timestamp_millis(millis as i64))
@@ -315,7 +319,7 @@ fn summary(replay: &Replay) -> Html {
     };
     html! {
         <dl class="hh-facts hrp-facts" data-testid="replay-summary">
-            <div><dt>{"Table"}</dt><dd class="hh-place-name">{place}</dd></div>
+            <div><dt>{"Table"}</dt><dd class={classes!("hh-place-name", (!named).then_some("hrp-table-id"))} data-named={named.to_string()}>{place}</dd></div>
             <div><dt>{"Game"}</dt><dd>{history_service::game_label(&replay.game_type)}</dd></div>
             <div><dt>{"Format"}</dt><dd>{history_service::format_label(&replay.format)}</dd></div>
             <div><dt>{"Blinds (chips)"}</dt><dd>{blinds}</dd></div>

@@ -684,6 +684,11 @@ pub struct Notice {
     pub level: Option<u64>,
     pub level_up: bool,
     pub badges: Vec<String>,
+    /// Challenge occurrences completed (`detail.challengeCompletions`), as
+    /// `(objective id, startsAt)`, each once.
+    pub challenges: Vec<(String, i64)>,
+    /// Cosmetics newly unlocked (`detail.cosmeticIds`).
+    pub cosmetics: Vec<String>,
 }
 
 impl Notice {
@@ -698,12 +703,51 @@ impl Notice {
                 .and_then(Value::as_array)
                 .map(|ids| ids.iter().filter_map(Value::as_str).map(str::to_string).collect())
                 .unwrap_or_default(),
+            challenges: {
+                let mut seen = Vec::<(String, i64)>::new();
+                for entry in detail.get("challengeCompletions").and_then(Value::as_array).into_iter().flatten() {
+                    let Some(id) = entry.get("id").and_then(Value::as_str).filter(|id| !id.is_empty()) else { continue };
+                    let key = (id.to_string(), entry.get("startsAt").and_then(Value::as_f64).unwrap_or(0.0) as i64);
+                    if !seen.contains(&key) {
+                        seen.push(key);
+                    }
+                }
+                seen
+            },
+            cosmetics: {
+                let mut seen = Vec::<String>::new();
+                for id in detail.get("cosmeticIds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                    if !id.is_empty() && !seen.iter().any(|known| known == id) {
+                        seen.push(id.to_string());
+                    }
+                }
+                seen
+            },
         }
     }
 
-    /// The notice as one or two plain sentences. `name` turns a badge id
-    /// into its catalog name, when the catalog is known.
+    /// True when the notice is about challenges or rewards and neither a
+    /// level nor a badge.
+    pub fn only_challenges(&self) -> bool {
+        (!self.challenges.is_empty() || !self.cosmetics.is_empty()) && !self.level_up && self.badges.is_empty()
+    }
+
+    /// The notice as plain sentences. `name` turns a badge id into its
+    /// catalog name, when the catalog is known; challenges and rewards are
+    /// named from the challenge catalog the same way.
     pub fn text(&self, name: impl Fn(&str) -> Option<String>) -> String {
+        use crate::services::challenge_service;
+        self.text_with(name, challenge_service::objective_name, challenge_service::cosmetic_label)
+    }
+
+    /// `text` with every name source given: `badge` and `challenge` answer
+    /// a name, `cosmetic` a label such as "Ember frame".
+    pub fn text_with(
+        &self,
+        name: impl Fn(&str) -> Option<String>,
+        challenge: impl Fn(&str) -> Option<String>,
+        cosmetic: impl Fn(&str) -> Option<String>,
+    ) -> String {
         let mut parts = Vec::new();
         if self.level_up {
             parts.push(match self.level {
@@ -724,6 +768,32 @@ impl Notice {
                 format!("You earned {} new badges.", self.badges.len())
             });
         }
+        if !self.challenges.is_empty() {
+            let names: Vec<String> = self.challenges.iter().filter_map(|(id, _)| challenge(id)).collect();
+            parts.push(if names.len() == self.challenges.len() {
+                match names.as_slice() {
+                    [one] => format!("You completed the challenge {}.", one),
+                    many => format!("You completed {} challenges: {}.", many.len(), many.join(", ")),
+                }
+            } else if self.challenges.len() == 1 {
+                "You completed a challenge.".to_string()
+            } else {
+                format!("You completed {} challenges.", self.challenges.len())
+            });
+        }
+        if !self.cosmetics.is_empty() {
+            let labels: Vec<String> = self.cosmetics.iter().filter_map(|id| cosmetic(id)).collect();
+            parts.push(if labels.len() == self.cosmetics.len() {
+                match labels.as_slice() {
+                    [one] => format!("You unlocked the {}.", one),
+                    many => format!("You unlocked {} rewards: {}.", many.len(), many.join(", ")),
+                }
+            } else if self.cosmetics.len() == 1 {
+                "You unlocked a new reward.".to_string()
+            } else {
+                format!("You unlocked {} new rewards.", self.cosmetics.len())
+            });
+        }
         if parts.is_empty() {
             "Your progress was updated.".to_string()
         } else {
@@ -735,6 +805,44 @@ impl Notice {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_notice_can_carry_a_level_badges_challenges_and_rewards() {
+        let detail = json!({"xp": 110, "level": 2, "levelUp": true, "badges": ["first-hand", "first-win"],
+            "challengeCompletions": [{"id": "daily-deal", "startsAt": 1798588800000u64}, {"id": "weekly-hands", "startsAt": 1798416000000u64},
+                {"id": "daily-deal", "startsAt": 1798588800000u64}],
+            "cosmeticIds": ["regular", "tidal", "stargazer", "regular"]});
+        let notice = Notice::from_detail(&detail);
+        assert_eq!(notice.challenges, vec![("daily-deal".to_string(), 1798588800000), ("weekly-hands".to_string(), 1798416000000)], "each occurrence once");
+        assert_eq!(notice.cosmetics, ids(&["regular", "tidal", "stargazer"]));
+        assert!(!notice.only_challenges());
+        let badge = |id: &str| Some(id.to_uppercase());
+        let challenge = |id: &str| Some(match id { "daily-deal" => "First deal", _ => "Ten hands" }.to_string());
+        let cosmetic = |id: &str| Some(match id { "regular" => "Table Regular title", "tidal" => "Tidal frame", _ => "Stargazer title" }.to_string());
+        assert_eq!(
+            notice.text_with(badge, challenge, cosmetic),
+            "You reached level 2. You earned 2 badges: FIRST-HAND, FIRST-WIN. You completed 2 challenges: First deal, Ten hands. You unlocked 3 rewards: Table Regular title, Tidal frame, Stargazer title."
+        );
+        // Without the catalogs everything is counted, never an error or an id.
+        let none = |_: &str| None::<String>;
+        assert_eq!(
+            notice.text_with(none, none, none),
+            "You reached level 2. You earned 2 new badges. You completed 2 challenges. You unlocked 3 new rewards."
+        );
+        // The same occurrence next day is another one.
+        let two_days = Notice::from_detail(&json!({"challengeCompletions": [{"id": "daily-deal", "startsAt": 1}, {"id": "daily-deal", "startsAt": 2}]}));
+        assert_eq!(two_days.challenges.len(), 2);
+        // A challenge alone, as recorded from staging; the reward was already owned so none is listed.
+        let alone = Notice::from_detail(&json!({"xp": 20, "level": 1, "levelUp": false, "badges": [], "challengeCompletions": [{"id": "daily-pots", "startsAt": 1798588800000u64}], "cosmeticIds": ["ember"]}));
+        assert!(alone.only_challenges());
+        assert_eq!(alone.text_with(none, |_| Some("Double up".to_string()), |_| Some("Ember frame".to_string())), "You completed the challenge Double up. You unlocked the Ember frame.");
+        let owned = Notice::from_detail(&json!({"challengeCompletions": [{"id": "daily-pots", "startsAt": 5}], "cosmeticIds": []}));
+        assert_eq!(owned.text_with(none, none, none), "You completed a challenge.");
+        // Older notices have neither member.
+        let old = Notice::from_detail(&json!({"xp": 100, "level": 2, "levelUp": true, "badges": []}));
+        assert!(old.challenges.is_empty() && old.cosmetics.is_empty() && !old.only_challenges());
+        assert_eq!(old.text_with(none, none, none), "You reached level 2.");
+    }
 
     fn progression(xp: u64, start: u64, next: u64) -> Progression {
         Progression { level: 1, xp, level_start_xp: start, next_level_xp: next, ..Progression::default() }

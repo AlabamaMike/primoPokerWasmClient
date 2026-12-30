@@ -118,6 +118,7 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Clubs
                     | AppRoute::Club { .. }
                     | AppRoute::Progress
+                    | AppRoute::Challenges
                     | AppRoute::Statistics
                     | AppRoute::Support
                     | AppRoute::SupportNew
@@ -320,6 +321,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Clubs
             | AppRoute::Club { .. }
             | AppRoute::Progress
+            | AppRoute::Challenges
             | AppRoute::Statistics
             | AppRoute::Support
             | AppRoute::SupportNew
@@ -351,6 +353,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Clubs => html! { <crate::components::clubs::ClubsPage /> },
         AppRoute::Club { id } => html! { <crate::components::clubs::ClubPage {id} /> },
         AppRoute::Progress => html! { <crate::components::progression::ProgressPage /> },
+        AppRoute::Challenges => html! { <crate::components::challenges::ChallengesPage /> },
         AppRoute::Statistics => html! { <crate::components::statistics::StatisticsPage /> },
         AppRoute::Support => html! { <crate::components::support::SupportPage /> },
         AppRoute::SupportNew => html! { <crate::components::support::SupportNewPage /> },

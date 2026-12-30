@@ -609,3 +609,84 @@ fn an_uncalled_bet_left_in_the_pot_is_not_a_win() {
     assert_eq!(Steps(&multiway()).uncalled_in_pot(), None);
     assert_eq!(Steps(&heads_up()).uncalled_in_pot(), Some(("a".to_string(), 20)));
 }
+
+#[test]
+fn an_uncalled_bet_listed_as_a_refund_is_handed_back_once() {
+    // The guide's example for hands recorded from release 77020d9e5749:
+    // blinds 1 and 2, the small blind adds 6 to reach 7, the big blind folds.
+    // The frames show 9 in the pot; 5 come back as a refund, the contested
+    // pot is 4, each player paid 2 and the bettor's award is 4.
+    let replay = read(json!({
+        "gameId": "g5", "gameType": "texas_holdem", "format": "cash",
+        "dealerId": "a", "smallBlindId": "a", "bigBlindId": "b", "smallBlind": 1, "bigBlind": 2,
+        "blindPosts": [{ "playerId": "a", "type": "small_blind", "amount": 1 }, { "playerId": "b", "type": "big_blind", "amount": 2 }],
+        "seats": [{ "id": "a", "seat": 0, "username": "ann", "openingStack": 100 }, { "id": "b", "seat": 1, "username": "bob", "openingStack": 100 }],
+        "truncated": false,
+        "actions": [
+            frame(0, "pre_flop", "a", "raise", 6, true, &[], (3, 9), (99, 93), 1),
+            frame(1, "pre_flop", "b", "fold", 0, false, &[], (9, 9), (98, 98), 5),
+        ],
+        "decisions": [0],
+        "hero": { "playerId": "a", "cards": cards(&["Ah", "Ad"]), "source": "private", "netChips": 2 },
+        "settlement": {
+            "communityCards": [], "showdown": [], "pot": 4,
+            "pots": [{ "amount": 4, "eligible": ["a"], "awards": [{ "playerId": "a", "amount": 4 }] }],
+            "refunds": [{ "playerId": "a", "amount": 5 }], "winners": [{ "playerId": "a", "amount": 4 }],
+            "players": [{ "id": "a", "paid": 2, "award": 4 }, { "id": "b", "paid": 2, "award": 0 }]
+        }
+    }));
+    let steps = Steps(&replay);
+    assert_eq!((steps.net("a"), steps.net("b")), (Some(2), Some(-2)));
+    assert_eq!(steps.refund("a"), Some(5));
+    // The refund is the server's; nothing is derived from the action amounts.
+    assert_eq!(steps.uncalled_in_pot(), None);
+    // Before the result the gross movement is on the table: 9 in the pot.
+    let before = steps.table(steps.last() - 1);
+    assert_eq!(before.pot, Some(9));
+    assert_eq!(before.seats.iter().map(|seat| seat.stack).collect::<Vec<_>>(), [Some(93), Some(98)]);
+    let result = steps.table(steps.last());
+    assert_eq!(result.seats.iter().map(|seat| (seat.stack, seat.net)).collect::<Vec<_>>(), [(Some(102), Some(2)), (Some(98), Some(-2))]);
+    assert_eq!(
+        steps.result_lines(),
+        [
+            "ann: net +2 chips (put in 2, got 4)",
+            "bob: net -2 chips (put in 2, got 0)",
+            "ann gets an uncalled 5 back",
+            "Pot as recorded, 4: ann collects 4",
+        ]
+    );
+    assert_eq!(steps.result_summary(), "Result. Your net: +2 chips. Others: bob -2. Pot as recorded: 4.");
+    assert_eq!(steps.result_lines().iter().filter(|line| line.contains("back")).count(), 1);
+}
+
+#[test]
+fn incomplete_records_keep_their_order_and_show_card_backs() {
+    // The guide's missing-data table: a seat without username, seat number
+    // or opening stack keeps its place under a neutral label; cards that
+    // were not kept are card backs, also after the player folded.
+    let replay = read(json!({
+        "gameId": "g6", "gameType": "texas_holdem", "format": "cash",
+        "dealerId": "b", "smallBlindId": "b", "bigBlindId": "a", "smallBlind": 5, "bigBlind": 10,
+        "blindPosts": null,
+        "seats": [{ "id": "b" }, { "id": "a", "username": "ann" }],
+        "truncated": false,
+        "actions": [{ "index": 0, "phase": "pre_flop", "playerId": "a", "action": "fold", "automatic": false, "raised": false,
+            "chips": 0, "own": true, "opponents": 1, "board": [],
+            "potBefore": null, "potAfter": null, "stackBefore": null, "stackAfter": null, "toCall": null, "callCost": null, "callPrice": null }],
+        "decisions": [0],
+        "hero": { "playerId": "a", "cards": [], "source": "unavailable", "netChips": null },
+        "settlement": { "communityCards": [], "showdown": [], "pot": null, "pots": [], "refunds": [], "winners": [], "players": [] }
+    }));
+    let steps = Steps(&replay);
+    assert_eq!(steps.seat_order().iter().map(|seat| seat.id.as_str()).collect::<Vec<_>>(), ["b", "a"]);
+    assert_eq!((steps.name("b"), steps.name("a")), ("Player 1".to_string(), "ann".to_string()));
+    for pos in 0..=steps.last() {
+        let table = steps.table(pos);
+        assert_eq!(table.seats.iter().map(|seat| seat.stack).collect::<Vec<_>>(), [None, None]);
+        assert_eq!(table.pot, None);
+        assert!(matches!(table.seats[1].cards, SeatCards::Hidden(2)), "own cards are backs at {}", pos);
+    }
+    assert!(!replay.equity_available());
+    assert_eq!(steps.uncalled_in_pot(), None);
+    assert!(!steps.result_lines().iter().any(|line| line.contains("back")));
+}

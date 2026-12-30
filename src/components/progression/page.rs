@@ -388,6 +388,7 @@ pub fn progress_page() -> Html {
                                 { level_card(progress, catalog) }
                                 { totals_card(progress) }
                             </div>
+                            <crate::components::challenges::ChallengesTeaser />
                             { milestones_card(progress) }
                             <Showcase />
                             { collection_card(progress) }

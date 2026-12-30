@@ -107,6 +107,9 @@ pub fn profile_page() -> Html {
         let (server_profile, user) = (server_profile.clone(), user.clone());
         let profile_revision = profile_revision.clone();
         Callback::from(move |saved: Option<ServerProfile>| {
+            // Seats and rows show the player what others see, which depends
+            // on the profile being public.
+            crate::services::challenge_service::own_profile_changed(saved.as_ref().map(|profile| profile.is_public));
             server_profile.set(Remote::Ready(saved));
             user.set(auth_service::stored_user());
             profile_revision.set(profile_revision.wrapping_add(1));
@@ -138,9 +141,12 @@ pub fn profile_page() -> Html {
     html! {
         <div class="profile-page">
             <header class="profile-header">
-                <Avatar url={picture} {initial} />
+                <crate::components::cosmetics::FramedAvatar player_id={Some(current.id.to_string())} class="profile-framed">
+                    <Avatar url={picture.clone()} initial={initial.clone()} />
+                </crate::components::cosmetics::FramedAvatar>
                 <div class="profile-identity">
                     <h1 class="profile-name">{&current.display_name}</h1>
+                    <crate::components::cosmetics::TitleText player_id={Some(current.id.to_string())} class="profile-title" />
                     <p class="profile-username">{format!("@{}", current.username)}</p>
                     <p class="profile-meta">
                         {&current.email}
@@ -217,6 +223,14 @@ pub fn profile_page() -> Html {
                         </section>
                     },
                 } }
+
+                <crate::components::challenges::Collection
+                    player_id={current.id.to_string()}
+                    url={picture.clone()}
+                    initial={initial.clone()}
+                    name={current.display_name.clone()}
+                    refresh={reload.wrapping_add(*profile_revision)}
+                />
 
                 <crate::components::progression::Showcase
                     class="profile-card"
