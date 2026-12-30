@@ -19,6 +19,9 @@ thread_local! {
     /// Set once this page load has seen that the backend has no profiles,
     /// so the lookup is not repeated on every refresh.
     static PROFILES_MISSING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// The account whose server profile this page load has already read
+    /// (or is reading) for the stored user.
+    static PROFILE_READ_FOR: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
 }
 
 #[derive(Deserialize)]
@@ -704,7 +707,18 @@ async fn wallet_operation(path: &str, amount: i64) -> Result<(), PokerError> {
 
 /// The server-side profile, or `None` on a backend without profiles.
 pub async fn fetch_server_profile() -> Result<Option<ServerProfile>, PokerError> {
-    match api::get::<ServerProfile>("/api/profiles/me", Auth::Bearer).await {
+    // The same answer says what the player wears and whether others can
+    // see it: share it instead of letting that be read separately.
+    let ticket = crate::services::challenge_service::own_profile_read_begins();
+    let answer = api::get::<Value>("/api/profiles/me", Auth::Bearer).await;
+    crate::services::challenge_service::own_profile_read(ticket, answer.as_ref().ok());
+    if answer.is_ok() {
+        PROFILE_READ_FOR.with(|read| *read.borrow_mut() = stored_user().map(|user| user.id.to_string()));
+    }
+    let answer = answer.and_then(|value| {
+        serde_json::from_value::<ServerProfile>(value).map_err(PokerError::SerializationError)
+    });
+    match answer {
         Ok(profile) => {
             PROFILES_MISSING.with(|missing| missing.set(false));
             adopt_display_name(&profile.display_name);
@@ -777,12 +791,23 @@ pub async fn refresh_stored_user() -> Result<User, PokerError> {
     if let Ok(wallet) = fetch_wallet().await {
         apply_wallet(&mut user, &wallet);
     }
-    // Pick up a display name changed on another device (best effort).
-    if !PROFILES_MISSING.with(std::cell::Cell::get) {
-        if let Ok(Some(profile)) = fetch_server_profile().await {
-            if !profile.display_name.trim().is_empty() {
-                user.display_name = profile.display_name.trim().to_string();
+    // Pick up a display name changed on another device (best effort), once
+    // per session: pages refresh the stored user often, and the profile
+    // page reads the profile itself whenever it is opened.
+    let me = Some(user.id.to_string());
+    let unread = PROFILE_READ_FOR.with(|read| *read.borrow() != me);
+    if unread && !PROFILES_MISSING.with(std::cell::Cell::get) {
+        // Claimed before the request, so that two refreshes at once ask once.
+        PROFILE_READ_FOR.with(|read| *read.borrow_mut() = me);
+        match fetch_server_profile().await {
+            Ok(Some(profile)) => {
+                if !profile.display_name.trim().is_empty() {
+                    user.display_name = profile.display_name.trim().to_string();
+                }
             }
+            Ok(None) => {}
+            // Not read after all: the next refresh may try again.
+            Err(_) => PROFILE_READ_FOR.with(|read| *read.borrow_mut() = None),
         }
     }
     // The session may have ended while the requests were in flight.

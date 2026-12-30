@@ -2,8 +2,11 @@
 // so the UI does not care which generation of the backend it is talking to.
 //
 // * Tables. `load_lobby` lists every public table from `/api/lobby/tables`
-//   (paged with `limit` + `cursor`; the endpoint ignores filter parameters, so
-//   filtering and sorting stay client-side). `GET /api/tables/:id` is only
+//   (paged with `limit` + `cursor`, at most `LISTING_MAX_PAGES` pages; the
+//   server keeps an empty table listed for 24 hours after its last activity).
+//   Filtering and sorting are done in the browser on the loaded list; the
+//   endpoint also takes `search`, `stakes`, `game_type`, `seats_available`
+//   and `sort`, which this client does not send yet. `GET /api/tables/:id` is only
 //   asked for tables this browser remembers (created or joined here) that have
 //   someone seated or are not in the listing (private tables are never
 //   listed). That keeps a refresh at one request plus a handful.
@@ -1536,7 +1539,14 @@ pub enum ProfileInfo {
     /// The player has made their profile public.
     /// `featured_badge_ids`: the badges the player chose to show, in their
     /// order (`featuredBadgeIds`; ids of the public achievement catalog).
-    Public { display_name: String, bio: String, featured_badge_ids: Vec<String> },
+    /// `equipped`: the title and frame the player wears (`equippedCosmetics`
+    /// ids of the challenge catalog; nothing worn when absent).
+    Public {
+        display_name: String,
+        bio: String,
+        featured_badge_ids: Vec<String>,
+        equipped: crate::services::challenge_service::Equipped,
+    },
     /// The player has no public profile (private, or never set one up).
     Private,
     /// The server has no profiles, or could not be asked.
@@ -1564,7 +1574,12 @@ fn featured_badge_ids(profile: &Value) -> Vec<String> {
 
 pub async fn fetch_profile(player_id: &str) -> ProfileInfo {
     match api::get::<Value>(&format!("/api/profiles/{}", player_id), Auth::Bearer).await {
-        Ok(profile) => ProfileInfo::Public {
+        Ok(profile) => {
+            // The profile carries what the player wears: record it so no
+            // other view asks for it again this session.
+            crate::services::challenge_service::note_profile(player_id, &profile);
+            ProfileInfo::Public {
+            equipped: crate::services::challenge_service::Equipped::from_holder(&profile),
             display_name: profile.get("displayName").and_then(Value::as_str).unwrap_or_default().to_string(),
             bio: profile
                 .get("bio")
@@ -1573,7 +1588,8 @@ pub async fn fetch_profile(player_id: &str) -> ProfileInfo {
                 .trim()
                 .to_string(),
             featured_badge_ids: featured_badge_ids(&profile),
-        },
+            }
+        }
         // 404 "Profile unavailable" (private) or "Profile not found" (never set up).
         Err(PokerError::GameError(message))
             if message.to_lowercase().contains("unavailable")

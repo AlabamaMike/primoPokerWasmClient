@@ -240,6 +240,9 @@ pub enum Target {
     ClubSeason(String, String),
     /// The player's own level and badges (`progression` items).
     Progress,
+    /// The challenges page (`progression` items about challenges and
+    /// rewards only).
+    Challenges,
     None,
 }
 
@@ -282,6 +285,11 @@ pub fn target(item: &Notification) -> Target {
         "tournament" | "tournament_result" => reference().map_or(Target::None, Target::Tournament),
         "support" => reference().map_or(Target::None, Target::Case),
         "security" => Target::Security,
+        "progression"
+            if crate::services::progression_service::Notice::from_detail(&item.detail).only_challenges() =>
+        {
+            Target::Challenges
+        }
         "progression" => Target::Progress,
         // A club tournament (a league game is one): its own page has the
         // registration, the start time and, for a league, the season.
@@ -306,6 +314,7 @@ pub fn action_label(target: &Target) -> &'static str {
         Target::Club(_) => "Open the club",
         Target::ClubSeason(..) => "Open the season",
         Target::Progress => "See your progress",
+        Target::Challenges => "See your challenges",
         Target::None => "",
     }
 }
@@ -915,10 +924,12 @@ pub fn start() {
 /// signs out or another account signs in, connect when one is signed in.
 fn reconcile() {
     let current = signed_in_account();
+    let mut replaced_an_account = false;
     let changed = store(|store| {
         if store.account == current {
             return false;
         }
+        replaced_an_account = store.account.is_some();
         let started = store.started;
         let epoch = store.epoch.wrapping_add(1);
         let generation = store.generation.wrapping_add(1);
@@ -932,7 +943,12 @@ fn reconcile() {
     api::notify(INBOX_EVENT);
     // Private progress never outlives the account it belongs to.
     crate::services::progression_service::forget();
-    api::notify(crate::services::progression_service::PROGRESS_EVENT);
+    // When the app starts signed in nobody holds another account's
+    // progress, and every page reads its own on mount: saying "progress
+    // changed" then would only make them read twice.
+    if replaced_an_account || current.is_none() {
+        api::notify(crate::services::progression_service::PROGRESS_EVENT);
+    }
     if current.is_some() {
         connect(true);
         load_preferences();
@@ -940,6 +956,8 @@ fn reconcile() {
         wasm_bindgen_futures::spawn_local(async {
             let _ = crate::services::progression_service::catalog().await;
         });
+        // Challenge and reward names, the same way.
+        crate::services::challenge_service::ensure_catalog();
     } else {
         // Nothing of the last account stays with the other parts of the app.
         api::notify(PREFERENCES_EVENT);
@@ -1605,6 +1623,17 @@ mod tests {
         assert_eq!(describe(&notice), "You reached level 2. You earned 3 new badges.");
         assert_eq!(target(&notice), Target::Progress);
         assert_eq!(action_label(&Target::Progress), "See your progress");
+        // Challenges and rewards ride on the same item; with a level or a
+        // badge it still leads to progress, alone it leads to challenges.
+        notice.detail = json!({"xp": 100, "level": 2, "levelUp": true, "badges": ["first-hand"],
+            "challengeCompletions": [{"id": "daily-deal", "startsAt": 1798588800000u64}], "cosmeticIds": ["regular"]});
+        assert_eq!(describe(&notice), "You reached level 2. You earned a new badge. You completed a challenge. You unlocked a new reward.");
+        assert_eq!(target(&notice), Target::Progress);
+        notice.detail = json!({"xp": 20, "level": 1, "levelUp": false, "badges": [],
+            "challengeCompletions": [{"id": "daily-pots", "startsAt": 1798588800000u64}], "cosmeticIds": ["ember"]});
+        assert_eq!(describe(&notice), "You completed a challenge. You unlocked a new reward.");
+        assert_eq!(target(&notice), Target::Challenges);
+        assert_eq!(action_label(&Target::Challenges), "See your challenges");
         // A season title has badges and levelUp only.
         notice.detail = json!({"badges": ["season-champion"], "levelUp": false});
         assert_eq!(describe(&notice), "You earned a new badge.");

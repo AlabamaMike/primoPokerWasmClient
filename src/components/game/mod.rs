@@ -469,6 +469,8 @@ pub enum GameMsg {
     /// Progress may have changed (`primo-progress` window event).
     ProgressChanged,
     ProgressRead(Box<progression_service::Progression>),
+    /// The challenge board was read (after a hand or event we took part in).
+    ChallengesRead(Box<crate::services::challenge_service::Board>),
     /// A manager asks to close the empty club table (true), or backs out.
     AskClose(bool),
     CloseTable,
@@ -809,6 +811,7 @@ impl Component for GamePage {
                 false
             }
             GameMsg::ProgressRead(progression) => self.progress_read(*progression),
+            GameMsg::ChallengesRead(board) => self.challenges_read(*board),
             GameMsg::AskClose(open) => {
                 self.close_confirm = open && self.can_close_table();
                 true

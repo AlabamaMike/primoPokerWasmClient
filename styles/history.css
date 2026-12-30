@@ -651,3 +651,8 @@
         display: none;
     }
 }
+
+.hrp-table-id {
+    font-size: 0.85rem;
+    overflow-wrap: anywhere;
+}

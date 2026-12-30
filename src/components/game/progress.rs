@@ -21,6 +21,7 @@ use yew_router::prelude::*;
 
 use super::{now, GameMsg, GamePage};
 use crate::components::progression::BadgeChip;
+use crate::services::challenge_service::{self, Board};
 use crate::services::progression_service::{self, Achievement, Progression};
 use crate::types::AppRoute;
 
@@ -38,11 +39,15 @@ pub(super) struct Gain {
     pub level: Option<u64>,
     /// Badges earned since, in catalog order.
     pub badges: Vec<Achievement>,
+    /// Challenges completed since, by name.
+    pub challenges: Vec<String>,
+    /// Cosmetics unlocked since, by the catalog's label ("Ember frame").
+    pub unlocked: Vec<String>,
 }
 
 impl Gain {
     pub(super) fn is_empty(&self) -> bool {
-        self.level.is_none() && self.badges.is_empty()
+        self.level.is_none() && self.badges.is_empty() && self.challenges.is_empty() && self.unlocked.is_empty()
     }
 
     /// One line per item for the play-by-play.
@@ -54,7 +59,21 @@ impl Gain {
         for badge in &self.badges {
             lines.push(format!("Badge earned: {}", badge_name(badge)));
         }
+        for challenge in &self.challenges {
+            lines.push(format!("Challenge complete: {}", challenge));
+        }
+        for cosmetic in &self.unlocked {
+            lines.push(format!("Unlocked: {}", cosmetic));
+        }
         lines
+    }
+
+    /// Add what another reading found to the same moment.
+    fn merge(&mut self, other: Gain) {
+        self.level = other.level.or(self.level);
+        self.badges.extend(other.badges);
+        self.challenges.extend(other.challenges);
+        self.unlocked.extend(other.unlocked);
     }
 }
 
@@ -92,6 +111,46 @@ impl Known {
                 .filter(|a| a.unlocked && !self.earned.contains(&a.id))
                 .cloned()
                 .collect(),
+            ..Gain::default()
+        }
+    }
+}
+
+/// What the challenge board said at the last reading: the completed
+/// occurrences, each keyed by (objective id, start of its window), and the
+/// cosmetics owned. Completions are cosmetic like badges: no chips, no
+/// experience, nothing to claim.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub(super) struct KnownBoard {
+    done: BTreeSet<(String, i64)>,
+    owned: BTreeSet<String>,
+}
+
+impl KnownBoard {
+    pub(super) fn of(board: &Board) -> Self {
+        Self {
+            done: board.objectives.iter().filter(|o| o.is_complete()).map(|o| o.key()).collect(),
+            owned: board.inventory.iter().map(|owned| owned.id.clone()).collect(),
+        }
+    }
+
+    /// What `board` has that was not known. `label` names a cosmetic id
+    /// from the catalog; an id it does not know is named plainly.
+    pub(super) fn gain(&self, board: &Board, label: impl Fn(&str) -> Option<String>) -> Gain {
+        Gain {
+            challenges: board
+                .objectives
+                .iter()
+                .filter(|o| o.is_complete() && !self.done.contains(&o.key()))
+                .map(|o| if o.name.trim().is_empty() { o.id.clone() } else { o.name.clone() })
+                .collect(),
+            unlocked: board
+                .inventory
+                .iter()
+                .filter(|owned| !self.owned.contains(&owned.id))
+                .map(|owned| label(&owned.id).unwrap_or_else(|| "a new cosmetic".to_string()))
+                .collect(),
+            ..Gain::default()
         }
     }
 }
@@ -100,6 +159,8 @@ impl Known {
 pub(super) struct Progress {
     /// Known before the play at this table changed anything.
     known: Option<Known>,
+    /// The challenge board as known before the play here changed it.
+    board: Option<KnownBoard>,
     /// The first reading has been asked for.
     asked: bool,
     /// A finished hand (or event) has not been read yet: one read is owed.
@@ -194,6 +255,31 @@ impl GamePage {
                 link.send_message(GameMsg::ProgressRead(Box::new(progression)));
             }
         });
+        // The challenge board with it: the shared service marks its kept
+        // board out of date on the same event (it runs before this task),
+        // so this is one read per completed hand, shared with any other
+        // listener.
+        let link = ctx.link().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok(board) = challenge_service::board().await {
+                link.send_message(GameMsg::ChallengesRead(Box::new(board)));
+            }
+        });
+    }
+
+    pub(super) fn challenges_read(&mut self, board: Board) -> bool {
+        let Some(known) = &self.progress.board else {
+            self.progress.board = Some(KnownBoard::of(&board));
+            challenge_service::ensure_catalog();
+            return false;
+        };
+        let gain = known.gain(&board, |id| challenge_service::cosmetic_label(id));
+        self.progress.board = Some(KnownBoard::of(&board));
+        if gain.is_empty() || !self.earns_progress() {
+            return false;
+        }
+        self.show_gain(gain);
+        true
     }
 
     pub(super) fn progress_read(&mut self, progression: Progression) -> bool {
@@ -216,6 +302,15 @@ impl GamePage {
         for line in lines {
             self.system(line);
         }
+        // A level, a badge and a challenge from the same hand arrive in
+        // two readings: they share one moment.
+        let gain = match self.progress.moment.take() {
+            Some((mut shown, _)) => {
+                shown.merge(gain);
+                shown
+            }
+            None => gain,
+        };
         self.progress.moment = Some((gain, now()));
     }
 
@@ -250,8 +345,27 @@ impl GamePage {
                         }
                     </span>
                 }
+                if !gain.challenges.is_empty() {
+                    <span class="pp-progress-badge" data-testid="progress-challenges">
+                        <span class="pp-progress-label">
+                            { if gain.challenges.len() == 1 { "Challenge complete:" } else { "Challenges complete:" } }
+                        </span>
+                        <span class="pp-progress-challenge">{ gain.challenges.join(", ") }</span>
+                    </span>
+                }
+                if !gain.unlocked.is_empty() {
+                    <span class="pp-progress-badge" data-testid="progress-unlocked">
+                        <span class="pp-progress-label">{"Unlocked:"}</span>
+                        <span class="pp-progress-challenge">{ gain.unlocked.join(", ") }</span>
+                    </span>
+                }
                 if !self.is_my_turn() {
-                    <Link<AppRoute> to={AppRoute::Progress} classes="pp-progress-link">{"Your progress"}</Link<AppRoute>>
+                    if gain.level.is_some() || !gain.badges.is_empty() {
+                        <Link<AppRoute> to={AppRoute::Progress} classes="pp-progress-link">{"Your progress"}</Link<AppRoute>>
+                    }
+                    if !gain.challenges.is_empty() || !gain.unlocked.is_empty() {
+                        <Link<AppRoute> to={AppRoute::Challenges} classes="pp-progress-link">{"Your challenges"}</Link<AppRoute>>
+                    }
                 }
             </div>
         }
@@ -290,6 +404,51 @@ mod tests {
             "unlockedCount": earned.len(), "achievements": achievements, "milestones": []
         }))
         .expect("a progression reading")
+    }
+
+    fn board(done: &[(&str, f64, bool)], owned: &[&str]) -> Board {
+        serde_json::from_value(json!({
+            "version": 1, "stars": done.iter().filter(|d| d.2).count(), "nextMilestone": null,
+            "inventory": owned.iter().map(|id| json!({"id": id, "unlockedAt": 5})).collect::<Vec<_>>(),
+            "objectives": done.iter().map(|(id, starts, complete)| json!({
+                "id": id, "period": "daily", "name": format!("Name of {}", id), "metric": "cashHands", "target": 1,
+                "rewardId": "regular", "startsAt": starts, "endsAt": starts + 86_400_000.0,
+                "current": if *complete { 1 } else { 0 }, "remaining": if *complete { 0 } else { 1 },
+                "completedAt": if *complete { Some(starts + 1.0) } else { None }
+            })).collect::<Vec<_>>()
+        }))
+        .expect("a board")
+    }
+
+    #[test]
+    fn a_completed_challenge_is_found_once_per_window() {
+        let label = |id: &str| (id == "regular").then(|| "Table Regular title".to_string());
+        let before = KnownBoard::of(&board(&[("daily-deal", 1000.0, false), ("weekly-hands", 500.0, true)], &["tidal"]));
+        // Nothing new: the same board again.
+        assert!(before.gain(&board(&[("daily-deal", 1000.0, false), ("weekly-hands", 500.0, true)], &["tidal"]), label).is_empty());
+        let after = board(&[("daily-deal", 1000.0, true), ("weekly-hands", 500.0, true)], &["tidal", "regular", "later"]);
+        let gain = before.gain(&after, label);
+        assert_eq!(gain.challenges, ["Name of daily-deal"]);
+        // An id the catalog does not know is named plainly, never an error.
+        assert_eq!(gain.unlocked, ["Table Regular title", "a new cosmetic"]);
+        assert_eq!(
+            gain.lines(),
+            ["Challenge complete: Name of daily-deal", "Unlocked: Table Regular title", "Unlocked: a new cosmetic"]
+        );
+        // Known now: not news again; the same objective in the next window is.
+        let known = KnownBoard::of(&after);
+        assert!(known.gain(&after, label).is_empty());
+        let next = board(&[("daily-deal", 2000.0, true), ("weekly-hands", 500.0, true)], &["tidal", "regular", "later"]);
+        assert_eq!(known.gain(&next, label).challenges, ["Name of daily-deal"]);
+        // Nothing here is worded as chips, value or something to claim.
+        assert!(!gain.lines().iter().any(|line| line.contains("chips") || line.contains("claim") || line.contains("star")));
+    }
+
+    #[test]
+    fn readings_from_one_hand_share_a_moment() {
+        let mut shown = Gain { level: Some(3), ..Gain::default() };
+        shown.merge(Gain { challenges: vec!["First deal".to_string()], unlocked: vec!["Table Regular title".to_string()], ..Gain::default() });
+        assert_eq!(shown.lines(), ["You reached level 3", "Challenge complete: First deal", "Unlocked: Table Regular title"]);
     }
 
     #[test]

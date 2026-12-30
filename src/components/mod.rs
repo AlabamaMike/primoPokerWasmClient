@@ -1,7 +1,9 @@
 // UI Components module
 pub mod auth;
 pub mod clubs;
+pub mod challenges;
 pub mod common;
+pub mod cosmetics;
 pub mod demo;
 pub mod game;
 pub mod history;

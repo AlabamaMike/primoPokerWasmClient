@@ -397,9 +397,11 @@ impl<'a> Steps<'a> {
                     SeatCards::Own(replay.hero.cards.clone())
                 } else if let Some(cards) = shown {
                     SeatCards::Shown(cards.to_vec())
-                } else if folded {
+                } else if folded && !is_hero {
                     SeatCards::None
                 } else {
+                    // Also the player's own seat when their cards were not
+                    // kept: card backs, never a guess.
                     SeatCards::Hidden(self.hole_count())
                 };
                 SeatView {
@@ -600,7 +602,9 @@ impl<'a> Steps<'a> {
 
     /// Chips inside the recorded pot that were never matched: when everyone
     /// folds to a bet the server leaves the uncalled part in the pot and the
-    /// award instead of listing a refund. `None` when a refund covers it.
+    /// award instead of listing a refund: that is how hands recorded before
+    /// release 77020d9e5749 look. Newer hands list the refund, and this is
+    /// `None` for them.
     pub fn uncalled_in_pot(&self) -> Option<(String, i64)> {
         let mut paid: Vec<(&str, i64)> =
             self.0.settlement.players.iter().filter_map(|player| Some((player.id.as_str(), player.paid?))).collect();
@@ -609,7 +613,9 @@ impl<'a> Steps<'a> {
         }
         paid.sort_by_key(|(_, amount)| std::cmp::Reverse(*amount));
         let (top, excess) = (paid[0].0, paid[0].1 - paid[1].1);
-        (excess > 0).then(|| (top.to_string(), excess))
+        // A hand that lists the refund has already handed the chips back
+        // (and `paid` is then what was matched): nothing to add.
+        (excess > 0 && self.refund(top).is_none()).then(|| (top.to_string(), excess))
     }
 
     /// The result in one line, led by the player's own net (award minus

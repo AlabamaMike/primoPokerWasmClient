@@ -60,6 +60,8 @@ src/
 │   ├── profile.rs         # profile: account, bankroll, transactions
 │   ├── progression/       # /progress, badge showcase, badge chips
 │   ├── statistics/        # /statistics: filters, figures, tables, SVG trend chart
+│   ├── challenges.rs      # /challenges, the profile's titles and frames, Progress teaser
+│   ├── cosmetics.rs       # FramedAvatar and TitleText, used wherever a player is shown
 │   ├── history/           # /hands, /hands/:gameId, /hands/:id/replay (page shell)
 │   ├── pages.rs           # home, rules, help, 404
 │   ├── lobby/             # lobby
@@ -342,6 +344,44 @@ assets/                    # logos and textures
   by the server (`format=`, `gameType=`); the client sends each parameter
   at most once and no others, because the server refuses the whole query
   otherwise.
+- **Challenges and cosmetic rewards** (`services::challenge_service`,
+  `components/challenges.rs`, `components/cosmetics.rs`, `/challenges`):
+  `GET /api/challenges` (public catalog with the current windows),
+  `GET /api/players/me/challenges` (the private board: progress, stars,
+  next milestone, inventory) and `PUT /api/profiles/me/cosmetics`.
+  - *No nav entry.* The header has no room for a ninth link between 721
+    and 1100 px; the page is reached from a panel on Progress, from the
+    profile's "Titles and frames" card and from the notification.
+  - *Rules.* There is no claim step. Stars are shown as a permanent tally,
+    never as something to spend or as affecting play. An occurrence is
+    keyed by `(id, startsAt)`; progress bars are clamped to 100%; the
+    board is the authority and a notification only triggers a re-read.
+  - *Refreshing.* `primo-challenges` says the board may have changed; the
+    service raises it by itself on `primo-progress` (a settled hand or
+    tournament, a progression notice), on a change of account, and callers
+    may `announce()`. Concurrent readers share one request.
+  - *Rollover.* Countdowns come from the server's `endsAt`. When the first
+    window ends the catalog and board are discarded and read again once
+    (`Rollover`); if the server still shows the ended window (a fast local
+    clock) the page says so and waits for the player, so there is no loop.
+  - *Wearing.* `equip(title, frame)` always sends both slots; the page
+    changes one and keeps the other (`Equipped::with`). `409
+    COSMETIC_LOCKED` changes nothing and re-reads the inventory; `404
+    PROFILE_NOT_FOUND` asks the player to save a public profile first.
+  - *Display.* `FramedAvatar` and `TitleText` take a worn id or a player
+    id. A frame is a ring with a linear gradient between the catalog's two
+    colours, which go into a style only if each is strictly `#rrggbb`; the
+    catalog's name is the accessible label. An unknown id, a bad colour or
+    a missing catalog give the plain appearance, never an error.
+  - *Other players.* Tables and lists carry no cosmetic ids, so
+    `equipped_of(player_id)` reads a player's public profile at most once
+    per session (404 is remembered; another failure gets one retry after a
+    minute), answers from memory at once, and raises `primo-cosmetics` when
+    it resolves. `note_profile` feeds it from a profile read for another
+    reason. Everything private is dropped on sign-out and account change.
+  - *Notifications.* A `progression` item may carry
+    `detail.challengeCompletions` and `detail.cosmeticIds` next to a level
+    and badges: one sentence each in one toast, deduplicated by inbox id.
 - **Hand replay and equity** (`services::replay_service`,
   `components/history/replay.rs` for the page, `components/game/replay`
   for the player; `/hands/:id/replay`): `GET /api/games/{gameId}/replay`

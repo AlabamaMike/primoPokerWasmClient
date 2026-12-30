@@ -374,6 +374,19 @@ pub fn help_page() -> Html {
             </section>
 
             <section>
+                <h2 id="challenges">{"Challenges, titles and frames"}</h2>
+                <ul>
+                    <li>{"Challenges are small goals for each day, each week and each season, such as finishing a cash hand or a tournament. Find them under \"See challenges\" on the Progress page. Each shows how far along you are and how long the period still runs."}</li>
+                    <li>{"All periods start at 00:00 UTC, so a day can begin and end at a different hour than yours. Weeks begin on Monday. Seasons are calendar quarters, beginning on 1 January, 1 April, 1 July and 1 October. Club leagues keep their own calendars."}</li>
+                    <li>{"A cash hand counts for every player dealt in when it is settled, in private and club games too. Winning a share of a pot counts once per hand however many side pots there were. A tournament counts for every entrant when it finishes; tournament hands are not cash hands. Registering, waiting, watching, or a cancelled event counts for nothing. A day counts as played when you finish a cash hand or a tournament on that UTC date."}</li>
+                    <li>{"The first time you complete a challenge you earn its reward: a title, which is a line of text shown with your name, or a frame, which is a coloured ring around your avatar. Rewards arrive by themselves; there is nothing to claim. A challenge can be completed once per period and starts again in the next one; what you have earned stays."}</li>
+                    <li>{"Every completion also adds one star, even when you already own the reward. Stars are a permanent tally and nothing more. They cannot be spent, bought or given to anyone, and they change nothing about chips, experience, buy-ins, winnings, standings or who you are seated with. Reaching 10, 30 and 100 stars earns three more rewards."}</li>
+                    <li>{"Under \"Titles and frames\" on your profile you choose one title and one frame to wear, or none. They are part of your public profile, so you need to have saved one, and other players see them only while your profile is public. Titles and frames are for show: they have no effect on any game."}</li>
+                    <li>{"You are told when you complete a challenge or earn a reward the same way as for levels and badges, and the same notification setting and quiet hours apply. If a notification is missed, the challenges page is still right: it always shows what the server has recorded."}</li>
+                </ul>
+            </section>
+
+            <section>
                 <h2 id="notifications">{"Notifications"}</h2>
                 <ul>
                     <li>{"The bell at the top lists what happened while you were looking elsewhere: friend requests and their answers, table invitations, a seat opening at a table you asked to watch, club invitations, requests, announcements and new club games, tournament reminders and results, new levels and badges, support updates, announcements and security alerts. The number is how many you have not read. Items are kept for 30 days."}</li>
