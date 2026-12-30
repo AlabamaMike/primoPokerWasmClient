@@ -99,6 +99,7 @@ fn open_target(target: &Target, navigator: &Navigator) {
         }
         Target::Progress => navigator.push(&AppRoute::Progress),
         Target::Challenges => navigator.push(&AppRoute::Challenges),
+        Target::Seating => navigator.push(&AppRoute::Lobby),
         Target::None => {}
     }
 }
@@ -419,7 +420,7 @@ pub fn notifications_page() -> Html {
 const CATEGORIES: [(&str, &str); 6] = [
     ("social", "Friend requests and their answers; club invitations, requests to join and approvals"),
     ("presence", "Friends coming online and going offline (shown in the lobby)"),
-    ("tables", "Table invitations, seats opening at tables I watch, new club tables"),
+    ("tables", "Table invitations, seats opening at tables I watch, new club tables, seats offered to me from a waiting list and table moves"),
     ("tournaments", "Tournament reminders and results, new club tournaments"),
     ("support", "Updates to my support cases"),
     ("announcements", "Announcements and service notices, including announcements from my clubs"),

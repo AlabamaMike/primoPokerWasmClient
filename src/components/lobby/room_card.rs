@@ -37,6 +37,15 @@ pub struct RoomCardProps {
     /// `(table id, turn the watch on)`.
     #[prop_or_default]
     pub on_watch: Callback<(String, bool)>,
+    /// The server has waitlists and the player has no open request:
+    /// a full table offers its waitlist.
+    #[prop_or_default]
+    pub can_queue: bool,
+    /// The player's own request is for this table.
+    #[prop_or_default]
+    pub ticket: Option<super::matchmaking::TicketMark>,
+    #[prop_or_default]
+    pub on_waitlist: Callback<String>,
 }
 
 #[function_component(RoomCard)]
@@ -47,9 +56,14 @@ pub fn room_card(props: &RoomCardProps) -> Html {
     let seated = my_seat.is_some();
     let full = table.is_full();
     let too_expensive = !seated && room.min_buy_in > props.bankroll;
+    // Free seats that are all reserved or held for waiting players.
+    let held = table.seats_held();
+    let queueable = !seated && table.listed && !room.is_private && (full || held);
 
     let (status_class, status_text) = if full {
         ("full", "Full")
+    } else if held && !seated {
+        ("full", "Seat held")
     } else if table.hand_in_progress {
         ("playing", "In play")
     } else if room.current_players == 0 {
@@ -115,6 +129,11 @@ pub fn room_card(props: &RoomCardProps) -> Html {
                     <dt>{"Seats"}</dt>
                     <dd>
                         <span class="room-seat-count">{format!("{}/{}", room.current_players, room.max_players)}</span>
+                        if let Some(available) = table.available.filter(|open| *open != i64::from(room.max_players) - i64::from(room.current_players)) {
+                            <span class="room-seat-open" title="Free seats that are not reserved or held for a waiting player">
+                                {format!("{} open", available.max(0))}
+                            </span>
+                        }
                         <span class="room-seat-dots" role="img" aria-label={seats_label}>
                             { for (0..room.max_players).map(|index| html! {
                                 <span class={classes!("seat-dot", (index < room.current_players).then_some("taken"))}></span>
@@ -157,10 +176,28 @@ pub fn room_card(props: &RoomCardProps) -> Html {
             if let Some(seat) = my_seat {
                 <p class="room-note seated-note">
                     {format!("You are in seat {} with {} chips.", seat.seat + 1, format_chips(seat.chips))}
+                    if table.waiting > 0 { <span class="room-waiting">{format!(" {} waiting for a seat.", table.waiting)}</span> }
+                </p>
+            } else if let Some(ticket) = props.ticket.as_ref().filter(|_| !seated) {
+                <p class="room-note queued-note">
+                    { if ticket.offered {
+                        "A seat is held for you here. Accept it in Quick Seat above before the time runs out.".to_string()
+                    } else {
+                        match ticket.position {
+                            Some(position) => format!("You are on the waitlist: position {}. You are offered the seat when it is your turn.", position),
+                            None => "You are on the waitlist. You are offered the seat when it is your turn.".to_string(),
+                        }
+                    } }
+                </p>
+            } else if held {
+                <p class="room-note">
+                    {"The free seat is held for a waiting player. "}
+                    if table.waiting > 0 { {format!("{} waiting. ", table.waiting)} }
+                    {"Join the waitlist to get your turn."}
                 </p>
             } else if full {
                 <p class="room-note">
-                    if table.waiting > 0 { {format!("{} waiting. ", table.waiting)} }
+                    if table.waiting > 0 { <span class="room-waiting">{format!("{} waiting. ", table.waiting)}</span> }
                     { if props.watching {
                         match props.watch_until {
                             Some(until) => format!(
@@ -196,6 +233,26 @@ pub fn room_card(props: &RoomCardProps) -> Html {
                     >
                         { if props.leaving { "Leaving…" } else { "Leave seat" } }
                     </button>
+                } else if props.ticket.is_some() {
+                    <button type="button" class="lobby-btn primary join-btn" disabled=true>
+                        { if props.ticket.as_ref().is_some_and(|ticket| ticket.offered) { "Seat held for you" } else { "On the waitlist" } }
+                    </button>
+                } else if queueable && props.can_queue {
+                    <button type="button" class="lobby-btn primary waitlist-btn"
+                        title="Queue for a seat here. No chips are taken until you accept the seat."
+                        onclick={emit_id(&props.on_waitlist)}>
+                        {"Join the waitlist"}
+                    </button>
+                    if can_watch {
+                        <button type="button" class={classes!("lobby-btn", "ghost", "watch-btn", props.watching.then_some("watching"))}
+                            disabled={props.watch_busy} aria-pressed={props.watching.to_string()}
+                            title="Only a notification when a seat opens; it does not hold a seat or a place in the queue."
+                            onclick={emit_watch(!props.watching)}>
+                            { if props.watch_busy { "Working…" } else if props.watching { "Watching · cancel" } else { "Tell me when a seat opens" } }
+                        </button>
+                    }
+                } else if held {
+                    <button type="button" class="lobby-btn primary join-btn" disabled=true>{"Seat held"}</button>
                 } else if can_watch && props.watching {
                     <button type="button" class="lobby-btn secondary watch-btn watching" disabled={props.watch_busy}
                         aria-pressed="true" onclick={emit_watch(false)}>

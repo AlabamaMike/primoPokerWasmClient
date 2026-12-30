@@ -10,7 +10,8 @@ use super::{
 };
 use crate::components::cosmetics::{FramedAvatar, TitleText};
 use crate::components::lobby::InviteFriendsDialog;
-use crate::services::api;
+use super::launch;
+use crate::services::{api, matchmaking_service, status_service};
 use crate::services::protocol::{CardDto, MuteEnd, PlayerDto};
 use crate::types::AppRoute;
 
@@ -100,6 +101,12 @@ impl GamePage {
                     <div class="pp-error" role="alert">
                         <span>{error}</span>
                         <button type="button" onclick={link.callback(|_| GameMsg::DismissError)} aria-label="Dismiss this message">{"×"}</button>
+                    </div>
+                }
+                if let Some(arrival) = self.arrival.as_ref().filter(|_| self.stage == Stage::Live) {
+                    <div class="pp-arrival" role="status" data-testid="table-moved">
+                        <span><strong>{"You were moved to a busier table."}</strong>{" "}{arrival.text()}</span>
+                        <button type="button" onclick={link.callback(|_| GameMsg::DismissArrival)} aria-label="Dismiss this message">{"×"}</button>
                     </div>
                 }
                 {
@@ -297,6 +304,12 @@ impl GamePage {
             e.prevent_default();
             GameMsg::SubmitBuyIn
         });
+        // Maintenance, the freeze, or a seat request without a known
+        // result: no buy-in can start, and the reason is said.
+        let hold = launch::funding_hold();
+        let moved_to = self.moved_away();
+        let closed = joining || self.seat_check || hold.is_some() || moved_to.is_some();
+        let seat_held = self.error.as_deref() == Some(launch::SEAT_HELD_TEXT);
         html! {
             <div class="pp-notice">
                 <h2>{ if full { "This table is full" } else { "Take a seat" } }</h2>
@@ -313,13 +326,28 @@ impl GamePage {
                     } else if self.players.is_empty() {
                         <p>{"You will be the first player here. A hand starts once a second player sits down."}</p>
                     }
+                    if let Some(table_id) = &moved_to {
+                        <div class="pp-gate" role="status" data-gate="moved">
+                            <p><strong>{"You were moved from this table to a busier one."}</strong>{" Your seat and your chips are there; there is nothing to buy in for here."}</p>
+                            <Link<AppRoute> to={AppRoute::Game { room_id: table_id.clone() }} classes="pp-btn">{"Go to your seat"}</Link<AppRoute>>
+                        </div>
+                    } else if self.seat_check {
+                        <p class="pp-note" role="status" data-gate="checking">{"Checking whether a seat is already reserved for you here..."}</p>
+                    } else if let Some(hold) = &hold {
+                        <p class="pp-gate" role="status" data-gate="hold">{hold}</p>
+                    }
+                    if seat_held {
+                        <div class="pp-notice-actions" data-gate="seat-held">
+                            <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle">{"Go to the lobby's waitlist"}</Link<AppRoute>>
+                        </div>
+                    }
                     <form class="pp-buy-in" onsubmit={on_submit}>
                         <label for="pp-buy-in-field">
                             {format!("Buy-in ({} to {} chips)", money(config.min_buy_in), money(config.max_buy_in))}
                         </label>
                         <input id="pp-buy-in-field" type="number" inputmode="numeric" step="1"
                             min={config.min_buy_in.to_string()} max={config.max_buy_in.to_string()}
-                            value={self.buy_in.clone()} disabled={joining}
+                            value={self.buy_in.clone()} disabled={closed}
                             oninput={link.callback(|e: InputEvent| GameMsg::SetBuyIn(input_value(&e)))} />
                         if self.club.is_some() {
                             <p class="pp-note pp-club-note">{"This is a private club game: only the club's members can sit down, and there is no table password."}</p>
@@ -330,7 +358,7 @@ impl GamePage {
                                 value={self.password.clone()} disabled={joining}
                                 oninput={link.callback(|e: InputEvent| GameMsg::SetPassword(input_value(&e)))} />
                         }
-                        <button type="submit" class="pp-btn" disabled={joining}>
+                        <button type="submit" class="pp-btn" disabled={closed}>
                             { if joining { "Sitting down..." } else { "Sit down" } }
                         </button>
                     </form>
@@ -714,7 +742,8 @@ impl GamePage {
         let link = ctx.link();
         let Some(config) = &self.config else { return html! {} };
         let valid = self.rebuy_amount().is_some();
-        let busy = self.rest_joining || self.stand.is_some();
+        let hold = launch::funding_hold().or_else(|| self.move_hold());
+        let busy = self.rest_joining || self.stand.is_some() || hold.is_some();
         let on_submit = link.callback(|e: SubmitEvent| {
             e.prevent_default();
             GameMsg::Rebuy
@@ -738,6 +767,12 @@ impl GamePage {
                 }
                 if !valid {
                     <p class="pp-note warn">{format!("Enter a whole number from {} to {}", money(config.min_buy_in), money(config.max_buy_in))}</p>
+                }
+                if let Some(hold) = &hold {
+                    <p class="pp-gate" role="status" data-gate="hold">{hold}</p>
+                }
+                if self.action_error.as_deref() == Some(launch::SEAT_HELD_TEXT) {
+                    <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle small">{"Go to the lobby's waitlist"}</Link<AppRoute>>
                 }
             </form>
         }
@@ -942,11 +977,46 @@ impl GamePage {
                     "Buy-in",
                     "Buy in",
                 ),
+                Away::Maintenance => (
+                    "Maintenance began and this table settled its seats.",
+                    "The hand in play was finished first; then every seat here was released and your chips went back to your wallet. You can sit down again when the maintenance is over.".to_string(),
+                    "Buy-in",
+                    "Buy in",
+                ),
+                Away::Moving => (
+                    "Your seat here was released.",
+                    "Checking with the server whether you were moved to a busier table. This takes a few seconds; there is nothing to pay.".to_string(),
+                    "Buy-in",
+                    "Buy in",
+                ),
+                Away::MoveUnsettled => (
+                    "Your move to another table is not confirmed yet.",
+                    launch::MOVE_UNSETTLED_TEXT.to_string(),
+                    "Buy-in",
+                    "Buy in",
+                ),
+                Away::MoveFailed => (
+                    "You were not moved, and you are no longer seated here.",
+                    launch::MOVE_FAILED_TEXT.to_string(),
+                    "Buy-in",
+                    "Buy in",
+                ),
             };
             html! {
                 <>
                     <div class={classes!("pp-status", (sat_out.why == Away::Bust).then_some("warn"))}>{status}</div>
-                    <p class="pp-note">{note}</p>
+                    <p class="pp-note" data-away={match sat_out.why {
+                        Away::SatOut { .. } => "sat-out",
+                        Away::Bust => "bust",
+                        Away::Removed => "removed",
+                        Away::Maintenance => "maintenance",
+                        Away::Moving => "moving",
+                        Away::MoveUnsettled => "move-unsettled",
+                        Away::MoveFailed => "move-failed",
+                    }}>{note}</p>
+                    if sat_out.why == Away::MoveUnsettled {
+                        <button type="button" class="pp-btn subtle small" onclick={link.callback(|_| GameMsg::MoveCheck)}>{"Check again"}</button>
+                    }
                     { self.view_rebuy(ctx, true, title, action) }
                     if self.betting_game().is_some() {
                         <p class="pp-note">{"If you sit down during a hand you are dealt in on the next one."}</p>
@@ -1030,6 +1100,7 @@ impl GamePage {
             <section class="pp-panel pp-controls" aria-label="Your actions">
                 { self.view_my_hand() }
                 { body }
+                { self.view_maintenance_note() }
                 if let Some((note, _)) = self.action_note {
                     <div class="pp-action-note" role="alert">{note}</div>
                 }
@@ -1064,7 +1135,52 @@ impl GamePage {
                         }
                     </div>
                 }
+                { self.view_consent(ctx) }
             </section>
+        }
+    }
+
+    /// Active maintenance at the table: a line under the controls. It adds
+    /// to what is shown; the clock, the result of the hand and the state
+    /// of the table stay as they are.
+    fn view_maintenance_note(&self) -> Html {
+        let Some(window) = status_service::maintenance().filter(|window| window.active) else { return html! {} };
+        let text = if self.is_tournament() {
+            if self.betting_game().is_some() {
+                format!("Maintenance is in progress. This hand is played to its end; the tournament then waits and deals the next hand when the maintenance is over, in about {}. Your seat and chips are kept.", window.countdown())
+            } else {
+                format!("The tournament is waiting for the maintenance to end and deals the next hand then, in about {}. Your seat and chips are kept.", window.countdown())
+            }
+        } else if self.sat_out.is_some() {
+            format!("Maintenance is in progress for about {} more. No new hand is dealt and nobody can sit down until it is over.", window.countdown())
+        } else if self.betting_game().is_some() {
+            format!("Maintenance is in progress. This hand is played to its end; then the table releases every seat and your chips go back to your wallet. Play can resume in about {}.", window.countdown())
+        } else {
+            format!("Maintenance is in progress for about {} more: no new hand is dealt. If you are still seated, the table releases your seat and your chips go back to your wallet.", window.countdown())
+        };
+        html! { <p class="pp-gate pp-maintenance-note" role="status" data-gate="maintenance">{text}</p> }
+    }
+
+    /// The player's own consent to be moved to a busier table when alone
+    /// here. Off unless the player turned it on; changed only by the player.
+    fn view_consent(&self, ctx: &Context<Self>) -> Html {
+        if !self.can_consent() {
+            return html! {};
+        }
+        let known = matchmaking_service::consolidation(&ctx.props().room_id);
+        let on = known == Some(true);
+        let onchange = ctx.link().callback(move |_: Event| GameMsg::Consent(!on));
+        html! {
+            <div class="pp-consent" data-testid="consolidation" data-consent={match known { Some(true) => "on", Some(false) => "off", None => "unknown" }}>
+                <label>
+                    <input type="checkbox" checked={on} disabled={self.consent_busy} {onchange} aria-describedby="pp-consent-hint" />
+                    <span>{"Move me to a busier table when I am alone here"}</span>
+                </label>
+                <p id="pp-consent-hint" class="pp-note">{ if self.consent_busy { "Saving..." } else { launch::consent_hint(known) } }</p>
+                if let Some(error) = &self.consent_error {
+                    <p class="pp-note warn" role="alert">{error}</p>
+                }
+            </div>
         }
     }
 
@@ -1111,9 +1227,16 @@ impl GamePage {
         // those messages (`SPECTATOR_CHAT_DISABLED`).
         let connected = self.connected && self.socket.is_some();
         let spectators_off = connected && self.spectator_chat_closed();
-        let enabled = connected && !spectators_off;
+        // Chat switched off by the staff, or paused for maintenance: the
+        // status says so, or the table just refused a line for it.
+        let off: Option<String> = status_service::feature_blocked(status_service::Feature::Chat)
+            .map(str::to_string)
+            .or_else(|| self.chat_gate.clone());
+        let enabled = connected && !spectators_off && off.is_none();
         let length = self.chat_input.chars().count();
-        let placeholder = if spectators_off {
+        let placeholder = if off.is_some() {
+            "Chat is off for now"
+        } else if spectators_off {
             "Chat is for seated players right now"
         } else if !seated && !enabled {
             "Chat opens when you are connected to the table"
@@ -1143,7 +1266,11 @@ impl GamePage {
                         </button>
                     }
                 </div>
-                if spectators_off {
+                if let Some(reason) = &off {
+                    <p class="pp-chat-muted pp-chat-off" role="status" data-chat-note="off">
+                        {reason}{" You can still read what was said. Nothing you type is sent."}
+                    </p>
+                } else if spectators_off {
                     <p class="pp-chat-muted pp-chat-spectator" role="status" data-chat-note="spectators">
                         { if self.is_tournament() {
                             "You are watching: only seated players can chat while the tournament is running. You can still read the table's chat."

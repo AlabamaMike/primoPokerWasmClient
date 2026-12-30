@@ -970,6 +970,7 @@ pub fn server_field_text(server_field: &str) -> String {
         "schedule" => "The server did not accept these dates. Check that the time zone exists, the first game is a real date and time, and the season ends on or after the first game and at most 366 days after it.".to_string(),
         "schedule.firstLocal" => "The server says the first game must be in the future and within the next 366 days.".to_string(),
         "schedule.timeZone" => "The server does not know this time zone.".to_string(),
+        "schedule.endsOn" => "The server did not accept the last day: it must be a real date, on or after the first game and at most 366 days after it.".to_string(),
         "template" | "season" | "form" => "The server did not accept the form. Check every field.".to_string(),
         _ => "The server did not accept this value.".to_string(),
     }
@@ -1099,9 +1100,44 @@ pub fn refusal_text(code: Option<&str>, action: Option<SeasonAction>) -> Option<
     })
 }
 
+/// What `error.reason` of a 409 `SEASON_CONFLICT` means for the player.
+/// `None` for a reason this client does not know: show the server's message.
+pub fn reason_text(reason: &str) -> Option<String> {
+    Some(match reason {
+        "TEMPLATE_MISSING" => "The chosen template is not one of this club's templates. Choose another.".to_string(),
+        "NAME_TAKEN" => "This league already has a season with this name. Names stay taken after a season is final or archived: choose another name.".to_string(),
+        "OVERLAP" => "The dates overlap an active or paused season of the same league. Move the dates, or finalize that season first: a final or archived season frees its dates.".to_string(),
+        "SEASON_LIMIT" => format!("The club already has {} active or paused seasons, which is the limit. Finalize one first.", MAX_OPEN_SEASONS),
+        "INVALID_TRANSITION" => "The season is not in a state that allows this any more. It has been read again: choose from the actions shown now.".to_string(),
+        "OPEN_GAMES" => "The season cannot be made final yet: every game that has been opened must be finished or cancelled first. Cancel an open game on its tournament page, or wait for it to end.".to_string(),
+        "STATE_CHANGED" => "The season changed while this was being sent. It has been read again: check it before trying once more.".to_string(),
+        _ => return None,
+    })
+}
+
+/// The sentence for a failed league call from its code, `error.reason` and
+/// the server's own message. The reason decides for a season conflict; an
+/// unknown reason shows the server's message; a server that sends no reason
+/// gets the wording by action.
+pub fn conflict_text(code: Option<&str>, reason: Option<&str>, message: Option<&str>, action: Option<SeasonAction>) -> Option<String> {
+    if code == Some("SEASON_CONFLICT") {
+        if let Some(reason) = reason {
+            return reason_text(reason)
+                .or_else(|| message.map(str::trim).filter(|text| !text.is_empty()).map(str::to_string))
+                .or_else(|| refusal_text(code, action));
+        }
+    }
+    refusal_text(code, action)
+}
+
 /// What to tell the player when a league call fails.
 pub fn failure_text(error: &PokerError, action: Option<SeasonAction>) -> String {
-    refusal_text(api::error_code(error).as_deref(), action).unwrap_or_else(|| crate::services::club_service::failure_text(error))
+    let message = match error {
+        PokerError::GameError(message) | PokerError::AuthenticationError(message) => Some(message.as_str()),
+        _ => None,
+    };
+    conflict_text(api::error_code(error).as_deref(), api::error_reason(error).as_deref(), message, action)
+        .unwrap_or_else(|| crate::services::club_service::failure_text(error))
 }
 
 /// A failed league call, read once, right where it failed.
@@ -1110,6 +1146,8 @@ pub struct Failure {
     pub code: Option<String>,
     /// `error.field` of an `INVALID_LEAGUE_INPUT`.
     pub field: Option<String>,
+    /// `error.reason` of a `SEASON_CONFLICT`.
+    pub reason: Option<String>,
     pub text: String,
     /// No answer arrived: the write may or may not have happened.
     pub no_answer: bool,
@@ -1130,6 +1168,7 @@ pub fn failure(error: &PokerError, action: Option<SeasonAction>) -> Failure {
     Failure {
         code: api::error_code(error),
         field: api::error_field(error),
+        reason: api::error_reason(error),
         text: failure_text(error, action),
         no_answer: no_answer(error),
     }
@@ -1139,17 +1178,25 @@ pub fn failure(error: &PokerError, action: Option<SeasonAction>) -> Failure {
 /// the club's seasons and templates as they are now (read after the refusal).
 /// The first cause that fits; the dates are compared as calendar days, so an
 /// overlap across different time zones is reported as possible, not certain.
-pub fn create_conflict_reason(draft: &SeasonDraft, existing: &[Season], templates: &[Template]) -> String {
-    if !templates.iter().any(|template| template.id == draft.template_id.trim()) {
+///
+/// `reason` is the server's `error.reason`: when present only that cause is
+/// looked for (to name the season in the way), and `fallback` (the sentence
+/// for the reason, or the server's message) is used when the state read does
+/// not show it. Without a reason (an older server) the causes are tried in
+/// turn. Only active and paused seasons hold their dates; a final or
+/// archived season keeps its name.
+pub fn create_conflict_reason(draft: &SeasonDraft, existing: &[Season], templates: &[Template], reason: Option<&str>, fallback: &str) -> String {
+    let look = |cause: &str| reason.is_none() || reason == Some(cause);
+    if look("TEMPLATE_MISSING") && !templates.iter().any(|template| template.id == draft.template_id.trim()) {
         return "The chosen template is not one of this club's templates any more. Choose another.".to_string();
     }
     let same_league: Vec<&Season> = existing.iter().filter(|season| same_label(&season.league, &draft.league)).collect();
-    if let Some(twin) = same_league.iter().find(|season| same_label(&season.name, &draft.name)) {
-        return format!("This league already has a season called \"{}\" ({}). Choose another name.", twin.name, twin.status_label().to_lowercase());
+    if let Some(twin) = same_league.iter().find(|season| same_label(&season.name, &draft.name)).filter(|_| look("NAME_TAKEN")) {
+        return format!("This league already has a season called \"{}\" ({}). Names stay taken after a season is final or archived: choose another name.", twin.name, twin.status_label().to_lowercase());
     }
     let wanted = (LocalTime::parse(&draft.first_local), LocalTime::parse_date(&draft.ends_on));
-    if let (Some(first), Some(end)) = wanted {
-        let clash = same_league.iter().find(|season| {
+    if let (true, (Some(first), Some(end))) = (look("OVERLAP"), wanted) {
+        let clash = same_league.iter().filter(|season| season.is_open()).find(|season| {
             match (LocalTime::parse(&season.schedule.first_local), LocalTime::parse_date(&season.schedule.ends_on)) {
                 (Some(theirs), Some(their_end)) => theirs.days() <= end.days() && their_end.days() >= first.days(),
                 _ => false,
@@ -1157,16 +1204,20 @@ pub fn create_conflict_reason(draft: &SeasonDraft, existing: &[Season], template
         });
         if let Some(season) = clash {
             return format!(
-                "The dates overlap \"{}\" of the same league, which runs from {} until {} ({}). Two seasons of one league cannot share dates, even after one is final: start after it ends, or use another league name.",
+                "The dates overlap \"{}\" of the same league, which is {} and runs from {} until {} ({}). Start after it ends, or finalize it first: a final or archived season frees its dates.",
                 season.name,
+                season.status_label().to_lowercase(),
                 LocalTime::parse(&season.schedule.first_local).map_or_else(|| season.schedule.first_local.clone(), |first| first.date_words()),
                 LocalTime::parse_date(&season.schedule.ends_on).map_or_else(|| season.schedule.ends_on.clone(), |end| end.date_words()),
                 season.schedule.time_zone,
             );
         }
     }
-    if existing.iter().filter(|season| season.is_open()).count() >= MAX_OPEN_SEASONS {
+    if look("SEASON_LIMIT") && existing.iter().filter(|season| season.is_open()).count() >= MAX_OPEN_SEASONS {
         return format!("The club already has {} active or paused seasons, which is the limit. Finalize one first.", MAX_OPEN_SEASONS);
+    }
+    if reason.is_some() && !fallback.trim().is_empty() {
+        return fallback.to_string();
     }
     "The server could not create the season: its name or dates clash with another season of this league, or the club is at its limit. The lists have been read again; check and try once more.".to_string()
 }
@@ -1402,6 +1453,28 @@ mod tests {
         assert!(refusal_text(Some("CLUB_FORBIDDEN"), None).unwrap().contains("owner and managers"));
         assert_eq!(refusal_text(Some("CLUB_RATE_LIMIT"), None), None);
         assert_eq!(refusal_text(None, None), None);
+        // L2: `error.reason` decides for a season conflict, whatever the action.
+        let by = |reason: Option<&str>, message: Option<&str>, action| conflict_text(Some("SEASON_CONFLICT"), reason, message, action).unwrap();
+        for (reason, part) in [
+            ("TEMPLATE_MISSING", "not one of this club's templates"),
+            ("NAME_TAKEN", "choose another name"),
+            ("OVERLAP", "frees its dates"),
+            ("SEASON_LIMIT", "12 active or paused"),
+            ("INVALID_TRANSITION", "actions shown now"),
+            ("OPEN_GAMES", "finished or cancelled"),
+            ("STATE_CHANGED", "check it before trying"),
+        ] {
+            assert!(by(Some(reason), Some("server words"), Some(SeasonAction::Archive)).contains(part), "{}", reason);
+        }
+        // An unknown reason shows the server's message; no reason (an older
+        // server) falls back to the wording by action.
+        assert_eq!(by(Some("SOMETHING_NEW"), Some("Season is locked"), None), "Season is locked");
+        assert!(by(Some("SOMETHING_NEW"), Some(" "), Some(SeasonAction::Finalize)).contains("finished or cancelled"));
+        assert!(by(None, Some("Season conflict"), Some(SeasonAction::Archive)).contains("Only a final season"));
+        // The reason belongs to SEASON_CONFLICT only.
+        assert!(conflict_text(Some("TEMPLATE_CONFLICT"), Some("OVERLAP"), None, None).unwrap().contains("new name"));
+        assert_eq!(conflict_text(Some("CLUB_RATE_LIMIT"), Some("OVERLAP"), None, None), None);
+        assert!(server_field_text("schedule.endsOn").contains("last day") && server_field_text("schedule.firstLocal").contains("366 days"));
         assert_eq!((form_field("schedule.firstLocal"), form_field("schedule"), form_field("scoring.byPlace.1"), form_field("offset")), ("schedule.firstLocal", "schedule", "scoring.byPlace", "form"));
     }
 
@@ -1410,10 +1483,22 @@ mod tests {
         let existing: Season = serde_json::from_value(serde_json::json!({"id": "s1", "league": "Friday Poker", "name": "Winter", "status": "finalized",
             "schedule": {"frequency": "weekly", "timeZone": "America/Chicago", "firstLocal": "2027-01-08T19:30", "endsOn": "2027-03-05"}})).unwrap();
         let template: Template = serde_json::from_value(serde_json::json!({"id": "t1", "name": "x"})).unwrap();
-        let reason = |draft: &SeasonDraft, seasons: &[Season], templates: &[Template]| create_conflict_reason(draft, seasons, templates);
+        let reason = |draft: &SeasonDraft, seasons: &[Season], templates: &[Template]| create_conflict_reason(draft, seasons, templates, None, "");
         assert!(reason(&draft(), &[], &[]).contains("template"));
-        // Ends on the day the new one starts: an overlap, final or not.
-        assert!(reason(&draft(), &[existing.clone()], &[template.clone()]).contains("overlap \"Winter\""));
+        // A final season has released its dates (L1); an active or paused one
+        // that ends on the day the new one starts is an overlap.
+        assert!(reason(&draft(), &[existing.clone()], &[template.clone()]).starts_with("The server could not create"));
+        let paused = Season { status: "paused".into(), ..existing.clone() };
+        let text = reason(&draft(), &[paused.clone()], &[template.clone()]);
+        assert!(text.contains("overlap \"Winter\"") && text.contains("which is paused") && text.contains("frees its dates"), "{}", text);
+        // With the server's reason only that cause is looked for.
+        let by = |cause: &str, draft: &SeasonDraft, seasons: &[Season]| create_conflict_reason(draft, seasons, &[], Some(cause), "fallback text");
+        assert!(by("OVERLAP", &draft(), &[paused.clone()]).contains("overlap \"Winter\""));
+        assert_eq!(by("OVERLAP", &draft(), &[existing.clone()]), "fallback text");
+        assert_eq!(by("NAME_TAKEN", &draft(), &[paused.clone()]), "fallback text");
+        assert!(by("NAME_TAKEN", &SeasonDraft { name: "Winter".into(), ..draft() }, &[existing.clone()]).contains("called \"Winter\" (final)"));
+        assert!(by("TEMPLATE_MISSING", &draft(), &[]).contains("template"));
+        assert_eq!(by("SEASON_LIMIT", &draft(), &[]), "fallback text");
         let same_name = SeasonDraft { name: "Winter".into(), ..draft() };
         assert!(reason(&same_name, &[existing.clone()], &[template.clone()]).contains("already has a season called"));
         let other_league = SeasonDraft { league: "Sunday".into(), ..draft() };

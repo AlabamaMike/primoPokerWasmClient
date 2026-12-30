@@ -233,7 +233,8 @@ pub fn club_games(props: &ClubGamesProps) -> Html {
                     <header class="club-games-head">
                         <h3>{format!("Cash tables ({})", tables.len())}</h3>
                         if props.can_host {
-                            <button type="button" class="lobby-btn primary small club-new-table" disabled={at_limit}
+                            <button type="button" class="lobby-btn primary small club-new-table"
+                                disabled={at_limit || super::lobby_data::new_table_blocked().is_some()} title={super::lobby_data::new_table_blocked()}
                                 onclick={open_dialog(Dialog::Table)}>{"New club table"}</button>
                         }
                     </header>
@@ -289,7 +290,8 @@ pub fn club_games(props: &ClubGamesProps) -> Html {
                     <header class="club-games-head">
                         <h3>{format!("Tournaments ({})", events.len())}</h3>
                         if props.can_host {
-                            <button type="button" class="lobby-btn primary small club-new-tournament" disabled={at_limit}
+                            <button type="button" class="lobby-btn primary small club-new-tournament"
+                                disabled={at_limit || super::lobby_data::tournaments_blocked().is_some()} title={super::lobby_data::tournaments_blocked()}
                                 onclick={open_dialog(Dialog::Tournament)}>{"New club tournament"}</button>
                         }
                     </header>

@@ -11,7 +11,8 @@ use super::{
     CreateRoomModal, InviteFriendsDialog, InviteTable, InviteToTableDialog, PlayerProfile, PlayerProfileModal, PlayerSidebar, PrivateJoinModal, RoomCard,
     RoomFilters, StaleTables,
 };
-use crate::services::{auth_service, table_service};
+use super::matchmaking::{MatchPanel, TicketMark, WaitlistTarget};
+use crate::services::{auth_service, matchmaking_service, table_service};
 use crate::types::{AppRoute, GameRoom, PokerError, RoomFilter, User};
 
 /// How often the table list is reloaded while the lobby is open.
@@ -108,6 +109,12 @@ pub struct LobbyPage {
     /// Window listeners for presence and notification-socket events.
     _listeners: Vec<gloo_events::EventListener>,
     _location: Option<LocationHandle>,
+    /// The table whose waitlist dialog the matchmaking panel should open;
+    /// the counter makes a second press on the same card count.
+    waitlist: Option<WaitlistTarget>,
+    waitlist_seq: u32,
+    /// The player's open matchmaking request, for the cards.
+    ticket: Option<TicketMark>,
 }
 
 /// Which way round the invitation dialog was opened.
@@ -184,6 +191,15 @@ pub enum LobbyMsg {
     WatchesLoaded(Result<std::collections::HashMap<String, f64>, String>),
     /// The address changed while the lobby stayed open.
     Arrived,
+    /// A card's waitlist button; carries the table id.
+    Waitlist(String),
+    TicketChanged(Option<TicketMark>),
+    /// Matchmaking seated the player: the seat is funded, open the table.
+    OpenFunded(String),
+    /// Matchmaking moved seats or chips: read the list and the wallet again.
+    MatchChanged,
+    /// The launch status changed: creating a table may switch on or off.
+    StatusChanged,
 }
 
 impl Component for LobbyPage {
@@ -251,12 +267,19 @@ impl Component for LobbyPage {
                 vec![presence, refetch(lobby_data::NOTIFY_RECONNECT_EVENT), refetch(SOCIAL_EVENT), friendship, watches]
             })
             .unwrap_or_default();
+        let listeners: Vec<gloo_events::EventListener> = listeners
+            .into_iter()
+            .chain(lobby_data::on_launch_status(link.callback(|_| LobbyMsg::StatusChanged)))
+            .collect();
         let location = link.add_location_listener(link.callback(|_| LobbyMsg::Arrived));
         if wants_friends_panel() {
             link.send_message(LobbyMsg::ShowRequests);
         }
 
         Self {
+            waitlist: None,
+            waitlist_seq: 0,
+            ticket: None,
             inviting: None,
             watches: std::collections::HashMap::new(),
             watch_busy: None,
@@ -869,6 +892,44 @@ impl Component for LobbyPage {
                 self.restore_focus = true;
                 true
             }
+            LobbyMsg::Waitlist(table_id) => {
+                let Some(table) = self.tables.iter().find(|table| table.room.id == table_id) else { return false };
+                let room = &table.room;
+                self.waitlist = Some(WaitlistTarget {
+                    id: room.id.clone(),
+                    name: room.name.clone(),
+                    min_buy_in: room.min_buy_in,
+                    max_buy_in: room.max_buy_in,
+                    rules: format!(
+                        "{}{} · blinds {} · {} seats",
+                        table.betting.as_deref().map(|betting| format!("{} ", lobby_data::betting_name(betting))).unwrap_or_default(),
+                        lobby_data::game_type_name(&room.game_type),
+                        lobby_data::format_stakes(room.small_blind, room.big_blind),
+                        room.max_players
+                    ),
+                });
+                self.waitlist_seq = self.waitlist_seq.wrapping_add(1);
+                true
+            }
+            LobbyMsg::TicketChanged(ticket) => {
+                self.ticket = ticket;
+                true
+            }
+            LobbyMsg::OpenFunded(room_id) => {
+                // The seat is already paid for; the table page reads
+                // `matchmaking_service::funded_seat` and asks for no buy-in.
+                table_service::remember_table(&room_id);
+                if let Some(navigator) = ctx.link().navigator() {
+                    navigator.push(&AppRoute::Game { room_id });
+                }
+                false
+            }
+            LobbyMsg::StatusChanged => true,
+            LobbyMsg::MatchChanged => {
+                self.fetch_lobby(ctx);
+                self.refresh_user(ctx, true);
+                false
+            }
             LobbyMsg::Watch((table_id, on)) => {
                 if self.watch_busy.is_some() {
                     return false;
@@ -1004,6 +1065,9 @@ impl Component for LobbyPage {
                     watch_until={self.watches.get(&table.room.id).copied().filter(|until| until.is_finite())}
                     watch_busy={self.watch_busy.as_deref() == Some(table.room.id.as_str())}
                     on_watch={link.callback(LobbyMsg::Watch)}
+                    can_queue={matchmaking_service::supported() && self.ticket.is_none()}
+                    ticket={self.ticket.clone().filter(|ticket| ticket.table_id.as_deref() == Some(table.room.id.as_str()))}
+                    on_waitlist={link.callback(LobbyMsg::Waitlist)}
                 />
             }
         };
@@ -1088,17 +1152,24 @@ impl Component for LobbyPage {
                     <main class="lobby-main">
                         <section class="lobby-actions action-buttons" aria-label="Start playing">
                             <div class="lobby-actions-buttons">
-                                <button type="button" class="lobby-btn primary create-room-btn" onclick={on_show_create_modal.clone()}>
+                                <button type="button" class="lobby-btn primary create-room-btn" onclick={on_show_create_modal.clone()}
+                                    disabled={lobby_data::new_table_blocked().is_some()} title={lobby_data::new_table_blocked()}>
                                     {"Create table"}
                                 </button>
-                                <button
-                                    type="button"
-                                    class="lobby-btn secondary quick-join-btn"
-                                    title="Sit at the busiest open table your bankroll covers"
-                                    onclick={link.callback(|_: MouseEvent| LobbyMsg::QuickJoin)}
-                                >
-                                    {"Quick join"}
-                                </button>
+                                if let Some(reason) = lobby_data::new_table_blocked() {
+                                    <p class="lobby-hint warning launch-blocked" role="status">{reason}</p>
+                                }
+                                if !matchmaking_service::supported() {
+                                    // A server without matchmaking: the browser picks a table and the table page takes the buy-in.
+                                    <button
+                                        type="button"
+                                        class="lobby-btn secondary quick-join-btn"
+                                        title="Sit at the busiest open table your bankroll covers"
+                                        onclick={link.callback(|_: MouseEvent| LobbyMsg::QuickJoin)}
+                                    >
+                                        {"Quick join"}
+                                    </button>
+                                }
                             </div>
                             <form class="join-by-id" onsubmit={on_join_by_id} novalidate=true>
                                 <label class="join-by-id-label" for="join-by-id-input">{"Have an invite?"}</label>
@@ -1124,6 +1195,24 @@ impl Component for LobbyPage {
                                 }
                             </form>
                         </section>
+
+                        <MatchPanel
+                            bankroll={spendable(user)}
+                            table_name={{
+                                let names: std::collections::HashMap<String, String> = self.tables.iter().map(|table| (table.room.id.clone(), table.room.name.clone())).collect();
+                                Callback::from(move |id: String| names.get(&id).cloned())
+                            }}
+                            seated_at={{
+                                let my_id = user.id.to_string();
+                                let seats: std::collections::HashMap<String, bool> = self.tables.iter().map(|table| (table.room.id.clone(), table.seat_of(&my_id).is_some())).collect();
+                                Callback::from(move |id: String| seats.get(&id).copied())
+                            }}
+                            waitlist={self.waitlist.clone()}
+                            waitlist_seq={self.waitlist_seq}
+                            on_open_table={link.callback(LobbyMsg::OpenFunded)}
+                            on_changed={link.callback(|_| LobbyMsg::MatchChanged)}
+                            on_ticket={link.callback(LobbyMsg::TicketChanged)}
+                        />
 
                         <section class="rooms-section" aria-label="Tables">
                             <div class="rooms-header">
@@ -1198,7 +1287,8 @@ impl Component for LobbyPage {
                                                 {"Tables you create or join are kept here. The server has no public table list, so to play with someone, create a table and send them its invite link, or paste the ID they sent you above."}
                                             </p>
                                         }
-                                        <button type="button" class="lobby-btn primary" onclick={on_show_create_modal.clone()}>
+                                        <button type="button" class="lobby-btn primary" onclick={on_show_create_modal.clone()}
+                                            disabled={lobby_data::new_table_blocked().is_some()} title={lobby_data::new_table_blocked()}>
                                             {"Create your first table"}
                                         </button>
                                     </div>

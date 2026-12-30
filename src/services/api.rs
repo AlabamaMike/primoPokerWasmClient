@@ -90,6 +90,8 @@ pub struct Restriction {
 struct ErrorDetails {
     code: Option<String>,
     field: Option<String>,
+    /// `error.reason`: the finer cause under one code (409 `SEASON_CONFLICT`).
+    reason: Option<String>,
     retry_after: Option<u64>,
     limit: Option<u64>,
     /// `error.resetAt`: when a daily allowance starts again (Unix ms).
@@ -136,6 +138,13 @@ fn error_details(value: &Value, retry_after_header: Option<u64>) -> ErrorDetails
         .map(str::to_string)
         .or(nested.code);
     details.field = error.get("field").and_then(Value::as_str).map(str::to_string).or(nested.field);
+    details.reason = error
+        .get("reason")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|reason| !reason.is_empty())
+        .map(str::to_string)
+        .or(nested.reason);
     details.retry_after = details.retry_after.or_else(|| number("retryAfter")).or(nested.retry_after);
     details.limit = number("limit").or(nested.limit);
     details.reset_at = error.get("resetAt").and_then(Value::as_f64).filter(|at| *at > 0.0).or(nested.reset_at);
@@ -180,6 +189,12 @@ pub fn error_code(error: &PokerError) -> Option<String> {
 /// The server's `error.field`: the input the refusal is about.
 pub fn error_field(error: &PokerError) -> Option<String> {
     details_of(error)?.field
+}
+
+/// The server's `error.reason`: the finer cause under one code, e.g.
+/// `NAME_TAKEN`, `OVERLAP` or `STATE_CHANGED` on 409 `SEASON_CONFLICT`.
+pub fn error_reason(error: &PokerError) -> Option<String> {
+    details_of(error)?.reason
 }
 
 /// Seconds to wait before trying again: the `Retry-After` header, or
@@ -648,7 +663,10 @@ async fn send<B: Serialize>(
     let endpoint = path.split('?').next().unwrap_or(path).to_string();
     let now = js_sys::Date::now();
     let refused_at = REFUSED_ENDPOINTS.with(|map| map.borrow().get(&endpoint).copied());
-    if refused_at.is_some_and(|at| now - at < REFUSED_RETRY_MS) {
+    // Only reads are held back: they are what pages repeat by themselves.
+    // A write is something the player asked for just now (often a retry of
+    // the same request with the same idempotency key) and is always sent.
+    if method == "GET" && refused_at.is_some_and(|at| now - at < REFUSED_RETRY_MS) {
         return Err(PokerError::GameError(BROWSER_REFUSED_MESSAGE.to_string()));
     }
     match request.send().await {
@@ -910,6 +928,24 @@ mod tests {
         let inner = json!({"success": false, "error": {"code": "TABLE_FULL", "message": "Table is full", "retryAfter": 10}}).to_string();
         let relayed = error_details(&json!({"error": {"code": "400", "message": inner}}), None);
         assert_eq!((relayed.code.as_deref(), relayed.retry_after), (Some("TABLE_FULL"), Some(10)));
+    }
+
+    #[test]
+    fn reads_the_reason_under_a_code() {
+        use super::{error_code, error_details, error_reason, remember_details};
+        use crate::types::PokerError;
+        let answer = json!({"success": false, "error": {"code": "SEASON_CONFLICT", "message": "Season dates overlap", "reason": "OVERLAP"}});
+        let details = error_details(&answer, None);
+        assert_eq!(details.reason.as_deref(), Some("OVERLAP"));
+        remember_details("Season dates overlap", details);
+        let error = PokerError::GameError("Season dates overlap".into());
+        assert_eq!(error_code(&error).as_deref(), Some("SEASON_CONFLICT"));
+        assert_eq!(error_reason(&error).as_deref(), Some("OVERLAP"));
+        // Absent, empty or not text: none.
+        assert_eq!(error_details(&json!({"error": {"code": "SEASON_CONFLICT", "message": "x"}}), None).reason, None);
+        assert_eq!(error_details(&json!({"error": {"code": "SEASON_CONFLICT", "reason": " "}}), None).reason, None);
+        assert_eq!(error_details(&json!({"error": {"code": "SEASON_CONFLICT", "reason": 7}}), None).reason, None);
+        assert_eq!(error_reason(&PokerError::GameError("Something else entirely".into())), None);
     }
 
     #[test]

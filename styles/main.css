@@ -832,3 +832,106 @@ body {
 }
 
 /* Lobby layout lives in styles/lobby/lobby.css */
+
+/* Service notice (launch status): maintenance and suspended chip movements */
+.status-bar {
+    display: flex;
+    flex-direction: column;
+}
+
+.status-notice {
+    margin: 0;
+    padding: 0.55rem 1rem;
+    font-size: 0.95rem;
+    line-height: 1.4;
+    text-align: center;
+    overflow-wrap: anywhere;
+    color: #fef3c7;
+    background: #5b3a06;
+    border-bottom: 1px solid #f6d27a;
+}
+
+.status-notice.maintenance.active {
+    color: #fee2e2;
+    background: #7f1d1d;
+    border-bottom-color: #ef4444;
+}
+
+.status-notice.freeze {
+    color: #e0f2fe;
+    background: #0c3b5c;
+    border-bottom-color: #38bdf8;
+}
+
+.status-countdown {
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+}
+
+.status-message {
+    font-style: italic;
+}
+
+.status-times {
+    opacity: 0.85;
+    white-space: nowrap;
+}
+
+/* At a table: one compact line that takes nothing from the hand in play. */
+.status-bar.at-table .status-notice {
+    padding: 0.25rem 0.75rem;
+    font-size: 0.8rem;
+}
+
+/* At a table, maintenance that is running or about to start stays in view
+   as one slim line under the header (the component sets `top`). */
+.status-bar.at-table.pinned {
+    position: sticky;
+    max-width: 100vw;
+    overflow: hidden;
+    z-index: calc(var(--z-sticky) - 1);
+}
+
+.status-bar.at-table.pinned .status-notice {
+    padding: 0.15rem 0.6rem;
+    min-width: 0;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.status-bar.at-table.pinned .status-detail,
+.status-bar.at-table.pinned .status-notice.freeze {
+    display: none;
+}
+
+.status-bar.at-table .status-times,
+.status-bar.at-table .status-message {
+    display: none;
+}
+
+@media (max-width: 720px) {
+    .status-notice {
+        padding: 0.45rem 0.75rem;
+        font-size: 0.85rem;
+    }
+
+    .status-times {
+        white-space: normal;
+    }
+
+    .status-bar.at-table .status-detail {
+        display: none;
+    }
+}
+
+/* A control switched off by the launch status: why, next to it. */
+.status-blocked {
+    margin: 0.4rem 0;
+    padding: 0.5rem 0.75rem;
+    border: 1px solid rgba(246, 210, 122, 0.5);
+    border-radius: 8px;
+    background: rgba(246, 210, 122, 0.08);
+    color: #f1f5f9;
+    font-size: 0.9rem;
+}

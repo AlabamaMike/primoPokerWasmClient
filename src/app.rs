@@ -122,6 +122,7 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Statistics
                     | AppRoute::Support
                     | AppRoute::SupportNew
+                    | AppRoute::Feedback
                     | AppRoute::SupportCase { .. }
             )
         })
@@ -280,6 +281,9 @@ fn shell() -> Html {
         <div class={classes!("app", in_game.then_some("app-in-game"))}>
             <a class="skip-link" href="#main-content">{"Skip to content"}</a>
             <Header user={(*user).clone()} />
+            // Scheduled or running maintenance, and a suspension of chip
+            // movements: in the page flow, so it never covers a table.
+            <crate::components::status::StatusBar at_table={in_game} />
 
             if *unreachable {
                 <div class="server-banner" role="alert">
@@ -325,6 +329,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Statistics
             | AppRoute::Support
             | AppRoute::SupportNew
+            | AppRoute::Feedback
             | AppRoute::SupportCase { .. }
     );
     if needs_session && !signed_in {
@@ -357,6 +362,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Statistics => html! { <crate::components::statistics::StatisticsPage /> },
         AppRoute::Support => html! { <crate::components::support::SupportPage /> },
         AppRoute::SupportNew => html! { <crate::components::support::SupportNewPage /> },
+        AppRoute::Feedback => html! { <crate::components::support::FeedbackPage /> },
         AppRoute::SupportCase { id } => html! { <crate::components::support::SupportCasePage {id} /> },
         AppRoute::Appeal => html! { <crate::components::support::AppealPage /> },
         AppRoute::ForgotPassword => html! { <crate::components::support::ForgotPasswordPage /> },

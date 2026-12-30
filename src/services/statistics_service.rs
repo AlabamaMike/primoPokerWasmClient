@@ -13,7 +13,9 @@
 //   (`YYYY-MM-DD`, UTC, inclusive). A key may appear once; unknown keys,
 //   `days` together with `startDate`, an end after today, a start more than
 //   89 UTC days before today or after the end are all refused with 400
-//   `INVALID_STATISTICS_QUERY` (one message for every cause).
+//   `INVALID_STATISTICS_QUERY` with `error.field`: the query key the
+//   refusal is about (`period`, `startDate`, …, or a key this client never
+//   sends, which is then untrusted text).
 // * 200 `data`: `{version, format, gameType, scope, interval, startDate,
 //   endDate, summary, positions: [{position, ...metrics}], streets:
 //   [{street, bets, raises, calls, checks, folds, aggressionFactor,
@@ -24,7 +26,9 @@
 //   pfr, bets, raises, calls, checks, folds, aggressionFactor,
 //   aggressionFrequency, flopsSeen, showdowns, showdownWins,
 //   wentToShowdown, wonAtShowdown`. A rate is `null` when its denominator
-//   is zero. The server sorts `positions` by label; table order is ours.
+//   is zero. `positions` arrives in table order starting at the button
+//   (`Unknown`, for older hands without seat data, last): rows are shown in
+//   response order and never re-sorted here.
 // * 202 `data: {status: "preparing"}` with `Retry-After: 2`: repeat the
 //   identical request. 429 with `Retry-After` (30 statistics requests a
 //   minute per account). 503 `STATISTICS_UNAVAILABLE`.
@@ -143,12 +147,14 @@ pub struct Filters {
 /// name shown to the player.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Problem {
-    pub filter: &'static str,
+    /// The filter's name; owned when it is a key the server named that this
+    /// client does not know.
+    pub filter: std::borrow::Cow<'static, str>,
     pub text: String,
 }
 
-fn problem(filter: &'static str, text: impl Into<String>) -> Problem {
-    Problem { filter, text: text.into() }
+fn problem(filter: impl Into<std::borrow::Cow<'static, str>>, text: impl Into<String>) -> Problem {
+    Problem { filter: filter.into(), text: text.into() }
 }
 
 /// Days since 1 January 1970 of a `YYYY-MM-DD` date; `None` unless it is
@@ -529,13 +535,6 @@ pub struct Report {
 }
 
 impl Report {
-    /// The positions in table order (see `position_rank`).
-    pub fn positions_in_order(&self) -> Vec<PositionRow> {
-        let mut rows = self.positions.clone();
-        rows.sort_by(|a, b| position_rank(&a.position).cmp(&position_rank(&b.position)).then_with(|| a.position.cmp(&b.position)));
-        rows
-    }
-
     /// How many UTC dates the report covers, both ends included.
     pub fn day_count(&self) -> Option<i64> {
         Some(day_number(&self.end_date)? - day_number(&self.start_date)? + 1)
@@ -555,24 +554,21 @@ impl Report {
     }
 }
 
-/// Where a position sits in table order: the heads-up pair first, then the
-/// button, the blinds, early to late positions, labels this client does
-/// not know, and `Unknown` last.
-pub fn position_rank(label: &str) -> u8 {
-    match label {
-        "BTN/SB" => 0,
-        "BTN" => 1,
-        "SB" => 2,
-        "BB" => 3,
-        "UTG" => 4,
-        "UTG+1" => 5,
-        "UTG+2" => 6,
-        "UTG+3" => 7,
-        "LJ" => 8,
-        "HJ" => 9,
-        "CO" => 10,
-        "Unknown" => 12,
-        _ => 11,
+/// The filter a refusal names (`error.field`), as `(label, control)`:
+/// the control is the query key when it is one this page sends, so the
+/// page can mark it. Any other key came from the server as free text: it is
+/// cut to a short run of plain characters, quoted, and never used as
+/// anything but text.
+pub fn refused_field(field: &str) -> (String, Option<&'static str>) {
+    let known = ["format", "gameType", "scope", "days", "interval", "startDate", "endDate"].into_iter().find(|key| *key == field);
+    match known {
+        Some(key) => (filter_name(key).to_string(), Some(key)),
+        // The server's name for the period as a whole.
+        None if field == "period" => ("Period".to_string(), Some("days")),
+        None => {
+            let plain: String = field.chars().filter(|c| !c.is_control()).take(40).collect();
+            (format!("The filter \u{201c}{}\u{201d}", plain.trim()), None)
+        }
     }
 }
 
@@ -859,8 +855,9 @@ pub enum Outcome {
 /// Why a request failed.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Failure {
-    /// 400: the server did not accept the filters.
-    Invalid,
+    /// 400: the server did not accept the filters. With `error.field`, the
+    /// query key it is about, exactly as the server sent it (untrusted).
+    Invalid(Option<String>),
     /// 401: the API layer has already ended the session.
     SignedOut,
     /// 429: wait this many seconds.
@@ -871,9 +868,11 @@ pub enum Failure {
 }
 
 /// Sort a refusal by its status, then its code.
-pub fn failure_from(status: Option<u16>, code: Option<&str>, retry_after: Option<u64>, message: &str) -> Failure {
+pub fn failure_from(status: Option<u16>, code: Option<&str>, field: Option<&str>, retry_after: Option<u64>, message: &str) -> Failure {
     match (status, code) {
-        (Some(400), _) | (_, Some("INVALID_STATISTICS_QUERY")) => Failure::Invalid,
+        (Some(400), _) | (_, Some("INVALID_STATISTICS_QUERY")) => {
+            Failure::Invalid(field.map(str::trim).filter(|field| !field.is_empty()).map(str::to_string))
+        }
         (Some(401), _) => Failure::SignedOut,
         (Some(429), _) => Failure::Limited(retry_after.unwrap_or(60).clamp(1, 600) as u32),
         (Some(503), _) | (_, Some("STATISTICS_UNAVAILABLE")) => Failure::Unavailable,
@@ -906,7 +905,13 @@ pub async fn fetch(filters: &Filters) -> Result<Outcome, Failure> {
                 PokerError::SerializationError(_) => "The server sent an answer this app could not read.".to_string(),
             };
             let status = api::error_status(&error).or(matches!(error, PokerError::AuthenticationError(_)).then_some(401));
-            Err(failure_from(status, api::error_code(&error).as_deref(), api::retry_after_seconds(&error), &message))
+            Err(failure_from(
+                status,
+                api::error_code(&error).as_deref(),
+                api::error_field(&error).as_deref(),
+                api::retry_after_seconds(&error),
+                &message,
+            ))
         }
     }
 }
@@ -992,7 +997,7 @@ mod tests {
     fn a_bad_part_of_the_address_falls_back_and_is_named() {
         let (filters, problems) = Filters::from_query("?format=sng&gameType=stud&scope=mine&interval=year", TODAY);
         assert_eq!(filters, Filters::default());
-        let named: Vec<&str> = problems.iter().map(|problem| problem.filter).collect();
+        let named: Vec<&str> = problems.iter().map(|problem| problem.filter.as_ref()).collect();
         assert_eq!(named, ["Format", "Game", "Games included", "Trend grouping"]);
 
         for days in ["0", "91", "7.5", "-3", "seven", "007", "+7", ""] {
@@ -1003,12 +1008,12 @@ mod tests {
             assert_eq!(problems[0].filter, "Period");
         }
         let (filters, problems) = Filters::from_query("?days=7&startDate=2026-12-20", TODAY);
-        assert_eq!((filters.period, problems[0].filter), (Period::Days(30), "Period"));
+        assert_eq!((filters.period, problems[0].filter.as_ref()), (Period::Days(30), "Period"));
         let (filters, problems) = Filters::from_query("?endDate=2026-12-20", TODAY);
-        assert_eq!((filters.period, problems[0].filter), (Period::Days(30), "Start date"));
+        assert_eq!((filters.period, problems[0].filter.as_ref()), (Period::Days(30), "Start date"));
         // A repeated key: the first value, and a note.
         let (filters, problems) = Filters::from_query("?format=tournament&format=cash", TODAY);
-        assert_eq!((filters.format, problems[0].filter), (Format::Tournament, "Format"));
+        assert_eq!((filters.format, problems[0].filter.as_ref()), (Format::Tournament, "Format"));
     }
 
     #[test]
@@ -1130,25 +1135,48 @@ mod tests {
     }
 
     #[test]
-    fn positions_come_out_in_table_order() {
-        let labels = ["BB", "BTN", "BTN/SB", "CO", "HJ", "LJ", "SB", "UTG", "UTG+1", "UTG+2", "UTG+3", "Unknown", "MP"];
-        let report = Report {
-            positions: labels.iter().map(|label| PositionRow { position: label.to_string(), ..PositionRow::default() }).collect(),
-            ..Report::default()
+    fn positions_are_kept_in_response_order() {
+        // As the server orders a six-handed selection with older hands:
+        // from the button round the table, `Unknown` last. Nothing here
+        // may reorder it, also not labels this client has never seen.
+        let sent = ["BTN", "SB", "BB", "UTG", "MP", "HJ", "CO", "Unknown"];
+        let rows = |labels: &[&str]| -> Vec<PositionRow> {
+            serde_json::from_value(json!(labels.iter().map(|label| json!({"position": label, "handsPlayed": 3})).collect::<Vec<_>>())).expect("rows")
         };
-        let ordered: Vec<String> = report.positions_in_order().into_iter().map(|row| row.position).collect();
-        assert_eq!(
-            ordered,
-            ["BTN/SB", "BTN", "SB", "BB", "UTG", "UTG+1", "UTG+2", "UTG+3", "LJ", "HJ", "CO", "MP", "Unknown"]
-        );
-        // Heads-up only.
-        let heads_up = Report {
-            positions: ["BB", "BTN/SB"].iter().map(|label| PositionRow { position: label.to_string(), ..PositionRow::default() }).collect(),
-            ..Report::default()
-        };
-        let ordered: Vec<String> = heads_up.positions_in_order().into_iter().map(|row| row.position).collect();
-        assert_eq!(ordered, ["BTN/SB", "BB"]);
+        let report = Report { positions: rows(&sent), ..Report::default() };
+        assert_eq!(report.positions.iter().map(|row| row.position.as_str()).collect::<Vec<_>>(), sent);
+        // An order this client would not have chosen is kept too.
+        let odd = ["CO", "BB", "BTN/SB"];
+        let report = Report { positions: rows(&odd), ..Report::default() };
+        assert_eq!(report.positions.iter().map(|row| row.position.as_str()).collect::<Vec<_>>(), odd);
         assert_eq!(position_words("CO"), "Cutoff");
+        assert_eq!(position_words("Unknown"), "Seat layout was not recorded");
+    }
+
+    #[test]
+    fn a_refusal_names_its_filter() {
+        assert_eq!(failure_from(Some(400), Some("INVALID_STATISTICS_QUERY"), Some("period"), None, "x"), Failure::Invalid(Some("period".into())));
+        assert_eq!(failure_from(Some(400), Some("INVALID_STATISTICS_QUERY"), Some(" "), None, "x"), Failure::Invalid(None));
+        assert_eq!(failure_from(Some(400), None, None, None, "x"), Failure::Invalid(None));
+        for (field, label, control) in [
+            ("format", "Format", Some("format")),
+            ("gameType", "Game", Some("gameType")),
+            ("scope", "Games included", Some("scope")),
+            ("interval", "Trend grouping", Some("interval")),
+            ("startDate", "Start date", Some("startDate")),
+            ("endDate", "End date", Some("endDate")),
+            ("days", "Period", Some("days")),
+            ("period", "Period", Some("days")),
+        ] {
+            assert_eq!(refused_field(field), (label.to_string(), control), "{}", field);
+        }
+        // A key this page never sends is shown as quoted text and marks nothing.
+        assert_eq!(refused_field("foo"), ("The filter \u{201c}foo\u{201d}".to_string(), None));
+        let (label, control) = refused_field("<img src=x onerror=alert(1)>\u{7}\n");
+        assert_eq!(control, None);
+        assert!(!label.contains('\n') && !label.contains('\u{7}'));
+        let (long, _) = refused_field(&"k".repeat(500));
+        assert!(long.chars().count() <= 60);
     }
 
     #[test]
@@ -1256,12 +1284,12 @@ mod tests {
         assert!(matches!(outcome_from(200, None, &json!({"summary": {"handsPlayed": 1}})), Ok(Outcome::Ready(_))));
         assert!(matches!(outcome_from(200, None, &json!({"nothing": true})), Err(Failure::Other(_))));
 
-        assert_eq!(failure_from(Some(400), Some("INVALID_STATISTICS_QUERY"), None, "x"), Failure::Invalid);
-        assert_eq!(failure_from(Some(401), None, None, "x"), Failure::SignedOut);
-        assert_eq!(failure_from(Some(429), None, Some(17), "x"), Failure::Limited(17));
-        assert_eq!(failure_from(Some(429), None, None, "x"), Failure::Limited(60));
-        assert_eq!(failure_from(Some(429), None, Some(0), "x"), Failure::Limited(1));
-        assert_eq!(failure_from(Some(503), Some("STATISTICS_UNAVAILABLE"), None, "x"), Failure::Unavailable);
-        assert_eq!(failure_from(None, None, None, "offline"), Failure::Other("offline".to_string()));
+        assert_eq!(failure_from(Some(400), Some("INVALID_STATISTICS_QUERY"), None, None, "x"), Failure::Invalid(None));
+        assert_eq!(failure_from(Some(401), None, None, None, "x"), Failure::SignedOut);
+        assert_eq!(failure_from(Some(429), None, None, Some(17), "x"), Failure::Limited(17));
+        assert_eq!(failure_from(Some(429), None, None, None, "x"), Failure::Limited(60));
+        assert_eq!(failure_from(Some(429), None, None, Some(0), "x"), Failure::Limited(1));
+        assert_eq!(failure_from(Some(503), Some("STATISTICS_UNAVAILABLE"), None, None, "x"), Failure::Unavailable);
+        assert_eq!(failure_from(None, None, None, None, "offline"), Failure::Other("offline".to_string()));
     }
 }

@@ -256,6 +256,198 @@ pub async fn create_case(case: &NewCase) -> Result<CaseReceipt, PokerError> {
     api::post("/api/cases", &case.body(), Auth::Bearer).await
 }
 
+// ---------------------------------------------------------------------------
+// Feedback (Phase 7B): `POST /api/feedback`
+// ---------------------------------------------------------------------------
+//
+// Body: `{category, area, rating?, subject, message}` and nothing else: the
+// server refuses unknown members, and the client never adds browser state,
+// cards, tokens or logs by itself. The server sets the owner and its own
+// release. Success is `{id, revision: 1, state: "open"}`: every accepted
+// feedback opens ONE support case, read with `GET /api/cases/{id}` and
+// counted in the same ten-a-day allowance as support cases.
+
+pub const FEEDBACK_SUBJECT_MIN: usize = 3;
+pub const FEEDBACK_SUBJECT_MAX: usize = 100;
+pub const FEEDBACK_MESSAGE_MAX: usize = 2_000;
+
+/// `(wire value, label, what it is for)`.
+pub const FEEDBACK_CATEGORIES: [(&str, &str, &str); 3] = [
+    ("bug", "Something is broken", "Something did not work the way it should."),
+    ("idea", "An idea", "Something you would like added or changed."),
+    ("experience", "How it felt", "What playing here is like for you, good or bad."),
+];
+
+/// `(wire value, label)`.
+pub const FEEDBACK_AREAS: [(&str, &str); 7] = [
+    ("lobby", "Lobby"),
+    ("table", "Table"),
+    ("tournament", "Tournaments"),
+    ("club", "Clubs"),
+    ("wallet", "Chips and wallet"),
+    ("account", "Account"),
+    ("other", "Something else"),
+];
+
+/// What the player wrote. Nothing here is filled in by the client.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Feedback {
+    /// One of `FEEDBACK_CATEGORIES`, or empty while not chosen.
+    pub category: String,
+    /// One of `FEEDBACK_AREAS`, or empty while not chosen.
+    pub area: String,
+    /// 1 to 5, optional.
+    pub rating: Option<u8>,
+    pub subject: String,
+    pub message: String,
+}
+
+impl Feedback {
+    pub fn is_empty(&self) -> bool {
+        self.category.is_empty() && self.area.is_empty() && self.rating.is_none() && self.subject.trim().is_empty() && self.message.trim().is_empty()
+    }
+
+    /// The first problem with one field (`category`, `area`, `rating`,
+    /// `subject`, `message`: the server's own field names), by the server's
+    /// rules: lengths are counted after trimming.
+    pub fn check(&self, field: &str) -> Result<(), String> {
+        match field {
+            "category" if !FEEDBACK_CATEGORIES.iter().any(|(wire, ..)| *wire == self.category) => Err("Choose what kind of feedback this is".to_string()),
+            "area" if !FEEDBACK_AREAS.iter().any(|(wire, _)| *wire == self.area) => Err("Choose the part of the game it is about".to_string()),
+            "rating" if self.rating.is_some_and(|rating| !(1..=5).contains(&rating)) => Err("A rating is a whole number from 1 to 5".to_string()),
+            "subject" => match self.subject.trim().chars().count() {
+                0 => Err("Give your feedback a short subject".to_string()),
+                short if short < FEEDBACK_SUBJECT_MIN => Err(format!("Use at least {} characters", FEEDBACK_SUBJECT_MIN)),
+                long if long > FEEDBACK_SUBJECT_MAX => Err(format!("Use at most {} characters (this has {})", FEEDBACK_SUBJECT_MAX, long)),
+                _ => Ok(()),
+            },
+            "message" => match self.message.trim().chars().count() {
+                0 => Err("Write your message".to_string()),
+                long if long > FEEDBACK_MESSAGE_MAX => Err(format!("Use at most 2,000 characters (this has {})", long)),
+                _ => Ok(()),
+            },
+            _ => Ok(()),
+        }
+    }
+
+    /// Every field with a problem, in form order.
+    pub fn problems(&self) -> Vec<(&'static str, String)> {
+        FEEDBACK_FIELDS.into_iter().filter_map(|field| self.check(field).err().map(|problem| (field, problem))).collect()
+    }
+
+    /// Exactly the documented members; `rating` is left out when not given.
+    pub fn body(&self) -> Value {
+        let mut body = json!({
+            "category": self.category,
+            "area": self.area,
+            "subject": self.subject.trim(),
+            "message": self.message.trim(),
+        });
+        if let Some(rating) = self.rating {
+            body["rating"] = json!(rating);
+        }
+        body
+    }
+
+    /// The subject the support case gets (`[category/area] subject`), used
+    /// to find the case again after an answer was lost.
+    pub fn case_subject(&self) -> String {
+        format!("[{}/{}] {}", self.category, self.area, self.subject.trim())
+    }
+}
+
+/// The form's fields in order, by the server's names.
+pub const FEEDBACK_FIELDS: [&str; 5] = ["category", "area", "rating", "subject", "message"];
+
+/// Why a feedback was not accepted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FeedbackRefusal {
+    /// 400 `INVALID_FEEDBACK` about one of `FEEDBACK_FIELDS`.
+    Field(&'static str),
+    /// 400 `INVALID_FEEDBACK` about the body as a whole (or a field this
+    /// form does not have).
+    Body,
+    /// 429 `DAILY_CASE_LIMIT`, with the wait in seconds when the server said.
+    DailyLimit(Option<u64>),
+    /// 413 `PAYLOAD_TOO_LARGE`.
+    TooLarge,
+    /// 401: the session is over.
+    SignedOut,
+    /// One of the launch codes (maintenance): the sentence to show.
+    Paused(&'static str),
+    /// No answer, a timeout or a 5xx: it is not known whether a case was
+    /// opened. The case list must be read before offering to send again.
+    Unknown,
+    /// Anything else, in the server's words.
+    Other(String),
+}
+
+/// Sort a failed `POST /api/feedback` from what the answer carried.
+pub fn feedback_refusal_from(code: Option<&str>, field: Option<&str>, status: Option<u16>, retry_after: Option<u64>, network: bool, message: &str) -> FeedbackRefusal {
+    if let Some(text) = code.and_then(crate::services::status_service::explain) {
+        return FeedbackRefusal::Paused(text);
+    }
+    match (code, status) {
+        (Some("INVALID_FEEDBACK"), _) => match field.and_then(|named| FEEDBACK_FIELDS.into_iter().find(|known| *known == named)) {
+            Some(field) => FeedbackRefusal::Field(field),
+            None => FeedbackRefusal::Body,
+        },
+        (Some("DAILY_CASE_LIMIT"), _) => FeedbackRefusal::DailyLimit(retry_after),
+        (Some("PAYLOAD_TOO_LARGE"), _) | (_, Some(413)) => FeedbackRefusal::TooLarge,
+        (_, Some(401)) => FeedbackRefusal::SignedOut,
+        (_, Some(status)) if status >= 500 => FeedbackRefusal::Unknown,
+        // No HTTP answer at all (offline, a timeout, a dropped connection:
+        // the API layer may word it in several ways): nothing is known.
+        (None, None) => FeedbackRefusal::Unknown,
+        (_, None) if network => FeedbackRefusal::Unknown,
+        _ => FeedbackRefusal::Other(message.to_string()),
+    }
+}
+
+/// Send the feedback. One accepted call opens one case, so this is never
+/// repeated automatically.
+pub async fn submit_feedback(feedback: &Feedback) -> Result<CaseReceipt, FeedbackRefusal> {
+    match api::post::<Value, CaseReceipt>("/api/feedback", &feedback.body(), Auth::Bearer).await {
+        Ok(receipt) if uuid::Uuid::parse_str(receipt.id.trim()).is_ok() => Ok(receipt),
+        // Accepted, but the answer names no case: look in the list.
+        Ok(_) => Err(FeedbackRefusal::Unknown),
+        Err(error) => {
+            let (network, message) = match &error {
+                PokerError::NetworkError(message) => (true, message.clone()),
+                PokerError::AuthenticationError(_) => return Err(FeedbackRefusal::SignedOut),
+                PokerError::GameError(message) => (false, message.clone()),
+                other => (false, other.to_string()),
+            };
+            let code = api::error_code(&error);
+            if let Some(code) = &code {
+                crate::services::status_service::rejected(code);
+            }
+            Err(feedback_refusal_from(
+                code.as_deref(),
+                api::error_field(&error).as_deref(),
+                api::error_status(&error),
+                api::retry_after_seconds(&error),
+                network,
+                &message,
+            ))
+        }
+    }
+}
+
+/// After an answer was lost: the case this feedback opened, if the newest
+/// cases include one with its subject that was created at or after
+/// `sent_at` (Unix ms, with a minute's allowance for clocks). `Ok(None)`
+/// means the list was read and it is not there.
+pub async fn find_feedback_case(feedback: &Feedback, sent_at: f64) -> Result<Option<Case>, PokerError> {
+    let page = list_cases(0).await?;
+    Ok(pick_feedback_case(&page.cases, feedback, sent_at))
+}
+
+fn pick_feedback_case(cases: &[Case], feedback: &Feedback, sent_at: f64) -> Option<Case> {
+    let subject = feedback.case_subject();
+    cases.iter().filter(|case| case.subject == subject && case.created >= sent_at - 60_000.0).max_by(|a, b| a.created.total_cmp(&b.created)).cloned()
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaseAction {
     Reply,
@@ -531,6 +723,105 @@ pub async fn save_email_preferences(preferences: EmailPreferences) -> Result<Ema
 pub fn needs_verified_email(error: &PokerError) -> bool {
     api::error_code(error).as_deref() == Some("EMAIL_VERIFICATION_REQUIRED")
         || matches!(error, PokerError::GameError(message) if message.contains("Verify your email first"))
+}
+
+#[cfg(test)]
+mod feedback_tests {
+    use super::*;
+
+    fn good() -> Feedback {
+        Feedback {
+            category: "bug".into(),
+            area: "table".into(),
+            rating: Some(3),
+            subject: "Seat status after reconnect".into(),
+            message: "I returned to the lobby and the table still showed my seat as reserved.".into(),
+        }
+    }
+
+    #[test]
+    fn feedback_is_checked_by_the_servers_rules() {
+        assert!(good().problems().is_empty());
+        assert!(Feedback { rating: None, ..good() }.problems().is_empty(), "the rating is optional");
+        // Nothing chosen or written: every required field, in form order.
+        let empty = Feedback::default();
+        assert!(empty.is_empty());
+        assert_eq!(empty.problems().iter().map(|(field, _)| *field).collect::<Vec<_>>(), ["category", "area", "subject", "message"]);
+        // Values the server does not list.
+        assert!(Feedback { category: "praise".into(), ..good() }.check("category").is_err());
+        assert!(Feedback { area: "cashier".into(), ..good() }.check("area").is_err());
+        for rating in [0, 6, 9] {
+            assert!(Feedback { rating: Some(rating), ..good() }.check("rating").is_err(), "{}", rating);
+        }
+        for rating in 1..=5 {
+            assert!(Feedback { rating: Some(rating), ..good() }.check("rating").is_ok());
+        }
+        // Lengths count after trimming, in characters.
+        assert!(Feedback { subject: "  ab  ".into(), ..good() }.check("subject").is_err());
+        assert!(Feedback { subject: " abc ".into(), ..good() }.check("subject").is_ok());
+        assert!(Feedback { subject: "é".repeat(100), ..good() }.check("subject").is_ok());
+        assert!(Feedback { subject: "é".repeat(101), ..good() }.check("subject").unwrap_err().contains("101"));
+        assert!(Feedback { message: "   ".into(), ..good() }.check("message").is_err());
+        assert!(Feedback { message: "x".into(), ..good() }.check("message").is_ok());
+        assert!(Feedback { message: "x".repeat(2_000), ..good() }.check("message").is_ok());
+        assert!(Feedback { message: format!(" {} ", "x".repeat(2_000)), ..good() }.check("message").is_ok());
+        assert!(Feedback { message: "x".repeat(2_001), ..good() }.check("message").unwrap_err().contains("2001"));
+        // Every documented value is offered.
+        assert_eq!(FEEDBACK_CATEGORIES.map(|(wire, ..)| wire), ["bug", "idea", "experience"]);
+        assert_eq!(FEEDBACK_AREAS.map(|(wire, _)| wire), ["lobby", "table", "tournament", "club", "wallet", "account", "other"]);
+    }
+
+    #[test]
+    fn the_body_has_the_documented_members_and_nothing_else() {
+        let body = Feedback { subject: "  Seat status  ".into(), message: "\n text \n".into(), ..good() }.body();
+        let mut keys: Vec<_> = body.as_object().unwrap().keys().cloned().collect();
+        keys.sort();
+        assert_eq!(keys, ["area", "category", "message", "rating", "subject"]);
+        assert_eq!(body, json!({"category": "bug", "area": "table", "rating": 3, "subject": "Seat status", "message": "text"}));
+        let unrated = Feedback { rating: None, ..good() }.body();
+        assert!(unrated.get("rating").is_none(), "no rating: the member is left out, not null");
+        assert_eq!(unrated.as_object().unwrap().len(), 4);
+        assert_eq!(good().case_subject(), "[bug/table] Seat status after reconnect");
+    }
+
+    #[test]
+    fn refusals_are_sorted_by_code_field_and_status() {
+        let sort = |code, field, status, retry, network| feedback_refusal_from(code, field, status, retry, network, "words");
+        for field in FEEDBACK_FIELDS {
+            assert_eq!(sort(Some("INVALID_FEEDBACK"), Some(field), Some(400), None, false), FeedbackRefusal::Field(field));
+        }
+        assert_eq!(sort(Some("INVALID_FEEDBACK"), Some("body"), Some(400), None, false), FeedbackRefusal::Body);
+        assert_eq!(sort(Some("INVALID_FEEDBACK"), Some("<b>x</b>"), Some(400), None, false), FeedbackRefusal::Body, "an unknown field name is never shown");
+        assert_eq!(sort(Some("INVALID_FEEDBACK"), None, Some(400), None, false), FeedbackRefusal::Body);
+        assert_eq!(sort(Some("DAILY_CASE_LIMIT"), None, Some(429), Some(7_200), false), FeedbackRefusal::DailyLimit(Some(7_200)));
+        assert_eq!(sort(Some("PAYLOAD_TOO_LARGE"), None, Some(413), None, false), FeedbackRefusal::TooLarge);
+        assert_eq!(sort(None, None, Some(413), None, false), FeedbackRefusal::TooLarge);
+        assert_eq!(sort(None, None, Some(401), None, false), FeedbackRefusal::SignedOut);
+        assert!(matches!(sort(Some("MAINTENANCE"), None, Some(503), None, false), FeedbackRefusal::Paused(text) if text.contains("Maintenance")));
+        // Not known whether it arrived: a lost answer or a transient 503.
+        assert_eq!(sort(None, None, Some(503), None, false), FeedbackRefusal::Unknown);
+        assert_eq!(sort(None, None, None, None, true), FeedbackRefusal::Unknown);
+        assert_eq!(sort(None, None, None, None, false), FeedbackRefusal::Unknown, "no status and no code: no answer came back");
+        assert_eq!(sort(None, None, Some(405), None, false), FeedbackRefusal::Other("words".into()));
+    }
+
+    #[test]
+    fn a_lost_answer_is_resolved_from_the_case_list() {
+        let case = |id: &str, subject: &str, created: f64| Case { id: id.into(), subject: subject.into(), created, kind: "support".into(), state: "open".into(), ..Case::default() };
+        let sent = 1_798_641_441_000.0;
+        let cases = vec![
+            case("new", "[bug/table] Seat status after reconnect", sent + 80.0),
+            case("other", "[idea/other] Something else", sent + 90.0),
+            case("old", "[bug/table] Seat status after reconnect", sent - 86_400_000.0),
+        ];
+        assert_eq!(pick_feedback_case(&cases, &good(), sent).map(|found| found.id), Some("new".to_string()));
+        // Only yesterday's identical feedback: this one did not arrive.
+        assert_eq!(pick_feedback_case(&cases[2..], &good(), sent), None);
+        assert_eq!(pick_feedback_case(&[], &good(), sent), None);
+        // The newest of two that match.
+        let twice = vec![case("a", "[bug/table] Seat status after reconnect", sent + 5.0), case("b", "[bug/table] Seat status after reconnect", sent + 9.0)];
+        assert_eq!(pick_feedback_case(&twice, &good(), sent).map(|found| found.id), Some("b".to_string()));
+    }
 }
 
 #[cfg(test)]

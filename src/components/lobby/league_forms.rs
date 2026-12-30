@@ -419,7 +419,7 @@ pub fn season_form(props: &SeasonFormProps) -> Html {
                             let fresh = (leagues::seasons(&club_id, 0).await, leagues::templates(&club_id).await);
                             on_stale.emit(());
                             error.set(Some(match fresh {
-                                (Ok(page), Ok(list)) => leagues::create_conflict_reason(&sent, &page.seasons, &list.templates),
+                                (Ok(page), Ok(list)) => leagues::create_conflict_reason(&sent, &page.seasons, &list.templates, failure.reason.as_deref(), &failure.text),
                                 _ => failure.text,
                             }));
                         } else {

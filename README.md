@@ -62,6 +62,8 @@ src/
 │   ├── statistics/        # /statistics: filters, figures, tables, SVG trend chart
 │   ├── challenges.rs      # /challenges, the profile's titles and frames, Progress teaser
 │   ├── cosmetics.rs       # FramedAvatar and TitleText, used wherever a player is shown
+│   ├── status.rs          # the service notice bar, `use_status`, `BlockedNote`
+│   ├── support/           # /support, cases, /feedback, appeal, password recovery
 │   ├── history/           # /hands, /hands/:gameId, /hands/:id/replay (page shell)
 │   ├── pages.rs           # home, rules, help, 404
 │   ├── lobby/             # lobby
@@ -69,7 +71,8 @@ src/
 │   └── demo.rs            # component gallery at /demo (development only, not linked)
 ├── services/
 │   ├── api.rs             # HTTP client, token storage, refresh, session events
-│   ├── auth_service.rs    # login, register, profile, wallet
+│   ├── auth_service.rs    # login, register (invitation codes), profile, wallet
+│   ├── status_service.rs  # launch status: registration mode, feature flags, freeze, maintenance
 │   ├── table_service.rs   # tables: create, join, leave, look up
 │   ├── protocol.rs        # WebSocket message types
 │   └── websocket_service.rs
@@ -88,6 +91,52 @@ assets/                    # logos and textures
   (wrong password, unknown user, duplicate username or email,
   `PASSWORD_POLICY` with the part of the rule that failed) are shown on the
   field they belong to.
+- **Launch status** (`services::status_service`, `components/status.rs`):
+  `GET /api/status` before registration, `GET /api/players/me/status` once
+  signed in (the player's effective feature flags), and `service_status`
+  frames from the notification and table sockets (`note_frame`).
+  - *Ordering and clock.* A snapshot replaces the known one only with a
+    higher `revision`, or the same revision and a later `serverTime`. The
+    clock is `serverTime` plus the time passed here since the answer;
+    `maintenance()` derives scheduled / active / over from it, so one
+    revision goes through all three without another message. A timer
+    announces each boundary (`primo-status`) and the status is read again
+    just after it, and also on session change, when the notification
+    socket connects, after a refusal with a launch code (`rejected`), on
+    every frame, and when the tab regains focus during a window or freeze.
+  - *Flags.* `feature(Feature)` is true while unknown. A frame carries the
+    public flags: signed in, the player's own flags are kept until the
+    personal status has been read again, because an invitation group can
+    have a feature that is off for everyone else.
+  - *One sentence per code.* `explain(code)` covers `INVITE_REQUIRED`,
+    `INVITE_INVALID`, `REGISTRATION_CLOSED`, `REGISTRATION_LIMIT`,
+    `STATUS_CHANGED`, `PLAYER_CAPACITY`, `FEATURE_DISABLED`,
+    `FINANCIAL_FREEZE` and `MAINTENANCE`; `funding_blocked()` and
+    `feature_blocked(Feature)` give the reason a control is off.
+  - *Notice bar.* Scheduled and active maintenance (countdown, the staff's
+    message as plain text) and a financial freeze, in the page flow under
+    the header; one compact line on a table page. It hides nothing.
+  - *Money.* A refusal with one of these codes re-reads the status and
+    nothing else: no wallet write or buy-in is ever replayed when service
+    returns.
+- **Registration modes**: the form reads the public status first. `invite`
+  requires the invitation code, `open` offers it as optional, `closed`
+  shows no form (and no "Create account" links), keeping sign-in and
+  recovery. A code is exactly 32 lowercase hex characters, checked locally
+  (`auth_service::invite_code`); `inviteCode` is left out of the body when
+  unused (an empty one is refused as `INVITE_INVALID`). The code lives in
+  the form's memory only: never in an address, storage or a log.
+- **Feedback** (`/feedback`, `components/support/feedback.rs`):
+  `POST /api/feedback` with exactly `{category, area, rating?, subject,
+  message}`; nothing is attached by the client. Local validation mirrors
+  the server (subject 3-100 and message 1-2,000 characters after
+  trimming, rating 1-5 or absent). `400 INVALID_FEEDBACK` is bound to
+  `error.field` (`body` is a general message), `429 DAILY_CASE_LIMIT`
+  shows the wait, success links to the case it opened. When the answer is
+  lost (network failure, 5xx) the case list is read first
+  (`find_feedback_case`): found means sent, not found offers "Send
+  again", unreadable offers only "Check again". The draft is kept in
+  memory for the signed-in account and dropped on sign-out.
 - **Error details**: `services::api` keeps what an error envelope says
   beyond its message. `api::error_code(&error)` (`None` when the code is
   only the HTTP status), `error_field`, `retry_after_seconds` (the
@@ -171,8 +220,15 @@ assets/                    # logos and textures
   `primo-notify-social` (a friend item arrived or left the list, or
   `friendship_changed`), `primo-friendship` (CustomEvent, detail `{ref}`),
   `primo-club` (CustomEvent, detail `{clubId, action}`; `action` is `inbox`
-  when only a club item arrived or left), `primo-preferences` and
-  `primo-inbox` (the module's own UI). Items link to `/lobby?panel=friends`,
+  when only a club item arrived or left), `primo-matchmaking`
+  (CustomEvent, detail `{kind}`, for every silent `matchmaking_changed`
+  frame: the lobby reads `GET /api/matchmaking` again; it is permission
+  for nothing), `primo-preferences` and `primo-inbox` (the module's own
+  UI). `service_status` frames go to `status_service::note_frame`. The
+  matchmaking inbox kinds `seat_offered` and `offer_expired` lead to the
+  lobby, where an offer is accepted after the amount is confirmed (never
+  to the table), and `table_move` leads to the destination table once
+  seated. With the "tables" category off the server stores none of them. Items link to `/lobby?panel=friends`,
   `/clubs/:id`,
   `/game/:id` (after looking at the table again), `/tournaments/:id`,
   `/support/:id` and `/profile#account-security`.
@@ -265,15 +321,18 @@ assets/                    # logos and textures
   cannot be used falls back to the default and is named in a notice. The
   page shows the filters and dates the server resolved, every rate next to
   its sample (`null` as a dash, a real zero as 0, the aggression factor as
-  a ratio), a note when `trackedHands < handsPlayed`, positions in table
-  order, the three streets, and the trend as a hand-written inline SVG line
+  a ratio), a note when `trackedHands < handsPlayed`, positions in the
+  order the server sends them (from the button round the table, `Unknown`
+  last; the client does not sort), the three streets, and the trend as a hand-written inline SVG line
   chart (running total in big blinds or chips, zero line, one tab stop with
   arrow keys, the period read out below it) with the same rows in a table.
   A report with no hands is an empty state. `202` shows "preparing" and
   repeats the identical request after `Retry-After`; `429` waits for
   `Retry-After` and asks once more; `503` retries after 2, 8 and 20 s and
-  then leaves a button; `400` names the filter and returns to the default
-  view. Only the latest request counts (a ticket per request; a filter
+  then leaves a button; `400` names the filter from `error.field`, marks
+  its control (a key this client never sends is shown as quoted text) and
+  returns to the default view. Basic and advanced statistics share 30
+  reads a minute per account. Only the latest request counts (a ticket per request; a filter
   change, leaving the page, a sign-out or another account make older
   answers stale). The report lives in the component only: nothing is
   cached or written to storage. It is read again when `primo-progress`

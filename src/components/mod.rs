@@ -13,6 +13,7 @@ pub mod pages;
 pub mod profile;
 pub mod progression;
 pub mod statistics;
+pub mod status;
 pub mod security;
 pub mod support;
 pub mod tournaments;
