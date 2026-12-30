@@ -60,6 +60,7 @@ src/
 │   ├── profile.rs         # profile: account, bankroll, transactions
 │   ├── progression/       # /progress, badge showcase, badge chips
 │   ├── statistics/        # /statistics: filters, figures, tables, SVG trend chart
+│   ├── history/           # /hands, /hands/:gameId, /hands/:id/replay (page shell)
 │   ├── pages.rs           # home, rules, help, 404
 │   ├── lobby/             # lobby
 │   ├── game/              # poker table
@@ -341,6 +342,37 @@ assets/                    # logos and textures
   by the server (`format=`, `gameType=`); the client sends each parameter
   at most once and no others, because the server refuses the whole query
   otherwise.
+- **Hand replay and equity** (`services::replay_service`,
+  `components/history/replay.rs` for the page, `components/game/replay`
+  for the player; `/hands/:id/replay`): `GET /api/games/{gameId}/replay`
+  (no query) and `GET /api/games/{gameId}/equity?decision={index}`, both
+  for the signed-in player's own completed hands of the last 90 days and
+  sharing 30 requests a minute. Entries: "Replay" on the hands list rows
+  and "Replay this hand" on the hand page, only for hands the player was
+  dealt into.
+  - *Privacy.* The replay carries the player's own hole cards. It lives in
+    the page component only; the service keeps just the equity figures of
+    the open view, in memory. Nothing is written to `localStorage` or
+    `sessionStorage`, logged, or put in the address, which carries the
+    game id alone. Leaving the page, signing out or another account
+    signing in drops it and refuses answers still on their way
+    (`ReplayError::Superseded`). Only `hero.cards` are shown as private
+    cards; opponents' cards come from `settlement.showdown` and only at
+    the end.
+  - *Missing values.* Every amount, seat number, opening stack, blind post
+    and call figure is an `Option`: older hands lack them and the page
+    shows a dash, never a zero or a full blind. Stacks start from
+    `openingStack` minus the actual `blindPosts`.
+  - *Equity.* One request per selected decision, remembered for the life
+    of the view; a decision in flight is not asked for twice, and only the
+    decision selected last receives its answer. `monte_carlo` is labelled
+    an estimate, `exact` exact, one decimal at most. The call price is
+    shown beside it and never turned into advice. `422 CARDS_UNAVAILABLE`
+    or `hero.source == "unavailable"` turns equity off; playback goes on.
+  - *States.* `404` (in progress, older than 90 days, not this player's
+    hand, or not published yet) is retried once after 2.5 s, then shown as
+    "not available" with nothing about the hand; `401` offers sign-in;
+    `429` counts down `Retry-After` and asks once; `503` leaves a button.
 - **Statistics**: `GET /api/players/me/statistics?period=&gameType=` with
   selectors on the profile. `winRate` is BB/100, `tournamentPrizes` is shown
   apart from net `winnings`.

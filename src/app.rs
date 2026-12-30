@@ -113,6 +113,7 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Tournament { .. }
                     | AppRoute::Hands
                     | AppRoute::Hand { .. }
+                    | AppRoute::HandReplay { .. }
                     | AppRoute::Notifications
                     | AppRoute::Clubs
                     | AppRoute::Club { .. }
@@ -314,6 +315,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Tournament { .. }
             | AppRoute::Hands
             | AppRoute::Hand { .. }
+            | AppRoute::HandReplay { .. }
             | AppRoute::Notifications
             | AppRoute::Clubs
             | AppRoute::Club { .. }
@@ -343,6 +345,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Tournament { id } => html! { <crate::components::tournaments::TournamentPage {id} /> },
         AppRoute::Hands => html! { <crate::components::history::HandsPage /> },
         AppRoute::Hand { game_id } => html! { <crate::components::history::HandDetailPage {game_id} /> },
+        AppRoute::HandReplay { id } => html! { <crate::components::history::HandReplayPage {id} /> },
         AppRoute::Profile => html! { <crate::components::profile::ProfilePage /> },
         AppRoute::Notifications => html! { <crate::components::notifications::NotificationsPage /> },
         AppRoute::Clubs => html! { <crate::components::clubs::ClubsPage /> },

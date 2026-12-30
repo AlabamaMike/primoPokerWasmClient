@@ -25,6 +25,10 @@ pub enum AppRoute {
     Hands,
     #[at("/hands/:game_id")]
     Hand { game_id: String },
+    /// Private replay of a hand the signed-in player was dealt into. The
+    /// address carries the game id and nothing else about the hand.
+    #[at("/hands/:id/replay")]
+    HandReplay { id: String },
     #[at("/profile")]
     Profile,
     #[at("/notifications")]

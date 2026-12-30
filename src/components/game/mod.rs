@@ -16,6 +16,7 @@
 // inert once the backend is fixed, so it can be deleted later.
 pub mod hand_rank;
 mod progress;
+pub mod replay;
 mod tournament;
 mod view;
 

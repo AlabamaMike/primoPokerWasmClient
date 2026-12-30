@@ -1027,3 +1027,194 @@
     from { opacity: 0; transform: translateY(-4px); }
     to { opacity: 1; transform: none; }
 }
+
+/* ---------- Hand replay (Phase 6C) ----------
+   The player of /hands/:id/replay reuses the table's stage, seats, cards
+   and pot, without the live action bar. Nothing here colours a figure as
+   good or bad: equity and call price are plain numbers. */
+.pp-game-page.pp-replay { flex: none; }
+.pp-game-page.pp-replay .pp-body { padding: 0; }
+.pp-game-page.pp-replay .pp-table-wrap { padding: 2.2rem 2.2rem 2.6rem; }
+.pp-game-page.pp-replay .pp-seat-status.pp-replay-did { color: var(--pp-muted); }
+.pp-game-page.pp-replay .pp-seat-status.pp-replay-did.now { font-weight: 700; color: var(--pp-text); }
+.pp-game-page.pp-replay .pp-seat-status.pp-replay-net { color: var(--pp-text); }
+
+.pp-game-page .pp-replay-now {
+    margin: 0;
+    min-height: 3.9em;
+    font-size: 0.95rem;
+    color: var(--pp-text);
+    overflow-wrap: anywhere;
+}
+.pp-game-page .pp-replay-buttons { display: flex; gap: 0.4rem; }
+.pp-game-page .pp-replay-buttons .pp-btn { flex: 1 1 0; min-width: 2.75rem; min-height: 2.75rem; padding: 0.3rem 0.4rem; }
+.pp-game-page .pp-replay-buttons .pp-replay-play { flex: 2 1 0; white-space: nowrap; }
+.pp-game-page .pp-replay-scrub { width: 100%; min-height: 1.75rem; margin: 0; }
+.pp-game-page .pp-replay-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.4rem 0.75rem;
+    font-size: 0.85rem;
+    color: var(--pp-muted);
+}
+.pp-game-page .pp-replay-speed select {
+    min-height: 2.25rem;
+    padding: 0.2rem 0.4rem;
+    color: var(--pp-text);
+    background: #0b1220;
+    border: 1px solid #64748b;
+    border-radius: 6px;
+    font: inherit;
+}
+
+.pp-game-page .pp-replay-decision-list {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+    margin: 0;
+    padding: 0;
+    list-style: none;
+}
+.pp-game-page .pp-replay-decision {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-height: 2.75rem;
+    padding: 0.3rem 0.65rem;
+    color: var(--pp-text);
+    background: #1e293b;
+    border: 1px solid #64748b;
+    border-radius: 8px;
+    font: inherit;
+    font-size: 0.88rem;
+    text-align: left;
+    cursor: pointer;
+}
+.pp-game-page .pp-replay-decision:hover { background: #334155; }
+.pp-game-page .pp-replay-decision.here { border-style: dashed; border-color: var(--pp-gold); }
+.pp-game-page .pp-replay-decision.chosen { border: 2px solid var(--pp-gold); background: #0b1220; }
+.pp-game-page .pp-replay-street { font-size: 0.72rem; letter-spacing: 0.04em; text-transform: uppercase; color: var(--pp-muted); }
+.pp-game-page .pp-replay-chosen {
+    display: flex;
+    flex-direction: column;
+    gap: 0.5rem;
+    padding-top: 0.6rem;
+    border-top: 1px solid var(--pp-line);
+}
+.pp-game-page .pp-replay-chosen-title { margin: 0; font-family: inherit; font-size: 0.95rem; font-weight: 700; color: var(--pp-text); text-shadow: none; }
+.pp-game-page .pp-replay-figures { display: flex; flex-direction: column; gap: 0.25rem; margin: 0; }
+.pp-game-page .pp-replay-figures > div { display: flex; justify-content: space-between; gap: 0.75rem; font-size: 0.88rem; }
+.pp-game-page .pp-replay-figures dt { color: var(--pp-muted); }
+.pp-game-page .pp-replay-figures dd { margin: 0; text-align: right; color: var(--pp-text); }
+.pp-game-page .pp-replay-equity dd { font-size: 1.15rem; }
+
+.pp-game-page .pp-replay-steps {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    position: relative;
+    max-height: 24rem;
+    margin: 0;
+    padding: 2px 2px 0.6rem;
+    scroll-padding-block: 0.6rem;
+    overflow-y: auto;
+    list-style: none;
+}
+.pp-game-page .pp-replay-street-head {
+    margin-top: 0.35rem;
+    padding: 0.15rem 0.5rem;
+    font-size: 0.74rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: var(--pp-muted);
+}
+.pp-game-page .pp-replay-step button {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.15rem;
+    width: 100%;
+    min-height: 2.25rem;
+    padding: 0.3rem 0.5rem;
+    color: var(--pp-text);
+    background: transparent;
+    border: 1px solid transparent;
+    border-left: 3px solid transparent;
+    border-radius: 6px;
+    font: inherit;
+    font-size: 0.86rem;
+    text-align: left;
+    overflow-wrap: anywhere;
+    cursor: pointer;
+}
+.pp-game-page .pp-replay-step button:hover { background: rgba(148, 163, 184, 0.12); }
+.pp-game-page .pp-replay-step.current button { background: rgba(251, 191, 36, 0.12); border-color: rgba(251, 191, 36, 0.45); border-left-color: var(--pp-gold); }
+.pp-game-page .pp-replay-step.own button { border-left-color: #93c5fd; }
+.pp-game-page .pp-replay-step.own.current button { border-left-color: var(--pp-gold); }
+.pp-game-page .pp-replay-step.automatic button { color: var(--pp-muted); font-style: italic; }
+.pp-game-page .pp-replay-step.gap button { border: 1px dashed #fca5a5; }
+.pp-game-page .pp-replay-tag {
+    padding: 0 0.4rem;
+    font-size: 0.7rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    color: #0f172a;
+    background: #e2e8f0;
+    border-radius: 999px;
+}
+.pp-game-page .pp-replay-tag.own { background: #bfdbfe; }
+.pp-game-page .pp-replay-tag.gap { background: #fecaca; }
+.pp-game-page .pp-replay-result-line { display: block; }
+.pp-game-page .pp-replay-result {
+    padding: 0.3rem 0.5rem 0.2rem calc(0.5rem + 3px);
+    font-size: 0.86rem;
+    color: var(--pp-text);
+    overflow-wrap: anywhere;
+}
+.pp-game-page .pp-replay-step.result.current .pp-replay-result { border-left: 3px solid var(--pp-gold); padding-left: 0.5rem; background: rgba(251, 191, 36, 0.08); }
+.pp-game-page.pp-replay button:focus-visible,
+.pp-game-page.pp-replay select:focus-visible,
+.pp-game-page.pp-replay input:focus-visible { outline: 2px solid var(--pp-gold); outline-offset: 2px; }
+
+@media (max-width: 1279px) {
+    /* The panels are below the table here, so the playback controls become
+       a bar fixed to the bottom of the screen, as the live table's actions
+       do: stepping never needs a scroll away from the table. */
+    .pp-game-page.pp-replay .pp-replay-controls {
+        position: fixed;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        z-index: 40;
+        gap: 0.4rem;
+        padding: 0.5rem 0.75rem calc(0.5rem + env(safe-area-inset-bottom, 0px));
+        background: #0b1220;
+        border: 0;
+        border-top: 2px solid var(--pp-gold);
+        border-radius: 0;
+        box-shadow: 0 -8px 24px rgba(0, 0, 0, 0.55);
+    }
+    .pp-game-page.pp-replay .pp-replay-controls .pp-panel-title { display: none; }
+    .pp-game-page.pp-replay .pp-replay-now { min-height: 2.7em; font-size: 0.9rem; }
+    .pp-game-page.pp-replay .pp-replay-log { grid-column: 1 / -1; }
+}
+@media (max-width: 640px) {
+    .pp-game-page.pp-replay .pp-table-wrap { padding: 1.6rem 0.25rem 2.4rem; scroll-margin-top: 9rem; }
+    .pp-game-page.pp-replay .pp-stage { aspect-ratio: 10 / 12; }
+    .pp-game-page.pp-replay .pp-replay-controls { gap: 0.3rem; padding-top: 0.4rem; }
+    .pp-game-page.pp-replay .pp-replay-now { min-height: 3.9em; max-height: 3.9em; overflow-y: auto; font-size: 0.82rem; }
+    .pp-game-page.pp-replay .pp-replay-meta { font-size: 0.8rem; }
+    .pp-game-page.pp-replay .pp-replay-speed select { min-height: 2rem; }
+}
+
+/* While the playback bar is fixed to the bottom of the screen the player
+   sets this attribute and the bar's real height on <html> (and removes both
+   when it leaves or the bar is back in the side column). The page then ends
+   that much later, so the last content and the site footer scroll clear of
+   the bar, and a control that takes focus is never left underneath it. */
+html[data-pp-replay-bar] { scroll-padding-bottom: calc(var(--pp-replay-bar, 0px) + 0.75rem); }
+html[data-pp-replay-bar] body { padding-bottom: var(--pp-replay-bar, 0px); }

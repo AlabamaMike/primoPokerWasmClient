@@ -205,6 +205,15 @@ fn hand_view(hand: &HandRecord, names: &HashMap<String, String>, title: Option<&
                         {" · "}{hand_time(hand)}
                     </p>
                 </div>
+                // Only a hand the player was dealt into can be replayed.
+                if hand.player(&me).is_some() {
+                    <Link<AppRoute>
+                        to={AppRoute::HandReplay { id: hand.game_id.clone() }}
+                        classes="hh-replay-link"
+                    >
+                        <span aria-hidden="true">{"▶ "}</span>{"Replay this hand"}
+                    </Link<AppRoute>>
+                }
                 if let Some(net) = my_net {
                     <div class="hh-my-result" data-testid="my-result">
                         <span class="hh-my-result-label">{"My result"}</span>

@@ -300,6 +300,20 @@ pub fn help_page() -> Html {
             </section>
 
             <section>
+                <h2 id="replay">{"Hand replay and equity"}</h2>
+                <ul>
+                    <li>{"\"Replay\" on a row of your hands list, or \"Replay this hand\" on a hand's page, plays the hand back action by action: who acted, what it added, the stacks and the pot before and after, and the board as it stood. You can replay completed hands of the last 90 days that you were dealt into, in cash games, tournaments and clubs."}</li>
+                    <li>{"A replay is private to you. It shows your own cards, and no one else's unless they were shown at showdown, and then only at the end. Another player who opens the same address sees \"not available\", and so does someone who only watched or waited at the table. The replay is kept only while its page is open: it is not saved in the browser, and it is cleared when you sign out."}</li>
+                    <li>{"A hand that has just finished can take a moment to become available; the page checks once more by itself. A hand still in progress cannot be replayed."}</li>
+                    <li>{"Stacks start from what each player had before the blinds, less what each blind actually posted. Older hands may lack starting stacks, seat numbers, blind amounts or your cards. What was not recorded is shown as a dash; it is never filled in with a guess."}</li>
+                    <li>{"Very long hands are recorded up to a limit. The replay then says that actions are missing and goes on to the result, which always includes every action."}</li>
+                    <li>{"At one of your own decisions you can ask for your equity: your share of one showdown played out from that point against random cards, with the board completed at random. On the river against one opponent in Hold'em every possible opposing hand is counted and the figure is exact; otherwise it is an estimate from several thousand random deals, shown to one decimal at most."}</li>
+                    <li>{"Equity does not use the cards your opponents actually held or how they play, and it does not account for later betting, players folding, side pots or tournament payouts. The call price shown beside it is the cost of calling as a share of the pot you would be contesting. The two are shown side by side for you to weigh; the page does not say whether a decision was right."}</li>
+                    <li>{"Decisions the server made for you when your time ran out, and other players' decisions, have no equity. If your cards were not recorded for a hand, equity is unavailable for it and the replay still works."}</li>
+                </ul>
+            </section>
+
+            <section>
                 <h2 id="statistics">{"Detailed statistics"}</h2>
                 <ul>
                     <li>{"\"Statistics\" at the top of the page shows how you played over up to the last 90 days: results, betting habits by position and by street, and a trend. Only you can see it; there is no way to look up another player."}</li>

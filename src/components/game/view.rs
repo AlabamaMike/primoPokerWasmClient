@@ -13,7 +13,7 @@ use crate::services::api;
 use crate::services::protocol::{CardDto, MuteEnd, PlayerDto};
 use crate::types::AppRoute;
 
-fn card_face(card: &CardDto, class: &'static str) -> Html {
+pub(super) fn card_face(card: &CardDto, class: &'static str) -> Html {
     let classes = classes!("pp-card", class, if card.is_red() { "red" } else { "black" });
     html! {
         <div class={classes} role="img" aria-label={card.spoken()}>
@@ -23,7 +23,7 @@ fn card_face(card: &CardDto, class: &'static str) -> Html {
     }
 }
 
-fn card_back(class: &'static str) -> Html {
+pub(super) fn card_back(class: &'static str) -> Html {
     html! { <div class={classes!("pp-card", "back", class)} aria-hidden="true"></div> }
 }
 
@@ -58,7 +58,7 @@ fn input_value(event: &InputEvent) -> String {
 /// Where a seat sits, as percentages of the table area: (left, top) for the
 /// wide table and for the tall table used on narrow screens. `offset` counts
 /// seats clockwise from our own, which is always bottom centre.
-fn seat_position(offset: i64, count: i64) -> (f64, f64, f64, f64) {
+pub(super) fn seat_position(offset: i64, count: i64) -> (f64, f64, f64, f64) {
     let angle = std::f64::consts::FRAC_PI_2 + offset as f64 * std::f64::consts::TAU / count as f64;
     let (sin, cos) = angle.sin_cos();
     (50.0 + 45.5 * cos, 50.0 + 42.0 * sin, 50.0 + 39.5 * cos, 50.0 + 44.0 * sin)

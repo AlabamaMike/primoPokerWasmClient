@@ -14,12 +14,14 @@ use crate::types::{AppRoute, PokerError};
 use crate::utils::format;
 
 mod detail;
+mod replay;
 // The table page's hand namer, reused for showdown hands. It is private to
 // the game module, so the same source file is compiled here as well.
 #[allow(dead_code)]
 use crate::components::game::hand_rank;
 
 pub use detail::HandDetailPage;
+pub use replay::HandReplayPage;
 
 fn describe(error: &PokerError) -> String {
     match error {
@@ -277,6 +279,18 @@ pub fn hands_page() -> Html {
                 <td data-label="Ended">
                     { if hand.went_to_showdown() { "Showdown" } else { "No showdown" } }
                 </td>
+                <td class="hh-replay-cell" data-label="Replay">
+                    // Only a hand the player was dealt into can be replayed.
+                    if hand.player(&me).is_some() {
+                        <Link<AppRoute>
+                            to={AppRoute::HandReplay { id: hand.game_id.clone() }}
+                            classes="hh-replay-link"
+                        >
+                            <span aria-hidden="true">{"▶ "}</span>{"Replay"}
+                            <span class="sr-only">{format!(" the hand of {}", hand_time(hand))}</span>
+                        </Link<AppRoute>>
+                    }
+                </td>
             </tr>
         }
     };
@@ -392,6 +406,7 @@ pub fn hands_page() -> Html {
                                         <th scope="col" class="num">{"Pot"}</th>
                                         <th scope="col" class="num">{"My result"}</th>
                                         <th scope="col">{"Ended"}</th>
+                                        <th scope="col">{"Replay"}</th>
                                     </tr>
                                 </thead>
                                 <tbody>{ for hands.iter().map(row) }</tbody>
