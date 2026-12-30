@@ -579,3 +579,75 @@
         text-align: right;
     }
 }
+
+/* Hand replay: the page shell (the player itself is styled with the table). */
+.hrp-facts {
+    margin-bottom: 1.25rem;
+}
+
+.hrp-player {
+    margin-bottom: 1.25rem;
+}
+
+.hrp-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.75rem;
+}
+
+.hrp-actions:empty {
+    display: none;
+}
+
+.hrp-actions .btn {
+    min-height: 44px;
+}
+
+.hrp-private {
+    max-width: 46rem;
+}
+
+/* "Replay this hand" entries on the hands list and the hand page. */
+.hh-replay-link {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.4rem;
+    min-height: 44px;
+    padding: 0 0.9rem;
+    border: 1px solid rgba(255, 193, 7, 0.55);
+    border-radius: 8px;
+    color: var(--accent-gold, #ffc107);
+    font-weight: 600;
+    text-decoration: none;
+    white-space: nowrap;
+}
+
+.hh-replay-link:hover,
+.hh-replay-link:focus-visible {
+    background: rgba(255, 193, 7, 0.12);
+    text-decoration: none;
+}
+
+.hh-table .hh-replay-link {
+    min-height: 36px;
+    padding: 0 0.7rem;
+    font-size: 0.85rem;
+}
+
+@media (max-width: 720px) {
+    .hh-table .hh-replay-link {
+        min-height: 44px;
+    }
+}
+
+@media (max-width: 720px) {
+    .hh-table td.hh-replay-cell {
+        align-items: center;
+        padding-top: 0.4rem;
+    }
+
+    .hh-table td.hh-replay-cell:empty {
+        display: none;
+    }
+}

@@ -6,6 +6,7 @@ pub mod league_service;
 pub mod history_service;
 pub mod notification_service;
 pub mod progression_service;
+pub mod replay_service;
 pub mod statistics_service;
 pub mod protocol;
 pub mod support_service;
