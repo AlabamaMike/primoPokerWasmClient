@@ -104,6 +104,9 @@ impl TableSocket {
                             on_event.emit(deal);
                         }
                         if let Some(event) = event {
+                            if let TableEvent::HandResult(result) = &event {
+                                note_hand_complete(result.game_id.as_deref());
+                            }
                             // These frames announce that the table is
                             // closing this socket: the browser already
                             // has it as CLOSING, and anything written now
@@ -176,6 +179,32 @@ impl TableSocket {
 
     pub fn send(&self, kind: &str, payload: Value) {
         let _ = self.outgoing.unbounded_send(frame(kind, payload));
+    }
+}
+
+thread_local! {
+    /// The hand last announced with `HAND_COMPLETE_EVENT`.
+    static LAST_COMPLETE: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+/// A hand finished at a table this page follows: tell the rest of the
+/// app once (the activity board refreshes on it). The same hand seen
+/// again, on another socket or after a reconnect, is not announced twice.
+fn note_hand_complete(game_id: Option<&str>) {
+    let fresh = LAST_COMPLETE.with(|last| {
+        let mut last = last.borrow_mut();
+        match game_id {
+            Some(id) if last.as_deref() == Some(id) => false,
+            Some(id) => {
+                *last = Some(id.to_string());
+                true
+            }
+            // An older server names no hand: every result counts.
+            None => true,
+        }
+    });
+    if fresh {
+        api::notify(crate::services::protocol::HAND_COMPLETE_EVENT);
     }
 }
 

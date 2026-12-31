@@ -565,6 +565,12 @@ impl Component for TournamentPage {
                         // Never chips instead, never the same ticket again by
                         // itself: read what the server now holds and stop.
                         if matches!(action, Action::RegisterWithTicket(_)) {
+                            // STORE_PAUSED: ticket use is off from now, whatever the re-read says later.
+                            if error == crate::services::economy_service::STORE_PAUSED_TEXT {
+                                if let Some(tickets) = self.tickets.as_mut() {
+                                    tickets.enabled = false;
+                                }
+                            }
                             self.read_tickets(ctx, true);
                             self.refresh_bankroll(ctx, true);
                         }

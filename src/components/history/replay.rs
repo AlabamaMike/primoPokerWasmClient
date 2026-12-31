@@ -115,7 +115,10 @@ pub fn hand_replay_page(props: &HandReplayPageProps) -> Html {
                                 control.not_found += 1;
                                 control.not_found
                             };
-                            match replay_service::not_found_retry_ms(times) {
+                            // A hand this browser saw at the table moments ago
+                            // is asked for a few more times, further apart.
+                            let just_finished = crate::components::game::receipts::seen_within(&id, replay_service::JUST_FINISHED_WINDOW_MS);
+                            match replay_service::not_found_retry_after(times, just_finished) {
                                 // A hand that has only just finished takes a
                                 // moment to be published: ask once more.
                                 Some(delay) => {

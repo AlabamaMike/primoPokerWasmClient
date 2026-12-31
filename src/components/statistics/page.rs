@@ -139,7 +139,7 @@ fn figures(m: &Metrics, tournament: bool) -> Vec<Figure> {
         Figure {
             id: "st-won",
             label: "Hands won",
-            value: percent_text(m.hands_won_percent),
+            value: percent_text(m.won_percent()),
             sample: sample_text(m.hands_won, m.hands_played, "hands"),
             hint: "Hands in which you were paid any part of a pot.",
         },

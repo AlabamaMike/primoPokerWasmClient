@@ -386,6 +386,8 @@ struct Store {
     watchers: u32,
     /// Bumped whenever a timer is replaced, so an old one does nothing.
     timer: u32,
+    /// Bumped for every finished hand, so only the latest one's timers read.
+    hand: u32,
     watching: bool,
 }
 
@@ -400,6 +402,7 @@ impl Store {
         self.failed = None;
         self.stale = false;
         self.timer = self.timer.wrapping_add(1);
+        self.hand = self.hand.wrapping_add(1);
         true
     }
 }
@@ -512,6 +515,55 @@ pub fn refresh() {
     });
 }
 
+/// The table page's window event for a finished hand (a plain event, once
+/// per hand): the same string as `protocol::HAND_COMPLETE_EVENT`.
+const HAND_COMPLETE_EVENT: &str = "primo-hand-complete";
+/// Wait before the first read after a finished hand, and before the one
+/// retry when that read did not show the hand.
+const HAND_DELAY_MS: u32 = 1_500;
+const HAND_RETRY_MS: u32 = 4_000;
+
+/// True when a board read after a hand does not show that hand yet.
+fn hand_missing(before: Option<i64>, after: Option<i64>) -> bool {
+    match (before, after) {
+        (_, None) => true,
+        (None, Some(_)) => false,
+        (Some(before), Some(after)) => after <= before,
+    }
+}
+
+fn last_hand() -> Option<i64> {
+    board().and_then(|board| board.last_hand_at)
+}
+
+fn after_hand() {
+    let visible = web_sys::window().and_then(|window| window.document()).map(|document| !document.hidden()).unwrap_or(true);
+    let ticket = store(|store| {
+        store.stale = true;
+        store.hand = store.hand.wrapping_add(1);
+        (store.watchers > 0).then_some(store.hand)
+    });
+    let Some(ticket) = ticket else { return };
+    if !visible || account().is_none() {
+        return;
+    }
+    let before = last_hand();
+    Timeout::new(HAND_DELAY_MS, move || {
+        // A later hand has its own timer.
+        if store(|store| store.hand != ticket || store.watchers == 0) {
+            return;
+        }
+        refresh();
+        Timeout::new(HAND_RETRY_MS, move || {
+            if store(|store| store.hand == ticket && store.watchers > 0) && hand_missing(before, last_hand()) {
+                refresh();
+            }
+        })
+        .forget();
+    })
+    .forget();
+}
+
 /// Something may have changed (a hand settled, the page came back): read
 /// again if the board is on screen, but not more often than `QUIET_MS`;
 /// otherwise remember that it is out of date.
@@ -585,6 +637,10 @@ fn watch() {
     .forget();
     // A hand or tournament settled.
     EventListener::new(&window, crate::services::progression_service::PROGRESS_EVENT, |_| soon()).forget();
+    // A hand finished at a table this player sits at or watches. Ordinary
+    // hands have no progress frame, and the hand may not be published yet:
+    // read after a short delay, and once more if that read did not show it.
+    EventListener::new(&window, HAND_COMPLETE_EVENT, |_| after_hand()).forget();
     // Back in the foreground: a date may have passed while timers slept.
     EventListener::new(&window, "focus", |_| soon()).forget();
     if let Some(document) = window.document() {
@@ -753,5 +809,14 @@ mod tests {
         store.board = Board::parse(&sample(1_798_500_000_000), 0.0);
         assert!(store.claim(Some("b".to_string())));
         assert!(store.board.is_none());
+    }
+
+    #[test]
+    fn a_read_after_a_hand_is_repeated_only_when_the_hand_is_not_shown() {
+        assert_eq!(HAND_COMPLETE_EVENT, crate::services::protocol::HAND_COMPLETE_EVENT);
+        assert!(hand_missing(None, None));
+        assert!(hand_missing(Some(5), Some(5)));
+        assert!(!hand_missing(Some(5), Some(6)));
+        assert!(!hand_missing(None, Some(6)));
     }
 }

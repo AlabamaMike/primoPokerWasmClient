@@ -245,6 +245,102 @@ pub struct LastMatch {
     pub message: Option<String>,
 }
 
+/// What the table itself says about the player's seat right now
+/// (`currentSeat.state`). Unlike `lastMatch`, which is a receipt of how a
+/// request ended, this is live.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatState {
+    /// Moved here: a NEW table socket must connect before the deadline
+    /// (30 seconds); a spectator socket that is already open does not count.
+    AwaitingArrival,
+    /// Seated. With a deadline the seat is held without a table connection
+    /// (120 seconds, renewed by a manual action); connecting clears it.
+    Seated,
+    /// The last table socket closed: reconnect before the deadline (30 s).
+    Disconnected,
+    /// No funded seat at that table. Refresh wallet and table before a
+    /// buy-in is offered; never send one automatically.
+    Absent,
+    /// The server could not read the table: read again before offering a
+    /// buy-in or changing consent.
+    Unknown,
+}
+
+impl SeatState {
+    fn parse(text: &str) -> SeatState {
+        match text {
+            "awaiting_arrival" => SeatState::AwaitingArrival,
+            "seated" => SeatState::Seated,
+            "disconnected" => SeatState::Disconnected,
+            "absent" => SeatState::Absent,
+            // A state this client does not know is not a seat it may rely on.
+            _ => SeatState::Unknown,
+        }
+    }
+
+    /// The player holds a funded seat there (chips are at the table).
+    pub fn funded(self) -> bool {
+        matches!(self, SeatState::AwaitingArrival | SeatState::Seated | SeatState::Disconnected)
+    }
+}
+
+/// `currentSeat` of `GET /api/matchmaking[?tableId=]`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CurrentSeat {
+    pub table_id: String,
+    pub state: SeatState,
+    /// Zero-based; `None` for absent and unknown.
+    pub seat_index: Option<u32>,
+    /// Unix ms on the SERVER's clock; `None` when no timer applies.
+    pub expires_at: Option<f64>,
+}
+
+/// One live-seat answer together with the clocks needed for a countdown.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeatRead {
+    pub seat: CurrentSeat,
+    /// The server's clock when it answered (Unix ms).
+    pub server_time: f64,
+    /// This browser's clock when the answer arrived (Unix ms).
+    pub received_at: f64,
+}
+
+impl SeatRead {
+    /// Whole seconds until the seat's deadline on the server's clock
+    /// (`now` is this browser's `Date.now()`); `None` without a deadline.
+    pub fn seconds_left(&self, now: f64) -> Option<u64> {
+        let deadline = self.seat.expires_at?;
+        let left = deadline - (self.server_time + (now - self.received_at).max(0.0));
+        Some(if left.is_finite() && left > 0.0 { (left / 1000.0).ceil() as u64 } else { 0 })
+    }
+}
+
+/// What a status answer means for the "already funded" receipt kept for the
+/// table of `lastMatch`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SeatVerdict {
+    /// The live seat confirms the receipt.
+    Funded,
+    /// The table says there is no seat: the receipt describes nothing.
+    Released,
+    /// Nothing live was said about that table: neither add nor remove.
+    Unconfirmed,
+}
+
+/// `lastMatch` can stay `seated` after the seat was released (a missed
+/// arrival, an idle REST-only seat): only `currentSeat` for the same table
+/// decides.
+pub fn seat_verdict(last: &LastMatch, current: Option<&CurrentSeat>) -> SeatVerdict {
+    if last.state != MatchState::Seated {
+        return SeatVerdict::Unconfirmed;
+    }
+    match current.filter(|seat| seat.table_id == last.table_id).map(|seat| seat.state) {
+        Some(state) if state.funded() => SeatVerdict::Funded,
+        Some(SeatState::Absent) => SeatVerdict::Released,
+        _ => SeatVerdict::Unconfirmed,
+    }
+}
+
 /// A funded seat.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Receipt {
@@ -263,6 +359,10 @@ pub struct Status {
     pub preferences: Terms,
     pub ticket: Option<Ticket>,
     pub last_match: Option<LastMatch>,
+    /// The live seat this answer reported: at the latest match destination,
+    /// or at the table asked for with `?tableId=`. `None`: nothing was
+    /// checked (no destination, or a write's answer, which may omit it).
+    pub current_seat: Option<CurrentSeat>,
     /// This browser's clock when the answer arrived (Unix ms).
     pub received_at: f64,
 }
@@ -343,6 +443,16 @@ fn parse_ticket(value: &Value) -> Option<Ticket> {
     })
 }
 
+fn parse_current_seat(value: &Value) -> Option<CurrentSeat> {
+    let state = SeatState::parse(value.get("state").and_then(Value::as_str).unwrap_or(""));
+    Some(CurrentSeat {
+        table_id: id(value.get("tableId"))?,
+        state,
+        seat_index: whole(value.get("seatIndex")).filter(|_| state.funded()).map(|seat| seat.min(255) as u32),
+        expires_at: time(value.get("expiresAt")).filter(|_| state.funded()),
+    })
+}
+
 fn parse_last_match(value: &Value) -> Option<LastMatch> {
     Some(LastMatch {
         id: id(value.get("id"))?,
@@ -366,6 +476,7 @@ pub fn parse_status(value: &Value, received_at: f64) -> Option<Status> {
         preferences: Terms::from_value(value.get("preferences")?),
         ticket: value.get("ticket").filter(|ticket| ticket.is_object()).and_then(parse_ticket),
         last_match: value.get("lastMatch").filter(|last| last.is_object()).and_then(parse_last_match),
+        current_seat: value.get("currentSeat").filter(|seat| seat.is_object()).and_then(parse_current_seat),
         received_at,
     })
 }
@@ -638,6 +749,8 @@ thread_local! {
     static ATTEMPT: RefCell<Option<Attempt>> = const { RefCell::new(None) };
     /// Seats this session saw funded by matchmaking, by table id.
     static FUNDED: RefCell<HashMap<String, Receipt>> = RefCell::new(HashMap::new());
+    /// The latest live-seat answer per table id.
+    static SEATS: RefCell<HashMap<String, SeatRead>> = RefCell::new(HashMap::new());
     static CONSENT: RefCell<Option<HashMap<String, bool>>> = const { RefCell::new(None) };
     /// The account the kept state belongs to.
     static OWNER: RefCell<String> = const { RefCell::new(String::new()) };
@@ -694,6 +807,7 @@ fn check_owner() {
     }
     STATUS.with(|status| *status.borrow_mut() = None);
     FUNDED.with(|funded| funded.borrow_mut().clear());
+    SEATS.with(|seats| seats.borrow_mut().clear());
     // What session storage holds may be another account's.
     let kept: Option<Attempt> = load(ATTEMPT_KEY).and_then(|value| serde_json::from_value(value).ok());
     let kept = kept.filter(|attempt| !current.is_empty() && attempt.player_id == current);
@@ -753,8 +867,22 @@ fn keep_status(status: Status) -> bool {
     if !kept {
         return false;
     }
+    if let Some(seat) = &status.current_seat {
+        let read = SeatRead { seat: seat.clone(), server_time: status.server_time, received_at: status.received_at };
+        let before = SEATS.with(|seats| seats.borrow_mut().insert(seat.table_id.clone(), read));
+        if seat.state == SeatState::Absent {
+            // Whatever receipt was kept for that table describes no seat now.
+            let had_receipt = FUNDED.with(|funded| funded.borrow_mut().remove(&seat.table_id).is_some());
+            drop_consent(&seat.table_id);
+            // The stack went back (or never left): show the wallet as it is.
+            if had_receipt || before.is_some_and(|before| before.seat.state.funded()) {
+                api::notify(api::WALLET_EVENT);
+            }
+        }
+    }
     if let Some(last) = &status.last_match {
-        if last.state == MatchState::Seated {
+        // `lastMatch` alone never makes a seat: the live seat must agree.
+        if seat_verdict(last, status.current_seat.as_ref()) == SeatVerdict::Funded {
             let receipt = Receipt {
                 id: last.id.clone(),
                 table_id: last.table_id.clone(),
@@ -806,12 +934,67 @@ pub fn unresolved_attempt() -> Option<Attempt> {
 
 /// The receipt of the seat matchmaking funded at this table, if this
 /// session knows one: from a Quick Seat or Accept answered here, or from
-/// the server's `lastMatch` once `refresh()` has run. `Some` means the seat
+/// the server's `lastMatch` when `currentSeat` of the same answer confirms
+/// it (awaiting arrival, seated or disconnected). A `currentSeat` that says
+/// `absent` removes it. `Some` means the seat
 /// is ALREADY FUNDED: the table page connects through the normal socket
 /// flow and never shows or sends a buy-in for it.
 pub fn funded_seat(table_id: &str) -> Option<Receipt> {
     check_owner();
     FUNDED.with(|funded| funded.borrow().get(table_id).cloned())
+}
+
+/// The live seat last read for this table, from memory (no request):
+/// `None` until `read_seat(table_id)` or a `refresh()` whose latest match
+/// destination is this table has answered. Follow `seat.state`:
+/// awaiting arrival: open a NEW table socket; disconnected: reconnect;
+/// seated with `seconds_left`: a REST-only seat with an idle deadline;
+/// absent: refresh wallet and table, then OFFER a buy-in (never send one);
+/// unknown: call `read_seat` again.
+pub fn seat_at(table_id: &str) -> Option<SeatRead> {
+    check_owner();
+    SEATS.with(|seats| seats.borrow().get(table_id).cloned())
+}
+
+/// Ask the server for the player's live seat at one public cash table
+/// (`GET /api/matchmaking?tableId=`, one read from the 60 per minute; it
+/// also covers an ordinary join). The answer replaces `seat_at(table_id)`,
+/// updates `funded_seat` and `consolidation` for that table and fires
+/// `STATE_EVENT`. It only reads: it never funds a seat. `Err` leaves what
+/// was known untouched (treat it like `unknown`).
+pub async fn read_seat(table_id: &str) -> Result<SeatRead, MatchError> {
+    check_owner();
+    let path = format!("{}?tableId={}", BASE, js_sys::encode_uri_component(table_id));
+    let result: Result<Value, PokerError> = api::get(&path, Auth::Bearer).await;
+    let value = result.map_err(|error| error_from(Call::Read, &error))?;
+    let now = js_sys::Date::now();
+    let status = parse_status(&value, now);
+    let read = status
+        .as_ref()
+        .and_then(|status| Some(SeatRead {
+            seat: status.current_seat.clone().filter(|seat| seat.table_id == table_id)?,
+            server_time: status.server_time,
+            received_at: status.received_at,
+        }))
+        .ok_or_else(|| MatchError {
+            kind: MatchErrorKind::Unsupported,
+            message: "The server did not say whether you still have this seat.".to_string(),
+        })?;
+    if let Some(status) = status {
+        keep_status(status);
+    }
+    if let Some(answer) = parse_consolidation(&value, table_id) {
+        match answer {
+            Some(enabled) if read.seat.state.funded() => note_consent(table_id, enabled),
+            Some(_) => {}
+            None => {
+                drop_consent(table_id);
+            }
+        }
+    }
+    announce();
+    // An older answer may have lost against a newer one already kept.
+    Ok(seat_at(table_id).unwrap_or(read))
 }
 
 /// The table page calls this when the player has left the seat (or the
@@ -1013,6 +1196,9 @@ async fn fund(path: &str, body: &Value, auto_consolidate: Option<bool>) -> Resul
     match result {
         Ok(value) => match parse_receipt(&value) {
             Some(receipt) => {
+                // An earlier "absent" for this table is out of date now; the
+                // status read that follows says what the table reports.
+                SEATS.with(|seats| seats.borrow_mut().remove(&receipt.table_id));
                 note_receipt(&receipt, auto_consolidate);
                 api::notify(api::WALLET_EVENT);
                 announce();
@@ -1229,6 +1415,58 @@ mod tests {
         // A ticket without an id or expiry cannot be shown or acted on.
         value["ticket"]["ticketId"] = Value::Null;
         assert!(parse_status(&value, 0.0).unwrap().ticket.is_none());
+    }
+
+    #[test]
+    fn current_seat_is_read_and_decides_over_last_match() {
+        let mut value = status_value();
+        assert!(parse_status(&value, 0.0).unwrap().current_seat.is_none());
+        value["currentSeat"] = Value::Null;
+        assert!(parse_status(&value, 0.0).unwrap().current_seat.is_none());
+        value["lastMatch"] = json!({"id":"k","tableId":"t","createdAt":10,"state":"seated","seatIndex":1,"buyIn":200});
+        let last = parse_status(&value, 0.0).unwrap().last_match.unwrap();
+        // The receipt alone confirms nothing.
+        assert_eq!(seat_verdict(&last, None), SeatVerdict::Unconfirmed);
+        for (state, verdict) in [
+            ("awaiting_arrival", SeatVerdict::Funded),
+            ("seated", SeatVerdict::Funded),
+            ("disconnected", SeatVerdict::Funded),
+            ("absent", SeatVerdict::Released),
+            ("unknown", SeatVerdict::Unconfirmed),
+            ("something_new", SeatVerdict::Unconfirmed),
+        ] {
+            value["currentSeat"] = json!({"tableId":"t","state":state,"seatIndex":1,"expiresAt":5000});
+            let status = parse_status(&value, 0.0).unwrap();
+            let seat = status.current_seat.clone().unwrap();
+            assert_eq!(seat_verdict(&last, Some(&seat)), verdict, "{}", state);
+            // Seat and deadline only mean something for a funded seat.
+            assert_eq!(seat.seat_index.is_some(), seat.state.funded());
+            assert_eq!(seat.expires_at.is_some(), seat.state.funded());
+        }
+        // A live seat at ANOTHER table says nothing about this receipt.
+        value["currentSeat"] = json!({"tableId":"other","state":"absent","seatIndex":null,"expiresAt":null});
+        let seat = parse_status(&value, 0.0).unwrap().current_seat.unwrap();
+        assert_eq!(seat_verdict(&last, Some(&seat)), SeatVerdict::Unconfirmed);
+        assert_eq!((seat.state, seat.seat_index, seat.expires_at), (SeatState::Absent, None, None));
+        // A failed receipt is never a seat.
+        value["lastMatch"]["state"] = json!("failed");
+        let failed = parse_status(&value, 0.0).unwrap().last_match.unwrap();
+        let live = CurrentSeat { table_id: "t".into(), state: SeatState::Seated, seat_index: Some(0), expires_at: None };
+        assert_eq!(seat_verdict(&failed, Some(&live)), SeatVerdict::Unconfirmed);
+    }
+
+    #[test]
+    fn seat_deadline_counts_on_the_server_clock() {
+        let seat = CurrentSeat { table_id: "t".into(), state: SeatState::Seated, seat_index: Some(0), expires_at: Some(1_120_000.0) };
+        // The browser clock is an hour ahead of the server's.
+        let read = SeatRead { seat: seat.clone(), server_time: 1_000_000.0, received_at: 4_600_000.0 };
+        assert_eq!(read.seconds_left(4_600_000.0), Some(120));
+        assert_eq!(read.seconds_left(4_630_500.0), Some(90));
+        assert_eq!(read.seconds_left(4_900_000.0), Some(0));
+        // A clock that went backwards counts as no time passed.
+        assert_eq!(read.seconds_left(4_000_000.0), Some(120));
+        let connected = SeatRead { seat: CurrentSeat { expires_at: None, ..seat }, server_time: 1.0, received_at: 1.0 };
+        assert_eq!(connected.seconds_left(5.0), None);
     }
 
     #[test]

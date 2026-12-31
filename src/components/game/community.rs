@@ -64,6 +64,18 @@ pub(crate) fn merge_board(briefing: &mut Briefing, board: BriefingBoard) {
     }
 }
 
+/// The names of a club challenge's sides, by club id, from the game's record.
+pub(crate) fn side_names(game: &community_service::Game) -> Vec<(String, String)> {
+    [(&game.home, &game.home_name), (&game.away, &game.away_name)]
+        .into_iter()
+        .filter_map(|(id, name)| Some((id.clone()?, name.clone().filter(|name| !name.trim().is_empty())?)))
+        .collect()
+}
+
+pub(crate) fn name_of_side(names: &[(String, String)], club_id: &str) -> Option<String> {
+    names.iter().find(|(id, _)| id == club_id).map(|(_, name)| name.clone())
+}
+
 /// Whether the seat form may be offered: never to a viewer.
 pub(crate) fn may_sit(role: Option<Role>, refused_as_viewer: bool) -> bool {
     !refused_as_viewer && role.is_none_or(Role::can_sit)
@@ -169,10 +181,23 @@ impl GamePage {
                 Some(true)
             }
             TableEvent::Briefing(briefing) => {
-                // Boards already brought up to date by a later state are kept.
                 self.briefing = Some(briefing.clone());
+                if !briefing.standings.is_empty() && self.side_names.is_empty() && !std::mem::replace(&mut self.side_names_asked, true) {
+                    // The briefing names the sides by club id only; the
+                    // game's own record has their names. One read.
+                    let table_id = self.room.clone();
+                    let link = ctx.link().clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        if let Ok(game) = community_service::game(&table_id).await {
+                            link.send_message(super::GameMsg::SideNames(side_names(&game)));
+                        }
+                    });
+                }
                 Some(true)
             }
+            // Chat: read by everyone; a watching member's own line is
+            // taken between hands and refused during one.
+            TableEvent::Chat { .. } | TableEvent::ChatRefused(_) => None,
             TableEvent::TableState { players, game, .. } | TableEvent::Synced { players, game, .. } => {
                 let me = self.my_id();
                 if players.iter().any(|p| p.id == me) {
@@ -181,6 +206,9 @@ impl GamePage {
                     return Some(false);
                 }
                 self.players = players.clone();
+                // (Whether a hand is on decides if the table takes a
+                // watching member's chat line.)
+                self.game = game.clone();
                 let (pot, phase) = game.as_ref().map(|g| (g.pot, g.phase.clone())).unwrap_or((0, String::new()));
                 let number = self.briefing.as_ref().map_or(1, |b| b.table_number);
                 let board = board_from_state(number, players, pot, &phase);
@@ -309,7 +337,7 @@ impl GamePage {
                             <tbody>
                                 { for briefing.standings.iter().enumerate().map(|(index, side)| html! {
                                     <tr data-club={side.club_id.clone()}>
-                                        <td>{format!("Club {}", index + 1)}</td>
+                                        <td>{ name_of_side(&self.side_names, &side.club_id).unwrap_or_else(|| format!("Club {}", index + 1)) }</td>
                                         <td class="num">{side.entrants}</td>
                                         <td class="num">{side.points}</td>
                                         <td class="num">{money(side.prizes)}</td>
@@ -317,7 +345,7 @@ impl GamePage {
                                 }) }
                             </tbody>
                         </table>
-                        <p class="pp-note">{"Points are counted when the event has finished. The clubs' names are on the game's page."}</p>
+                        <p class="pp-note">{"Standings are per club. Points are counted when the event has finished."}</p>
                     </div>
                 }
                 <div class="pp-briefing-recent">
@@ -341,6 +369,9 @@ impl GamePage {
                     <button type="button" class="pp-btn subtle" disabled={!self.connected}
                         onclick={ctx.link().callback(|_| super::GameMsg::AskBriefing)}>{"Refresh"}</button>
                 </div>
+                // Members who watch can read the chat, and write between
+                // hands; the table refuses their lines during a hand.
+                <div class="pp-briefing-chat">{ self.view_chat(ctx) }</div>
             </section>
         }
     }
@@ -393,6 +424,9 @@ mod tests {
         let challenge = Briefing::from_payload(&json!({"tableNumber":2,"boards":[],"recent":[],
             "standings":[{"clubId":"c1","entrants":3,"points":9,"prizes":1200},{"clubId":"c2","entrants":3,"points":4,"prizes":0}]}));
         assert_eq!((challenge.table_number, challenge.standings[0].points, challenge.standings[1].club_id.as_str()), (2, 9, "c2"));
+        let names = vec![("c1".to_string(), "pt Aces".to_string())];
+        assert_eq!(name_of_side(&names, "c1").as_deref(), Some("pt Aces"));
+        assert_eq!(name_of_side(&names, "c2"), None, "an unnamed side keeps its number");
         assert_eq!(phase_words("finished"), "Between hands");
         assert_eq!(phase_words("river"), "On the river");
     }

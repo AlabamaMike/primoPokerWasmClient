@@ -238,12 +238,34 @@ fn register_failure(error: &PokerError) -> (&'static str, String) {
     // The launch controls: each code has one sentence, and the status is
     // read again because this page's idea of it was out of date.
     if api::error_code(error).as_deref() == Some("ATTRIBUTION_INVALID") {
-        // The server does not say which of the two codes it is about.
-        return (
-            "reg-codes",
-            "The referral or offer code was not accepted, and no account was created. A code may be mistyped, the offer may have ended or run out, or the referral code may be your own. Correct the codes, or remove them to register without them.".to_string(),
-        );
+        // `error.field` names the code when one of them is at fault; with
+        // no field both failed or the combination is unavailable.
+        return attribution_failure(api::error_field(error).as_deref());
     }
+    register_failure_other(error, message)
+}
+
+/// 400 `ATTRIBUTION_INVALID`: the field to mark and its sentence.
+fn attribution_failure(field: Option<&str>) -> (&'static str, String) {
+    {
+        match field {
+            Some("referralCode") => (
+                "reg-referral",
+                "This referral code was not accepted, and no account was created. It may be mistyped, or it may be your own. Correct it, or clear it to register without it.".to_string(),
+            ),
+            Some("campaignCode") => (
+                "reg-campaign",
+                "This offer code was not accepted, and no account was created. It may be mistyped, or the offer may have ended or run out. Correct it, or clear it to register without it.".to_string(),
+            ),
+            _ => (
+                "reg-codes",
+                "The referral and offer codes were not accepted together, and no account was created. A code may be mistyped, the offer may have ended or run out, or the referral code may be your own. Correct the codes, or remove them to register without them.".to_string(),
+            ),
+        }
+    }
+}
+
+fn register_failure_other(error: &PokerError, message: &str) -> (&'static str, String) {
     if let Some(code) = api::error_code(error) {
         // "This invitation cannot be used" stops a registration only in
         // invitation mode. In open mode the server ignores a code it cannot
@@ -904,6 +926,10 @@ mod tests {
             "reg-password"
         );
         assert_eq!(register_failure(&other("Database not available")).0, "form");
+        assert_eq!(attribution_failure(Some("referralCode")).0, "reg-referral");
+        assert_eq!(attribution_failure(Some("campaignCode")).0, "reg-campaign");
+        assert_eq!(attribution_failure(None).0, "reg-codes");
+        assert_eq!(attribution_failure(Some("somethingNew")).0, "reg-codes");
         assert_eq!(
             register_failure(&PokerError::NetworkError("down".to_string())).1,
             NETWORK_DOWN_MESSAGE

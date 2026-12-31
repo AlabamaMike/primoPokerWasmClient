@@ -103,6 +103,9 @@ impl GamePage {
                         <button type="button" onclick={link.callback(|_| GameMsg::DismissError)} aria-label="Dismiss this message">{"×"}</button>
                     </div>
                 }
+                if let Some(text) = self.seat_deadline_text() {
+                    <div class="pp-arrival pp-seat-deadline" role="status" data-testid="seat-deadline"><span>{text}</span></div>
+                }
                 if self.deal_changed.is_some() && self.stage == Stage::Live {
                     // Discreet: a note, not an alarm. The first receipt is kept.
                     <div class="pp-arrival pp-deal-note" role="status" data-testid="deal-changed">
@@ -339,7 +342,7 @@ impl GamePage {
         // result: no buy-in can start, and the reason is said.
         let hold = launch::funding_hold();
         let moved_to = self.moved_away();
-        let closed = joining || self.seat_check || hold.is_some() || moved_to.is_some();
+        let closed = joining || self.seat_check || self.seat_hold || hold.is_some() || moved_to.is_some();
         let seat_held = self.error.as_deref() == Some(launch::SEAT_HELD_TEXT);
         let watch_only = self.watch_only();
         html! {
@@ -377,6 +380,11 @@ impl GamePage {
                         </div>
                     } else if self.seat_check {
                         <p class="pp-note" role="status" data-gate="checking">{"Checking whether a seat is already reserved for you here..."}</p>
+                    } else if self.seat_hold {
+                        <div class="pp-gate" role="status" data-gate="seat-unknown">
+                            <p>{launch::SEAT_UNKNOWN_TEXT}</p>
+                            <button type="button" class="pp-btn subtle" onclick={link.callback(|_| GameMsg::CheckSeatAgain)}>{"Check again"}</button>
+                        </div>
                     } else if let Some(hold) = &hold {
                         <p class="pp-gate" role="status" data-gate="hold">{hold}</p>
                     }
@@ -397,8 +405,8 @@ impl GamePage {
                             <p class="pp-note pp-club-note">{"This is a private game of one of your groups: only its members invited as players can sit down, and there is no table password. The buy-in is taken from your wallet's chips when you sit down."}</p>
                         } else if self.club.is_some() {
                             <p class="pp-note pp-club-note">{"This is a private club game: only the club's members can sit down, and there is no table password."}</p>
-                        } else if config.is_private {
-                            <p class="pp-note">{"This table is private: sitting down needs the password its players share."}</p>
+                        } else if config.needs_password() {
+                            <p class="pp-note">{"Sitting down needs the password its players share."}</p>
                             <label for="pp-password-field">{"Table password"}</label>
                             <input id="pp-password-field" type="password" autocomplete="off"
                                 value={self.password.clone()} disabled={joining}
@@ -817,7 +825,7 @@ impl GamePage {
                         { if self.rest_joining { "Sitting down..." } else { action } }
                     </button>
                 </div>
-                if config.is_private && self.club.is_none() && self.sat_out.is_some() {
+                if config.needs_password() && !self.members_only() && self.sat_out.is_some() {
                     <label for="pp-rebuy-password">{"Table password"}</label>
                     <input id="pp-rebuy-password" type="password" autocomplete="off" value={self.password.clone()}
                         oninput={link.callback(|e: InputEvent| GameMsg::SetPassword(input_value(&e)))} />
@@ -1279,7 +1287,7 @@ impl GamePage {
         }
     }
 
-    fn view_chat(&self, ctx: &Context<Self>) -> Html {
+    pub(super) fn view_chat(&self, ctx: &Context<Self>) -> Html {
         let link = ctx.link();
         let on_submit = link.callback(|e: SubmitEvent| {
             e.prevent_default();

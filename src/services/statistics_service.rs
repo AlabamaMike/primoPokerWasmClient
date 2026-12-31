@@ -393,6 +393,17 @@ fn rate<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Er
 }
 
 /// The counts and rates of a selection, a position or a period.
+impl Metrics {
+    /// The share of settled hands won: the server's `handsWonPercent`, or,
+    /// if a report comes without it, the same figure from the two counts
+    /// (two decimals, a dash with no hands).
+    pub fn won_percent(&self) -> Option<f64> {
+        self.hands_won_percent.or_else(|| {
+            (self.hands_played > 0).then(|| (self.hands_won as f64 * 10_000.0 / self.hands_played as f64).round() / 100.0)
+        })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Default, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct Metrics {
@@ -1291,5 +1302,13 @@ mod tests {
         assert_eq!(failure_from(Some(429), None, None, Some(0), "x"), Failure::Limited(1));
         assert_eq!(failure_from(Some(503), Some("STATISTICS_UNAVAILABLE"), None, None, "x"), Failure::Unavailable);
         assert_eq!(failure_from(None, None, None, None, "offline"), Failure::Other("offline".to_string()));
+    }
+
+    #[test]
+    fn hands_won_share_survives_a_report_without_the_percentage() {
+        let m = Metrics { hands_played: 7, hands_won: 4, ..Default::default() };
+        assert_eq!(m.won_percent(), Some(57.14));
+        assert_eq!(Metrics { hands_won_percent: Some(50.0), hands_played: 7, hands_won: 4, ..Default::default() }.won_percent(), Some(50.0));
+        assert_eq!(Metrics::default().won_percent(), None);
     }
 }

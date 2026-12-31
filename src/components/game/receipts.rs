@@ -165,6 +165,12 @@ pub(crate) fn saved(game_id: &str) -> Option<Receipt> {
     with_book(|book| (book.get(game_id).cloned(), false)).flatten()
 }
 
+/// This account saw the hand at the table in this browser within the
+/// last `window_ms` (its receipt is that recent).
+pub(crate) fn seen_within(game_id: &str, window_ms: f64) -> bool {
+    saved(game_id).is_some_and(|receipt| js_sys::Date::now() - receipt.saved_at <= window_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

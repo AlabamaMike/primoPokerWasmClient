@@ -388,16 +388,19 @@ pub const INVALID_ENTRY_TEXT: &str = "The entry was not accepted as sent. Refres
 /// A ticket registration that got no answer.
 pub const TICKET_UNCLEAR_TEXT: &str = "The server did not answer, so it is not known whether the ticket entry went through. The tournament and your tickets were read again: check above whether you are registered before you try again. Nothing is sent again by itself, and chips are never used in place of the ticket.";
 
-/// The sentence for a refusal that has one, by its code or (for the one
-/// uncoded wallet refusal) its message.
-pub fn entry_refusal(code: Option<&str>, message: &str) -> Option<String> {
+/// The sentence for an entry refusal that has one, by `error.code` only
+/// (messages can change). What the page does with each: `STORE_PAUSED`
+/// switches ticket use off, `TICKET_UNAVAILABLE` reads the inventory again,
+/// `TICKET_INELIGIBLE` asks for a public 100-chip event. None of them is
+/// ever answered with a chip buy-in.
+pub fn entry_refusal(code: Option<&str>) -> Option<String> {
     use crate::services::economy_service as economy;
-    match (code, message) {
-        (Some("TICKET_INELIGIBLE"), _) => Some(economy::TICKET_INELIGIBLE_TEXT.to_string()),
-        (Some("STORE_PAUSED"), _) => Some(economy::STORE_PAUSED_TEXT.to_string()),
-        (Some("TEAM_FULL"), _) => Some(TEAM_FULL_TEXT.to_string()),
-        (Some("INVALID_ENTRY"), _) => Some(INVALID_ENTRY_TEXT.to_string()),
-        (_, "Ticket unavailable") | (_, "Ticket requires a matching tournament") => Some(economy::TICKET_UNAVAILABLE_TEXT.to_string()),
+    match code? {
+        "TICKET_INELIGIBLE" => Some(economy::TICKET_INELIGIBLE_TEXT.to_string()),
+        "TICKET_UNAVAILABLE" => Some(economy::TICKET_UNAVAILABLE_TEXT.to_string()),
+        "STORE_PAUSED" => Some(economy::STORE_PAUSED_TEXT.to_string()),
+        "TEAM_FULL" => Some(TEAM_FULL_TEXT.to_string()),
+        "INVALID_ENTRY" => Some(INVALID_ENTRY_TEXT.to_string()),
         _ => None,
     }
 }
@@ -414,13 +417,7 @@ pub fn action_error_text(error: PokerError) -> String {
     match api::error_code(&error).as_deref() {
         Some("CLUB_FORBIDDEN") => CLUB_MANAGER_ONLY.to_string(),
         Some("TOURNAMENT_FORBIDDEN") => ORGANISER_ONLY.to_string(),
-        code => {
-            let raw = match &error {
-                PokerError::GameError(message) => message.clone(),
-                _ => String::new(),
-            };
-            entry_refusal(code, &raw).unwrap_or_else(|| error_text(error))
-        }
+        code => entry_refusal(code).unwrap_or_else(|| error_text(error)),
     }
 }
 
@@ -850,14 +847,14 @@ mod tests {
     #[test]
     fn entry_refusals_have_their_own_sentences() {
         use crate::services::economy_service as economy;
-        assert_eq!(entry_refusal(Some("TICKET_INELIGIBLE"), "Use a ticket at a public 100-chip tournament").as_deref(), Some(economy::TICKET_INELIGIBLE_TEXT));
-        assert_eq!(entry_refusal(Some("STORE_PAUSED"), "x").as_deref(), Some(economy::STORE_PAUSED_TEXT));
-        assert_eq!(entry_refusal(Some("TEAM_FULL"), "Team full").as_deref(), Some(TEAM_FULL_TEXT));
-        assert_eq!(entry_refusal(Some("INVALID_ENTRY"), "Invalid tournament entry").as_deref(), Some(INVALID_ENTRY_TEXT));
-        // The wallet's refusal of a ticket hold has no code of its own.
-        assert_eq!(entry_refusal(None, "Ticket unavailable").as_deref(), Some(economy::TICKET_UNAVAILABLE_TEXT));
-        assert_eq!(entry_refusal(Some("SOMETHING"), "Ticket unavailable").as_deref(), Some(economy::TICKET_UNAVAILABLE_TEXT));
-        assert_eq!(entry_refusal(None, "Seat unavailable"), None);
+        assert_eq!(entry_refusal(Some("TICKET_INELIGIBLE")).as_deref(), Some(economy::TICKET_INELIGIBLE_TEXT));
+        assert_eq!(entry_refusal(Some("TICKET_UNAVAILABLE")).as_deref(), Some(economy::TICKET_UNAVAILABLE_TEXT));
+        assert_eq!(entry_refusal(Some("STORE_PAUSED")).as_deref(), Some(economy::STORE_PAUSED_TEXT));
+        assert_eq!(entry_refusal(Some("TEAM_FULL")).as_deref(), Some(TEAM_FULL_TEXT));
+        assert_eq!(entry_refusal(Some("INVALID_ENTRY")).as_deref(), Some(INVALID_ENTRY_TEXT));
+        // Only the code decides; a message is never matched.
+        assert_eq!(entry_refusal(None), None);
+        assert_eq!(entry_refusal(Some("SOMETHING")), None);
         for text in [TEAM_FULL_TEXT, INVALID_ENTRY_TEXT, TICKET_UNCLEAR_TEXT, economy::TICKET_UNAVAILABLE_TEXT] {
             assert!(is_entry_text(text) && !text.contains('$'));
         }

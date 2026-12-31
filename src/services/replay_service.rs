@@ -611,6 +611,24 @@ pub fn not_found_retry_ms(times_not_found: u32) -> Option<u32> {
     (times_not_found == 1).then_some(NOT_FOUND_RETRY_MS)
 }
 
+/// The waits before asking again for a hand this browser saw finish a
+/// moment ago (Phase 8E.1: history publication can take a moment, and
+/// `HAND_NOT_FOUND` is then not the last word). Bounded: three more
+/// lookups at most, each of which counts toward the 30 a minute.
+pub const JUST_FINISHED_RETRY_MS: [u32; 3] = [1_500, 3_000, 6_000];
+/// How long after it finished a hand counts as "just finished".
+pub const JUST_FINISHED_WINDOW_MS: f64 = 120_000.0;
+
+/// `not_found_retry_ms`, with the backoff for a hand that this browser
+/// saw at the table within the last two minutes.
+pub fn not_found_retry_after(times_not_found: u32, just_finished: bool) -> Option<u32> {
+    if just_finished {
+        (times_not_found >= 1).then(|| JUST_FINISHED_RETRY_MS.get(times_not_found as usize - 1).copied()).flatten()
+    } else {
+        not_found_retry_ms(times_not_found)
+    }
+}
+
 /// True for the lower-case hexadecimal UUIDs the server uses as game ids.
 /// Anything else is never sent.
 pub fn is_game_id(text: &str) -> bool {
@@ -1062,6 +1080,18 @@ mod tests {
         assert_eq!(not_found_retry_ms(2), None, "the second answer stands");
         assert_eq!(not_found_retry_ms(3), None);
         assert_eq!(not_found_retry_ms(0), None, "nothing to retry before a first answer");
+    }
+
+    #[test]
+    fn a_hand_that_just_finished_is_asked_for_with_backoff_and_a_bound() {
+        assert_eq!(not_found_retry_after(0, true), None);
+        assert_eq!(not_found_retry_after(1, true), Some(1_500));
+        assert_eq!(not_found_retry_after(2, true), Some(3_000));
+        assert_eq!(not_found_retry_after(3, true), Some(6_000));
+        assert_eq!(not_found_retry_after(4, true), None, "after three more lookups the answer stands");
+        // Any other hand: once, as before.
+        assert_eq!(not_found_retry_after(1, false), Some(NOT_FOUND_RETRY_MS));
+        assert_eq!(not_found_retry_after(2, false), None);
     }
 
     #[test]

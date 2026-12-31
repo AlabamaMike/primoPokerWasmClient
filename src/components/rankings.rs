@@ -85,6 +85,7 @@ fn rules_panel(catalog: &Catalog, ladder: Ladder) -> Html {
                 { format!(" To qualify for a tier and a place you need {}.", rules.requirement(ladder)) }
             </p>
             <p>{"Only settled public games count. Private, password-protected and club games do not, and neither does joining, watching, registering or a cancelled tournament. Tournament hands do not also count as cash hands."}</p>
+            <p id="rk-rules-count">{"Games are counted per player: a cash hand counts for the players who were dealt into it. Someone who sat down after the deal starts with the next hand, so two players at the same table can show different numbers of games."}</p>
             if !rules.tiers.is_empty() {
                 <table class="rk-tiers" id="rk-tiers">
                     <caption>{"Tiers, by rating once qualified"}</caption>
