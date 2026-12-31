@@ -275,6 +275,9 @@ pub fn club_page(props: &ClubPageProps) -> Html {
                         on_changed={bump.clone()}
                     />
                 </div>
+                // Competitions inside the club and against other clubs
+                // (community games). The component reads for itself.
+                <crate::components::community::ClubCompetitions club_id={club.id.clone()} club_name={club.name.clone()} can_manage={club.role.can_host()} />
                 <Members club={club.clone()} me={(*me).clone()} busy={*busy} send={send.clone()} ask={ask.clone()} />
                 <Standings club={club.clone()} me={(*me).clone()} />
                 if club.role.can_moderate() {

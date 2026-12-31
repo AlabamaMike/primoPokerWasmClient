@@ -39,6 +39,9 @@ pub enum AppRoute {
     /// One private club (members only).
     #[at("/clubs/:id")]
     Club { id: String },
+    /// Friend groups, home games and club competitions.
+    #[at("/community")]
+    Community,
     /// The signed-in player's level, experience, badges and showcase.
     #[at("/progress")]
     Progress,
@@ -64,6 +67,12 @@ pub enum AppRoute {
     /// Competitive rankings by season.
     #[at("/rankings")]
     Rankings,
+    /// Invite friends: the player's referral code, links, offers and reward.
+    #[at("/invite")]
+    Invite,
+    /// The rewards store: points, offers, items and refunds.
+    #[at("/store")]
+    Store,
     /// One case with its thread.
     #[at("/support/:id")]
     SupportCase { id: String },

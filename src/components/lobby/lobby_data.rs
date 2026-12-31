@@ -197,8 +197,9 @@ pub async fn fetch_table(table_id: &str) -> Result<Option<LobbyTable>, PokerErro
         Err(PokerError::GameError(message)) if says_not_found(&message) => return Ok(None),
         Err(error) => return Err(error),
     };
-    if raw.get("clubId").and_then(Value::as_str).is_some_and(|club| !club.is_empty()) {
-        // Club games live on their club's page, never in this lobby.
+    if members_only(&raw) {
+        // Club games live on their club's page and community games on the
+        // Community page, never in this lobby.
         note_club_table(table_id);
         return Ok(None);
     }
@@ -438,7 +439,7 @@ fn parse_listing(listing: &Value) -> ListingPage {
     for entry in &entries {
         // Club games are never listed publicly; should a row carry `clubId`
         // all the same, it stays out of the lobby.
-        if entry.get("clubId").and_then(Value::as_str).is_some_and(|club| !club.is_empty()) {
+        if members_only(entry) {
             if let Some(id) = entry.get("id").or_else(|| entry.get("tableId")).and_then(Value::as_str) {
                 note_club_table(id);
             }
@@ -707,6 +708,12 @@ thread_local! {
     /// Ids of tables known to belong to a club (see `fetch_table`).
     static CLUB_TABLES: std::cell::RefCell<std::collections::HashSet<String>> =
         std::cell::RefCell::new(std::collections::HashSet::new());
+}
+
+/// A table of a club (`clubId`) or of a community game (`communityId`):
+/// only its members can read it and it is never part of the public lobby.
+pub fn members_only(table: &Value) -> bool {
+    ["clubId", "communityId"].iter().any(|key| table.get(*key).and_then(Value::as_str).is_some_and(|owner| !owner.is_empty()))
 }
 
 /// Record that a table belongs to a club, so the public lobby leaves it out.
@@ -2565,6 +2572,9 @@ mod paged_listing_tests {
         assert_eq!((table.room.current_players, table.room.max_players, table.available, table.waiting), (1, 2, Some(0), 3));
         assert!(table.seats_held() && table.listed && !table.players_known);
         assert!(is_club_table("club"));
+        // A community game's table is members-only in the same way.
+        assert!(members_only(&json!({"communityId": "g"})) && members_only(&json!({"clubId": "c"})));
+        assert!(!members_only(&json!({"communityId": "", "clubId": null})) && !members_only(&json!({"id": "t"})));
         // An older server answers with a bare array: the rows are the total.
         let bare = json!([{"id": "b", "name": "pt b", "smallBlind": 1, "bigBlind": 2}]);
         assert_eq!(parse_listing(&bare).total, 1);

@@ -569,6 +569,11 @@ pub fn collection(props: &CollectionProps) -> Html {
     // is a refusal.
     let saving = use_state(|| None::<Slot>);
     let message = use_state(|| None::<(String, bool)>);
+    // Designs from the rewards store join the choices while they are
+    // valid: an expired or returned one drops out, even without a new read.
+    let economy = crate::components::store::use_economy();
+    let now = crate::components::store::use_now();
+    let store_designs: Vec<Cosmetic> = economy.as_ref().map(|account| account.wearable(now)).unwrap_or_default();
 
     let load = {
         let state = state.clone();
@@ -614,7 +619,10 @@ pub fn collection(props: &CollectionProps) -> Html {
             }
             // Both slots are sent: the edited one, and the other as it is.
             let next = worn.with(slot, id.clone());
-            let label = id.as_deref().and_then(|id| both.0.cosmetic(id)).map(|cosmetic| cosmetic.label());
+            let label = id
+                .as_deref()
+                .and_then(|id| both.0.cosmetic(id).cloned().or_else(|| crate::services::economy_service::store_cosmetic(id)))
+                .map(|cosmetic| cosmetic.label());
             let (state, saving, message, load) = (state.clone(), saving.clone(), message.clone(), load.clone());
             saving.set(Some(slot));
             message.set(None);
@@ -633,8 +641,10 @@ pub fn collection(props: &CollectionProps) -> Html {
                     Err(refusal) => {
                         message.set(Some((refusal.text(), true)));
                         if refusal == EquipRefusal::Locked {
-                            // The server's collection is the truth.
+                            // The server's collection is the truth (for a
+                            // store design: it expired or was returned).
                             load.emit(false);
+                            crate::services::economy_service::refresh();
                         }
                     }
                 }
@@ -661,7 +671,17 @@ pub fn collection(props: &CollectionProps) -> Html {
                 let owned_count = items.iter().filter(|cosmetic| board.owns(&cosmetic.id)).count();
                 let heading_id = format!("cz-collection-{}", slot.key());
                 // An id worn but unknown to this catalog: say so plainly.
-                let unknown_worn = current.as_deref().is_some_and(|id| catalog.cosmetic_in(slot, id).is_none());
+                let from_store: Vec<&Cosmetic> = store_designs.iter().filter(|design| design.slot == slot).collect();
+                // A store design that is worn but no longer listed as valid
+                // (the profile is read less often than the clock moves).
+                let lapsed = current
+                    .as_deref()
+                    .filter(|id| catalog.cosmetic_in(slot, id).is_none() && !from_store.iter().any(|design| design.id == *id))
+                    .and_then(crate::services::economy_service::store_cosmetic)
+                    .filter(|design| design.slot == slot);
+                let unknown_worn = current.as_deref().is_some_and(|id| {
+                    catalog.cosmetic_in(slot, id).is_none() && lapsed.is_none() && !from_store.iter().any(|design| design.id == id)
+                });
                 html! {
                     <div class="cz-slot" role="group" aria-labelledby={heading_id.clone()} data-slot={slot.key()}>
                         <h3 id={heading_id}>
@@ -730,6 +750,50 @@ pub fn collection(props: &CollectionProps) -> Html {
                                     </li>
                                 }
                             }) }
+                            { for from_store.iter().map(|design| {
+                                let wearing = current.as_deref() == Some(design.id.as_str());
+                                html! {
+                                    <li key={format!("store-{}", design.id)} class={classes!("cz-item", "cz-store-item", wearing.then_some("worn"))}
+                                        data-cosmetic={design.id.clone()} data-owned="true" data-source="store">
+                                        { swatch(design) }
+                                        <span class="cz-item-name">
+                                            { &design.name }
+                                            <span class="cz-item-source">
+                                                { if crate::services::economy_service::is_premium_style(&design.id) {
+                                                    match economy.as_ref().and_then(|account| account.premium_until) {
+                                                        Some(until) => format!("Membership design · until {}", day_text(until)),
+                                                        None => "Membership design".to_string(),
+                                                    }
+                                                } else {
+                                                    "From the rewards store".to_string()
+                                                } }
+                                            </span>
+                                        </span>
+                                        { if wearing {
+                                            html! { <span class="cz-wearing" data-testid="wearing">{"Wearing"}</span> }
+                                        } else {
+                                            let (wear, id) = (wear.clone(), design.id.clone());
+                                            html! {
+                                                <button type="button" class="btn btn-primary cz-wear" disabled={busy}
+                                                    aria-label={format!("Wear the {}", design.label())}
+                                                    onclick={Callback::from(move |_: MouseEvent| wear.emit((slot, Some(id.clone()))))}>
+                                                    {"Wear"}
+                                                </button>
+                                            }
+                                        } }
+                                    </li>
+                                }
+                            }) }
+                            if let Some(design) = &lapsed {
+                                <li class="cz-item worn cz-store-item" data-cosmetic={design.id.clone()} data-owned="false" data-source="store">
+                                    { swatch(design) }
+                                    <span class="cz-item-name">
+                                        { &design.name }
+                                        <span class="cz-item-source">{"From the rewards store · no longer yours to wear (expired or returned). Other players no longer see it."}</span>
+                                    </span>
+                                    <span class="cz-wearing">{"Chosen, not shown"}</span>
+                                </li>
+                            }
                         </ul>
                     </div>
                 }
@@ -774,7 +838,9 @@ pub fn collection(props: &CollectionProps) -> Html {
         <section class="profile-card cz-collection" aria-labelledby="cz-collection-title" id="cosmetics">
             <h2 id="cz-collection-title">{"Titles and frames"}</h2>
             <p class="profile-muted">
-                {"Earned by completing challenges. Wearing one is optional, and you can wear one title and one frame at a time."}
+                {"Earned by completing challenges, or redeemed for reward points in the "}
+                <Link<AppRoute> to={AppRoute::Store}>{"rewards store"}</Link<AppRoute>>
+                {". Wearing one is optional, and you can wear one title and one frame at a time."}
             </p>
             {body}
             <p class={classes!("cz-message", message.as_ref().is_some_and(|(_, refused)| *refused).then_some("refused"))}

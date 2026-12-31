@@ -1298,3 +1298,27 @@ html[data-pp-replay-bar] body { padding-bottom: var(--pp-replay-bar, 0px); }
 .pp-consent .pp-note { margin: 0.25rem 0 0; }
 .pp-seat.arriving { opacity: 0.85; border-style: dashed; }
 .pp-seat-status.arriving { color: var(--pp-accent, #4fb286); font-style: italic; }
+
+/* Phase 8B: deal verification on the hand player. */
+.pp-verify { display: flex; flex-direction: column; gap: 0.6rem; }
+.pp-verify-result { border: 1px solid rgba(255, 255, 255, 0.18); border-radius: 8px; padding: 0.7rem 0.8rem; display: flex; flex-direction: column; gap: 0.4rem; }
+.pp-verify-result p { margin: 0; line-height: 1.45; }
+.pp-verify-result.ok { border-color: rgba(110, 200, 140, 0.6); }
+.pp-verify-result.warn { border-color: rgba(240, 190, 90, 0.75); }
+.pp-verify .pp-note.warn, .pp-dispute .pp-note.warn { color: #f3c969; }
+.pp-dispute { display: flex; flex-direction: column; gap: 0.5rem; }
+.pp-dispute textarea { width: 100%; box-sizing: border-box; min-height: 6rem; font: inherit; padding: 0.5rem; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.25); background: rgba(0, 0, 0, 0.25); color: inherit; resize: vertical; }
+.pp-dispute-include { display: flex; gap: 0.5rem; align-items: flex-start; }
+.pp-dispute-include input { margin-top: 0.2rem; flex: none; }
+.pp-verify .pp-row { display: flex; gap: 0.5rem; flex-wrap: wrap; }
+.pp-verify .pp-btn { min-height: 44px; }
+
+/* Phase 8D: the public picture of a community game for a member without a seat. */
+.pp-briefing { text-align: left; margin-top: 1rem; border-top: 1px solid rgba(255, 255, 255, 0.15); padding-top: 0.8rem; display: flex; flex-direction: column; gap: 0.6rem; }
+.pp-briefing h3, .pp-briefing h4 { margin: 0; }
+.pp-briefing h4 { font-size: 0.95rem; }
+.pp-briefing-seats { width: 100%; border-collapse: collapse; margin-top: 0.3rem; }
+.pp-briefing-seats th, .pp-briefing-seats td { padding: 0.3rem 0.4rem; text-align: left; border-bottom: 1px solid rgba(255, 255, 255, 0.1); overflow-wrap: anywhere; }
+.pp-briefing-seats .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.pp-briefing-recent ul { margin: 0.3rem 0 0; padding-left: 1.1rem; }
+.pp-briefing-recent li { margin: 0.15rem 0; overflow-wrap: anywhere; }

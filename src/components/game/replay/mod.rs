@@ -12,6 +12,7 @@
 //! The two figures are never compared, coloured or turned into advice.
 
 mod model;
+mod verify;
 
 use std::collections::HashMap;
 
@@ -363,6 +364,7 @@ impl HandReplay {
                         { self.view_controls(ctx, steps) }
                         { self.view_decisions(ctx, steps) }
                         { self.view_steps(ctx, steps) }
+                        <verify::VerifyDeal game_id={ctx.props().game_id.clone()} />
                     </div>
                 </div>
             </div>

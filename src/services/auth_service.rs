@@ -541,6 +541,20 @@ fn register_body(username: &str, email: &str, password: &str, invite: Option<&st
     body
 }
 
+/// Add the optional referral and offer codes to a registration body: each
+/// only when present and well formed (an absent field is left out, never
+/// sent empty). Like the invitation code they travel in the body only.
+fn with_attribution(mut body: Value, attribution: &crate::services::referral_service::Attribution) -> Value {
+    use crate::services::referral_service::{clean_campaign, clean_referral, CAMPAIGN_FIELD, REFERRAL_FIELD};
+    if let Some(code) = attribution.referral.as_deref().and_then(clean_referral) {
+        body[REFERRAL_FIELD] = json!(code);
+    }
+    if let Some(code) = attribution.campaign.as_deref().and_then(clean_campaign) {
+        body[CAMPAIGN_FIELD] = json!(code);
+    }
+    body
+}
+
 /// Create an account and sign in. New accounts are remembered on this
 /// device. The invitation code travels in the request body only: it is
 /// never put in an address, in storage or in a log.
@@ -550,8 +564,9 @@ pub async fn register(
     password: &str,
     display_name: &str,
     invite: Option<&str>,
+    attribution: &crate::services::referral_service::Attribution,
 ) -> Result<User, PokerError> {
-    let body = register_body(username, email, password, invite);
+    let body = with_attribution(register_body(username, email, password, invite), attribution);
     let response: AuthResponse = api::post("/api/auth/register", &body, Auth::None).await?;
     Ok(start_session(response, true, Some(display_name)).await)
 }
@@ -912,6 +927,18 @@ mod invite_tests {
 
     #[test]
     fn the_invite_key_is_left_out_when_no_code_is_used() {
+        {
+            use crate::services::referral_service::Attribution;
+            let base = || register_body("pt_a", "a@example.com", "Secret12!x", None);
+            let none = with_attribution(base(), &Attribution::default());
+            assert!(none.get("referralCode").is_none() && none.get("campaignCode").is_none());
+            let both = with_attribution(base(), &Attribution { referral: Some("0123456789ABCDEF0123".to_string()), campaign: Some(" spring ".to_string()) });
+            assert_eq!(both["referralCode"], "0123456789abcdef0123");
+            assert_eq!(both["campaignCode"], "SPRING");
+            assert!(both.get("inviteCode").is_none());
+            let one = with_attribution(base(), &Attribution { referral: None, campaign: Some("SPRING".to_string()) });
+            assert!(one.get("referralCode").is_none());
+        }
         let plain = register_body(" pt_a ", " a@example.com ", "Secret12!x", None);
         assert_eq!(plain, json!({"username": "pt_a", "email": "a@example.com", "password": "Secret12!x"}));
         assert!(plain.get("inviteCode").is_none());

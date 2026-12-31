@@ -1209,6 +1209,9 @@ impl Component for LobbyPage {
                         <Link<AppRoute> to={AppRoute::Clubs} classes="lobby-btn ghost clubs-button">
                             {"Clubs"}
                         </Link<AppRoute>>
+                        <Link<AppRoute> to={AppRoute::Community} classes="lobby-btn ghost community-button">
+                            {"Community"}
+                        </Link<AppRoute>>
                         <Link<AppRoute> to={AppRoute::Profile} classes="lobby-btn ghost profile-button">
                             {"Profile"}
                         </Link<AppRoute>>

@@ -272,6 +272,9 @@ pub enum Target {
     Challenges,
     /// The private activity board (`activity_recap` items).
     Activity,
+    /// The community page: friend groups, poker nights and club
+    /// competitions. Its dashboard is the truth; an item grants nothing.
+    Community,
     /// The lobby, where the matchmaking panel shows the ticket: an offered
     /// seat is accepted (and paid for) there, never by opening the table.
     Seating,
@@ -281,7 +284,13 @@ pub enum Target {
 /// `club_invite`, `club_request`, `club_joined`, `club_announcement`,
 /// `club_game`, `club_seat`, and any club kind added later.
 pub fn is_club(kind: &str) -> bool {
-    kind.starts_with("club_")
+    kind.starts_with("club_") && !is_community(kind)
+}
+
+/// Community items (friend groups, poker nights, club competitions). Two
+/// of them begin with `club_` but are not about a club page.
+pub fn is_community(kind: &str) -> bool {
+    matches!(kind, "group_invite" | "poker_night" | "poker_night_changed" | "club_challenge" | "club_competition")
 }
 
 pub fn is_social(kind: &str) -> bool {
@@ -324,6 +333,9 @@ pub fn target(item: &Notification) -> Target {
             _ => Target::Seating,
         },
         "activity_recap" => Target::Activity,
+        // Community items carry a group or game id, which is not a club:
+        // the community page lists what is really there now.
+        kind if is_community(kind) => Target::Community,
         "tournament" | "tournament_result" => reference().map_or(Target::None, Target::Tournament),
         "support" => reference().map_or(Target::None, Target::Case),
         "security" => Target::Security,
@@ -359,6 +371,7 @@ pub fn action_label(target: &Target) -> &'static str {
         Target::Challenges => "See your challenges",
         Target::Seating => "Review in the lobby",
         Target::Activity => "See your activity",
+        Target::Community => "Open Community",
         Target::None => "",
     }
 }
@@ -445,6 +458,14 @@ pub fn describe(item: &Notification) -> String {
             Some(recap) => format!("The recap you saved. {}", recap.sentence()),
             None => "A recap of your recent activity.".to_string(),
         },
+        // Community. Hints only: nothing is joined, accepted or paid by
+        // reading or opening one, and the item does not say how things
+        // stand now.
+        "group_invite" => format!("{} invited you to a friend group. You can accept or decline it on the Community page; nothing happens until you do.", who),
+        "poker_night" => format!("{} scheduled a poker night in one of your friend groups. No seat is held and no chips are taken until you sit down.", who),
+        "poker_night_changed" => format!("{} changed a poker night in one of your friend groups: it was moved or cancelled. Check the Community page for how it stands now.", who),
+        "club_challenge" => format!("{} proposed a challenge between clubs, or a proposed challenge was declined or withdrawn. The Community page shows how it stands now.", who),
+        "club_competition" => format!("{} set up, confirmed or cancelled a club competition. The Community page shows how it stands now.", who),
         "tournament" => "A tournament you entered starts soon.".to_string(),
         "tournament_result" => {
             let place = item.detail.get("place").and_then(Value::as_i64).filter(|place| *place > 0);
@@ -549,6 +570,9 @@ impl Preferences {
     pub fn allows(&self, kind: &str) -> bool {
         match kind {
             kind if is_social(kind) => self.in_app.social,
+            "group_invite" => self.in_app.social,
+            "poker_night" | "poker_night_changed" => self.in_app.tables,
+            "club_challenge" | "club_competition" => self.in_app.tournaments,
             "club_invite" | "club_request" | "club_joined" => self.in_app.social,
             "club_announcement" => self.in_app.announcements,
             "club_seat" => self.in_app.tables,
@@ -1630,6 +1654,35 @@ pub async fn mark_all_read() -> Result<(), PokerError> {
 mod recap_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn community_items_point_at_the_community_page_and_promise_nothing() {
+        let make = |kind: &str| Notification::from_value(&json!({"id": 6, "kind": kind, "actorId": "p1", "username": "pt_host", "ref": "5b0c9c1e-1111-4222-8333-444455556666", "detail": null, "createdAt": 1, "readAt": null})).expect("item");
+        let mut seen = std::collections::HashSet::new();
+        for kind in ["group_invite", "poker_night", "poker_night_changed", "club_challenge", "club_competition"] {
+            let item = make(kind);
+            assert_eq!(target(&item), Target::Community, "{}", kind);
+            assert!(!is_club(kind), "{} is not about a club page", kind);
+            let text = describe(&item);
+            assert!(text.starts_with("pt_host "), "{}", text);
+            assert!(!text.contains('$') && !text.contains("5b0c9c1e"), "{}", text);
+            assert!(seen.insert(text));
+        }
+        assert_eq!(action_label(&Target::Community), "Open Community");
+        // A moved or cancelled night is not told apart by the item.
+        assert!(describe(&make("poker_night_changed")).contains("moved or cancelled"));
+        assert!(is_club("club_invite"));
+        let all = Preferences::default();
+        let mut off = all.clone();
+        off.in_app.social = false;
+        assert!(!off.allows("group_invite") && off.allows("poker_night") && off.allows("club_challenge"));
+        let mut off = all.clone();
+        off.in_app.tables = false;
+        assert!(!off.allows("poker_night") && !off.allows("poker_night_changed") && off.allows("group_invite"));
+        let mut off = all.clone();
+        off.in_app.tournaments = false;
+        assert!(!off.allows("club_challenge") && !off.allows("club_competition") && off.allows("poker_night"));
+    }
 
     #[test]
     fn an_activity_recap_is_described_from_its_detail() {

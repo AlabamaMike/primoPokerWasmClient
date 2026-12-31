@@ -117,6 +117,7 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Notifications
                     | AppRoute::Clubs
                     | AppRoute::Club { .. }
+                    | AppRoute::Community
                     | AppRoute::Progress
                     | AppRoute::Challenges
                     | AppRoute::Statistics
@@ -125,6 +126,8 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Feedback
                     | AppRoute::Activity
                     | AppRoute::Rankings
+                    | AppRoute::Invite
+                    | AppRoute::Store
                     | AppRoute::SupportCase { .. }
             )
         })
@@ -175,6 +178,9 @@ fn return_after_sign_in() -> Html {
 
 #[function_component(App)]
 pub fn app() -> Html {
+    // Before the router reads the address: referral and offer codes are
+    // taken out of it and the address bar is cleared of them at once.
+    use_memo((), |_| crate::services::referral_service::capture_arrival());
     html! {
         <BrowserRouter>
             <Shell />
@@ -197,6 +203,9 @@ fn shell() -> Html {
         use_effect_with((), move |_| {
             let window = web_sys::window().expect("window");
             let session = EventListener::new(&window, api::SESSION_EVENT, move |_| {
+                // The saved deal receipts belong to one account: emptied
+                // the moment another signs in or this one signs out.
+                crate::components::game::receipts::account_changed();
                 user.set(current_user());
             });
             let network = EventListener::new(&window, api::NETWORK_EVENT, move |_| {
@@ -326,6 +335,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Notifications
             | AppRoute::Clubs
             | AppRoute::Club { .. }
+            | AppRoute::Community
             | AppRoute::Progress
             | AppRoute::Challenges
             | AppRoute::Statistics
@@ -334,11 +344,21 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Feedback
             | AppRoute::Activity
             | AppRoute::Rankings
+            | AppRoute::Invite
+            | AppRoute::Store
             | AppRoute::SupportCase { .. }
     );
     if needs_session && !signed_in {
         remember_return_path();
         return html! { <Redirect<AppRoute> to={AppRoute::Login} /> };
+    }
+    // A new visitor who arrived with a referral or offer link goes to the
+    // registration form once, where the codes are shown for review.
+    if !signed_in && route == AppRoute::Home && crate::services::referral_service::arrival_redirect() {
+        return html! { <Redirect<AppRoute> to={AppRoute::Register} /> };
+    }
+    if route == AppRoute::Register {
+        crate::services::referral_service::arrival_shown();
     }
     if signed_in && matches!(route, AppRoute::Login | AppRoute::Register) {
         return html! { <ReturnAfterSignIn /> };
@@ -361,6 +381,7 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Notifications => html! { <crate::components::notifications::NotificationsPage /> },
         AppRoute::Clubs => html! { <crate::components::clubs::ClubsPage /> },
         AppRoute::Club { id } => html! { <crate::components::clubs::ClubPage {id} /> },
+        AppRoute::Community => html! { <crate::components::community::CommunityPage /> },
         AppRoute::Progress => html! { <crate::components::progression::ProgressPage /> },
         AppRoute::Challenges => html! { <crate::components::challenges::ChallengesPage /> },
         AppRoute::Statistics => html! { <crate::components::statistics::StatisticsPage /> },
@@ -369,6 +390,8 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Feedback => html! { <crate::components::support::FeedbackPage /> },
         AppRoute::Activity => html! { <crate::components::activity::ActivityPage /> },
         AppRoute::Rankings => html! { <crate::components::rankings::RankingsPage /> },
+        AppRoute::Invite => html! { <crate::components::referrals::InvitePage /> },
+        AppRoute::Store => html! { <crate::components::store::StorePage /> },
         AppRoute::SupportCase { id } => html! { <crate::components::support::SupportCasePage {id} /> },
         AppRoute::Appeal => html! { <crate::components::support::AppealPage /> },
         AppRoute::ForgotPassword => html! { <crate::components::support::ForgotPasswordPage /> },

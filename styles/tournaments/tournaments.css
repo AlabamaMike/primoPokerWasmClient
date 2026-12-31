@@ -601,3 +601,35 @@
     color: var(--lb-muted);
     max-width: 38rem;
 }
+
+/* ---------- ticket entry (public 100-chip tournaments) and club teams ---------- */
+
+.tournaments-page .tournament-ticket-entry {
+    margin-top: 0.9rem;
+    padding-top: 0.8rem;
+    border-top: 1px solid var(--lb-border);
+}
+
+.tournaments-page .tournament-ticket-confirm {
+    border-color: rgba(252, 211, 77, 0.55);
+}
+
+.tournaments-page .tournament-team-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-variant-numeric: tabular-nums;
+}
+
+.tournaments-page .tournament-team-table th,
+.tournaments-page .tournament-team-table td {
+    text-align: left;
+    padding: 0.35rem 0.6rem 0.35rem 0;
+    border-bottom: 1px solid var(--lb-border);
+    overflow-wrap: anywhere;
+}
+
+.tournaments-page .tournament-team-table thead th {
+    color: var(--lb-muted);
+    font-size: 0.8rem;
+    font-weight: 600;
+}

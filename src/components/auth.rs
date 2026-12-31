@@ -11,7 +11,7 @@ use web_sys::{HtmlElement, HtmlInputElement};
 use yew::prelude::*;
 use yew_router::prelude::*;
 
-use crate::services::{api, auth_service};
+use crate::services::{api, auth_service, referral_service};
 use crate::types::{AppRoute, PokerError};
 use crate::utils::validation;
 
@@ -237,6 +237,13 @@ fn register_failure(error: &PokerError) -> (&'static str, String) {
     };
     // The launch controls: each code has one sentence, and the status is
     // read again because this page's idea of it was out of date.
+    if api::error_code(error).as_deref() == Some("ATTRIBUTION_INVALID") {
+        // The server does not say which of the two codes it is about.
+        return (
+            "reg-codes",
+            "The referral or offer code was not accepted, and no account was created. A code may be mistyped, the offer may have ended or run out, or the referral code may be your own. Correct the codes, or remove them to register without them.".to_string(),
+        );
+    }
     if let Some(code) = api::error_code(error) {
         // "This invitation cannot be used" stops a registration only in
         // invitation mode. In open mode the server ignores a code it cannot
@@ -475,10 +482,30 @@ struct RegisterForm {
     invite: String,
     /// True in invitation mode: the code is required.
     invite_required: bool,
+    /// The referral code (who invited this player) as it arrived or was
+    /// typed. Kept in memory only, for this signup only.
+    referral: String,
+    /// The offer (campaign) code, likewise.
+    campaign: String,
 }
 
-const REGISTER_FIELDS: [&str; 6] = [
+impl RegisterForm {
+    /// A new form, with the codes this visitor arrived with for review.
+    fn arriving() -> Self {
+        let arrival = referral_service::arrival();
+        RegisterForm { referral: arrival.referral.unwrap_or_default(), campaign: arrival.campaign.unwrap_or_default(), ..Default::default() }
+    }
+
+    fn attribution(&self) -> referral_service::Attribution {
+        let filled = |text: &str| Some(text.trim().to_string()).filter(|text| !text.is_empty());
+        referral_service::Attribution { referral: filled(&self.referral), campaign: filled(&self.campaign) }
+    }
+}
+
+const REGISTER_FIELDS: [&str; 8] = [
     "reg-invite",
+    "reg-referral",
+    "reg-campaign",
     "reg-username",
     "reg-email",
     "reg-display-name",
@@ -499,6 +526,14 @@ impl RegisterForm {
                 Ok(_) => Ok(()),
                 Err(problem) => Err(problem),
             },
+            "reg-referral" if self.referral.trim().is_empty() => Ok(()),
+            "reg-referral" => referral_service::clean_referral(&self.referral).map(|_| ()).ok_or_else(|| {
+                "A referral code has exactly 20 characters: digits and the letters a to f. Correct it, or remove it to register without it.".to_string()
+            }),
+            "reg-campaign" if self.campaign.trim().is_empty() => Ok(()),
+            "reg-campaign" => referral_service::clean_campaign(&self.campaign).map(|_| ()).ok_or_else(|| {
+                "An offer code has 4 to 24 characters: letters, digits, _ and -, starting with a letter or digit. Correct it, or remove it to register without it.".to_string()
+            }),
             "reg-confirm-password" => {
                 if self.confirm.is_empty() {
                     Err("Enter your password again".to_string())
@@ -528,10 +563,30 @@ pub fn register_page() -> Html {
     let mode = crate::services::status_service::registration();
     let invite_required = mode == Some(crate::services::status_service::Registration::Invite);
     let closed = mode == Some(crate::services::status_service::Registration::Closed);
-    let form = use_state(RegisterForm::default);
+    let form = use_state(RegisterForm::arriving);
     let errors = use_state(HashMap::<&'static str, String>::new);
     let loading = use_state(|| false);
     let focus = use_focus_request();
+    // The referral and offer codes are shown when the visitor arrived with
+    // one, or asks for the fields.
+    let codes_open = use_state(|| !referral_service::arrival().is_empty());
+    let remove_codes = {
+        let (form, errors) = (form.clone(), errors.clone());
+        Callback::from(move |_: MouseEvent| {
+            // Removal is final for this signup: the in-memory copy goes too.
+            referral_service::clear_arrival();
+            form.set(RegisterForm { referral: String::new(), campaign: String::new(), ..(*form).clone() });
+            let mut remaining = (*errors).clone();
+            for key in ["reg-referral", "reg-campaign", "reg-codes"] {
+                remaining.remove(key);
+            }
+            errors.set(remaining);
+        })
+    };
+    let open_codes = {
+        let codes_open = codes_open.clone();
+        Callback::from(move |_: MouseEvent| codes_open.set(true))
+    };
 
     // Typing clears that field's error; leaving a filled field validates it.
     let edit = |field: &'static str, apply: fn(&mut RegisterForm, String)| {
@@ -540,10 +595,13 @@ pub fn register_page() -> Html {
             let mut next = (*form).clone();
             apply(&mut next, value);
             form.set(next);
-            if errors.contains_key(field) || errors.contains_key("form") {
+            if errors.contains_key(field) || errors.contains_key("form") || errors.contains_key("reg-codes") {
                 let mut remaining = (*errors).clone();
                 remaining.remove(field);
                 remaining.remove("form");
+                if matches!(field, "reg-referral" | "reg-campaign") {
+                    remaining.remove("reg-codes");
+                }
                 errors.set(remaining);
             }
         })
@@ -596,14 +654,24 @@ pub fn register_page() -> Html {
                     &data.display_name,
                     // Checked above; left out entirely when empty.
                     auth_service::invite_code(&data.invite).ok().flatten().as_deref(),
+                    // Each only when present; checked above.
+                    &data.attribution(),
                 )
                 .await;
                 // On success the shell's route guard leaves this page.
-                if let Err(error) = result {
-                    let (field, message) = register_failure(&error);
-                    errors.set(HashMap::from([(field, message)]));
-                    loading.set(false);
-                    request_focus(&focus, if field == "form" { "register-error" } else { field });
+                match result {
+                    // The codes were for this signup only.
+                    Ok(_) => referral_service::clear_arrival(),
+                    Err(error) => {
+                        let (field, message) = register_failure(&error);
+                        errors.set(HashMap::from([(field, message)]));
+                        loading.set(false);
+                        request_focus(&focus, match field {
+                            "form" => "register-error",
+                            "reg-codes" => "reg-codes-error",
+                            field => field,
+                        });
+                    }
                 }
             });
         })
@@ -658,6 +726,59 @@ pub fn register_page() -> Html {
                         required={invite_required}
                         optional={!invite_required}
                     />
+                    if *codes_open {
+                        <fieldset class="auth-codes" id="reg-codes">
+                            <legend>{"Referral and offer codes"}</legend>
+                            <p class="auth-codes-note" id="reg-codes-note">
+                                { if form.attribution().is_empty() {
+                                    "Only if another player or an offer gave you one. Both are optional and can only be added now, while the account is created."
+                                } else {
+                                    "These came with the link you opened. They are sent once, with this registration, and can only be added now. Check them, correct them, or remove them to register without them."
+                                } }
+                            </p>
+                            if let Some(error) = errors.get("reg-codes") {
+                                <p class="error-banner" id="reg-codes-error" role="alert" tabindex="-1">{error}</p>
+                            }
+                            <FormField
+                                id="reg-referral"
+                                label="Referral code"
+                                placeholder="20 characters"
+                                autocomplete="off"
+                                hint={"Says which player invited you. They see a count of sign-ups, never who signed up. On its own it brings no chips.".to_string()}
+                                value={form.referral.clone()}
+                                on_input={edit("reg-referral", |form, value| form.referral = value)}
+                                on_blur={blur("reg-referral", |form| form.referral.trim().is_empty())}
+                                error={errors.get("reg-referral").cloned()}
+                                disabled={*loading}
+                                optional=true
+                            />
+                            <FormField
+                                id="reg-campaign"
+                                label="Offer code"
+                                placeholder="4 to 24 characters"
+                                autocomplete="off"
+                                hint={"Names a welcome offer of play chips. Signing up does not reserve it: it is paid once, after you verify your email and play the qualifying hands, while the offer still has room.".to_string()}
+                                value={form.campaign.clone()}
+                                on_input={edit("reg-campaign", |form, value| form.campaign = value)}
+                                on_blur={blur("reg-campaign", |form| form.campaign.trim().is_empty())}
+                                error={errors.get("reg-campaign").cloned()}
+                                disabled={*loading}
+                                optional=true
+                            />
+                            if !form.attribution().is_empty() {
+                                <button type="button" class="btn btn-secondary" id="reg-codes-remove" onclick={remove_codes} disabled={*loading}>
+                                    {"Remove these codes"}
+                                </button>
+                            }
+                            if invite_required {
+                                <p class="auth-codes-note" id="reg-codes-invite">{"These codes do not replace the invitation code above: registration still needs it."}</p>
+                            }
+                        </fieldset>
+                    } else {
+                        <p class="auth-codes-open">
+                            <button type="button" class="auth-link-button" id="reg-codes-open" onclick={open_codes}>{"I have a referral or offer code"}</button>
+                        </p>
+                    }
                     <FormField
                         id="reg-username"
                         label="Username"

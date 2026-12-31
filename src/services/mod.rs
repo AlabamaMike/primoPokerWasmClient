@@ -2,9 +2,12 @@
 pub mod api;
 pub mod auth_service;
 pub mod challenge_service;
+pub mod economy_service;
 pub mod engagement_service;
 pub mod ranking_service;
+pub mod referral_service;
 pub mod club_service;
+pub mod community_service;
 pub mod league_service;
 pub mod matchmaking_service;
 pub mod history_service;
