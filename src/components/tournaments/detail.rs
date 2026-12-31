@@ -7,6 +7,7 @@ use crate::components::lobby::lobby_data::{
     note_rate_limit, polls_paused, rate_limit_pause_text, rate_limit_wait_ms, SupportQuery,
 };
 use crate::services::auth_service;
+use crate::services::economy_service::{self as economy, EntryTickets};
 use crate::services::tournament_service::{
     self as tournaments, display_name, error_text, EmailPreferences, Tournament, TournamentStatus,
     UNSTARTED_EXPIRY_MINUTES,
@@ -26,6 +27,9 @@ pub struct TournamentPageProps {
 #[derive(Clone, PartialEq)]
 pub enum Action {
     Register,
+    /// Enter with this ticket (an item id of the player's inventory)
+    /// instead of chips. Only ever sent by the player's own confirmation.
+    RegisterWithTicket(String),
     Unregister,
     JoinWaitlist,
     Start,
@@ -76,6 +80,12 @@ pub enum Msg {
     SetConsent(bool),
     ConfirmCancel(bool),
     ConfirmRemove(Option<String>),
+    /// The player's tournament tickets (or why they could not be read).
+    Tickets(Result<EntryTickets, String>),
+    /// Show or hide the "use a ticket?" question.
+    ConfirmTicket(bool),
+    /// `(club id, club name)` of a community competition's clubs.
+    Teams(Vec<(String, String)>),
 }
 
 pub struct TournamentPage {
@@ -106,6 +116,16 @@ pub struct TournamentPage {
     waitlist_consent: bool,
     confirm_cancel: bool,
     confirm_remove: Option<String>,
+    /// The player's tickets, read for a public 100-chip tournament.
+    tickets: Option<EntryTickets>,
+    tickets_asked: bool,
+    confirm_ticket: bool,
+    /// This page registered the player with a ticket.
+    ticket_entry: bool,
+    /// Club names of a community competition, once read.
+    teams: Vec<(String, String)>,
+    teams_asked: bool,
+    teams_tries: u8,
     now: f64,
     _poll: Interval,
     _clock: Interval,
@@ -122,7 +142,13 @@ fn friendly(action: &Action, message: String) -> (String, bool) {
     if crate::services::status_service::CODES.iter().any(|code| crate::services::status_service::explain(code) == Some(message.as_str())) {
         return (message, true);
     }
+    if tournaments::is_entry_text(&message) {
+        return (message, true);
+    }
     let text = match (action, message.as_str()) {
+        (Action::RegisterWithTicket(_), "Already seated") => "You are already registered for this tournament. The ticket was not used.",
+        (Action::RegisterWithTicket(_), "Seat unavailable") => "No place is available: the field is full, or registration is paused or closed. The ticket was not used.",
+        (Action::RegisterWithTicket(_), "Registration closed") => "Registration is paused or closed. The ticket was not used and no chips were taken.",
         (Action::Register, "Already seated") => "You are already registered for this tournament.",
         (Action::JoinWaitlist, "Already seated") => "You are already registered or on the waiting list.",
         (Action::Register, "Seat unavailable") => {
@@ -198,6 +224,19 @@ impl TournamentPage {
         });
     }
 
+    /// Read the player's tournament tickets; `force` after anything that
+    /// may have held or released one.
+    fn read_tickets(&self, ctx: &Context<Self>, force: bool) {
+        let link = ctx.link().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            link.send_message(Msg::Tickets(economy::entry_tickets(force).await));
+        });
+    }
+
+    fn team_name(&self, club_id: &str) -> String {
+        self.teams.iter().find(|(id, _)| id == club_id).map(|(_, name)| name.clone()).unwrap_or_else(|| "Club".to_string())
+    }
+
     fn name(&self, player_id: &str) -> String {
         display_name(player_id)
     }
@@ -239,6 +278,13 @@ impl Component for TournamentPage {
             waitlist_consent: false,
             confirm_cancel: false,
             confirm_remove: None,
+            tickets: None,
+            tickets_asked: false,
+            confirm_ticket: false,
+            ticket_entry: false,
+            teams: Vec::new(),
+            teams_asked: false,
+            teams_tries: 0,
             now: now_ms(),
             _poll: poll,
             _clock: clock,
@@ -327,6 +373,30 @@ impl Component for TournamentPage {
                                     }
                                 });
                             }
+                        }
+                        // A public 100-chip event: read the player's tickets once.
+                        if tournament.takes_ticket() && tournament.status == TournamentStatus::Registering && !self.tickets_asked && self.user.is_some() {
+                            self.tickets_asked = true;
+                            self.read_tickets(ctx, false);
+                        }
+                        // A community competition: the clubs' names, once.
+                        if let (Some(game), false) = (tournament.community_id.clone(), self.teams_asked) {
+                            self.teams_asked = true;
+                            let link = ctx.link().clone();
+                            wasm_bindgen_futures::spawn_local(async move {
+                                if let Ok(game) = crate::services::community_service::game(&game).await {
+                                    let mut teams = Vec::new();
+                                    for (id, name) in [(game.home, game.home_name), (game.away, game.away_name)] {
+                                        if let (Some(id), Some(name)) = (id, name) {
+                                            teams.push((id, name));
+                                        }
+                                    }
+                                    link.send_message(Msg::Teams(teams));
+                                } else {
+                                    // Not read: the next refresh asks again.
+                                    link.send_message(Msg::Teams(Vec::new()));
+                                }
+                            });
                         }
                         let before = self.tournament.as_ref().map(|t| t.status);
                         // Prizes are paid (or entries refunded) when it ends,
@@ -424,11 +494,13 @@ impl Component for TournamentPage {
                 self.action_note = None;
                 self.confirm_cancel = false;
                 self.confirm_remove = None;
+                self.confirm_ticket = false;
                 let id = ctx.props().id.clone();
                 let link = ctx.link().clone();
                 wasm_bindgen_futures::spawn_local(async move {
                     let result = match &action {
                         Action::Register => tournaments::register(&id).await,
+                        Action::RegisterWithTicket(ticket) => tournaments::register_with_ticket(&id, ticket).await,
                         Action::Unregister => tournaments::unregister(&id).await,
                         Action::JoinWaitlist => tournaments::join_waitlist(&id).await,
                         Action::Start => tournaments::start(&id).await,
@@ -437,7 +509,15 @@ impl Component for TournamentPage {
                         Action::Remove(player_id) => tournaments::remove_player(&id, player_id).await,
                         Action::Cancel => tournaments::cancel(&id).await,
                     };
-                    link.send_message(Msg::Done(action, result.map(|_| ()).map_err(tournaments::action_error_text)));
+                    let result = result.map(|_| ()).map_err(|error| {
+                        // A ticket entry that got no answer is not known to have failed.
+                        if matches!(action, Action::RegisterWithTicket(_)) && crate::services::community_service::unanswered(&error) {
+                            tournaments::TICKET_UNCLEAR_TEXT.to_string()
+                        } else {
+                            tournaments::action_error_text(error)
+                        }
+                    });
+                    link.send_message(Msg::Done(action, result));
                 });
                 true
             }
@@ -448,6 +528,10 @@ impl Component for TournamentPage {
                         let buy_in = self.tournament.as_ref().map(|t| t.buy_in).unwrap_or(0);
                         self.action_note = Some(match &action {
                             Action::Register => format!("You are registered. {} were reserved from your bankroll.", chips_text(buy_in)),
+                            Action::RegisterWithTicket(_) => "You are registered with a ticket. Your available chips were not touched; the ticket is held until the tournament ends or you withdraw.".to_string(),
+                            Action::Unregister if self.ticket_entry || self.tournament.as_ref().is_some_and(|t| t.takes_ticket()) && self.tickets.as_ref().is_some_and(|tickets| tickets.tickets.iter().any(|ticket| ticket.held)) => {
+                                "You have withdrawn. Reserved chips are back in your bankroll, and a ticket used for this entry is back in your inventory with its original expiry.".to_string()
+                            }
                             Action::Unregister => "You have withdrawn. Any reserved chips are back in your bankroll.".to_string(),
                             Action::JoinWaitlist => "You are on the waiting list.".to_string(),
                             Action::Start => "The tournament has started.".to_string(),
@@ -464,11 +548,26 @@ impl Component for TournamentPage {
                             Action::Cancel => "The tournament was cancelled and every entry refunded.".to_string(),
                         });
                         self.waitlist_consent = false;
+                        match &action {
+                            Action::RegisterWithTicket(_) => self.ticket_entry = true,
+                            Action::Unregister | Action::Cancel => self.ticket_entry = false,
+                            _ => {}
+                        }
                         if action.moves_chips() {
                             self.refresh_bankroll(ctx, true);
                         }
+                        // The inventory changed, or may have: a ticket was held or released.
+                        if self.tickets_asked && matches!(action, Action::RegisterWithTicket(_) | Action::Unregister | Action::Register) {
+                            self.read_tickets(ctx, true);
+                        }
                     }
                     Err(error) => {
+                        // Never chips instead, never the same ticket again by
+                        // itself: read what the server now holds and stop.
+                        if matches!(action, Action::RegisterWithTicket(_)) {
+                            self.read_tickets(ctx, true);
+                            self.refresh_bankroll(ctx, true);
+                        }
                         let limited = rate_limit_wait_ms(&error).is_some();
                         let (text, known) = friendly(&action, error);
                         self.action_error = Some((action.by_creator(), text, !known && !limited));
@@ -477,6 +576,27 @@ impl Component for TournamentPage {
                 // Either way the event may have changed under us.
                 self.loading = false;
                 self.load(ctx);
+                true
+            }
+            Msg::Tickets(result) => {
+                match result {
+                    Ok(tickets) => self.tickets = Some(tickets),
+                    // Without a readable inventory no ticket is offered.
+                    Err(_) => self.tickets = None,
+                }
+                true
+            }
+            Msg::ConfirmTicket(on) => {
+                self.confirm_ticket = on;
+                true
+            }
+            Msg::Teams(teams) => {
+                if teams.is_empty() {
+                    self.teams_tries += 1;
+                    self.teams_asked = self.teams_tries >= 5;
+                    return false;
+                }
+                self.teams = teams;
                 true
             }
             Msg::SetConsent(on) => {
@@ -530,6 +650,9 @@ impl Component for TournamentPage {
         let back = match &t.club_id {
             Some(club_id) => html! {
                 <Link<AppRoute> to={AppRoute::Club { id: club_id.clone() }} classes="tournament-back club-back">{"‹ Back to the club"}</Link<AppRoute>>
+            },
+            None if t.community_id.is_some() => html! {
+                <Link<AppRoute> to={AppRoute::Community} classes="tournament-back club-back">{"‹ Back to Community"}</Link<AppRoute>>
             },
             None => back,
         };
@@ -713,7 +836,7 @@ impl Component for TournamentPage {
                                 if short { {format!(" That is {} short of the buy-in.", chips_text(t.buy_in - bankroll.unwrap_or(0)))} }
                             </p>
                             <div class="tournament-actions">
-                                if let Some(reason) = entry_blocked {
+                                if let Some(reason) = entry_blocked.clone() {
                                     <p class="lobby-hint warning launch-blocked" role="status">{reason}</p>
                                 }
                                 <button type="button" class="lobby-btn primary tournament-register" disabled={busy || short || entry_blocked.is_some()} onclick={act(Action::Register)}>
@@ -722,6 +845,7 @@ impl Component for TournamentPage {
                                       else { format!("Register for {} chips", chips(t.buy_in)) } }
                                 </button>
                             </div>
+                            { self.ticket_entry_view(ctx, t, busy, entry_blocked.is_some()) }
                         </>
                     }
                 };
@@ -1011,6 +1135,17 @@ impl Component for TournamentPage {
                     </div>
                 </header>
 
+                if t.community_id.is_some() {
+                    <p class="tournament-club-label tournament-community-label" role="note">
+                        <span class="tournament-badge club">{"Club competition"}</span>
+                        { if t.standings.len() > 1 {
+                            " Only members of the two clubs can see, register for or watch this tournament; each club has half the places. Entry is with chips only. "
+                        } else {
+                            " Only members of the club can see, register for or watch this tournament. Entry is with chips only. "
+                        } }
+                        <Link<AppRoute> to={AppRoute::Community} classes="tournament-club-link">{"Open Community"}</Link<AppRoute>>
+                    </p>
+                }
                 if let Some(club_id) = &t.club_id {
                     <p class="tournament-club-label" role="note">
                         <span class="tournament-badge club">{"Club event"}</span>
@@ -1044,6 +1179,20 @@ impl Component for TournamentPage {
                     <div class="tournament-main">
                         {state_panel}
 
+                        if !t.standings.is_empty() {
+                            <section class="tournament-panel tournament-teams" aria-label="Clubs">
+                                <h3>{ if t.status == TournamentStatus::Completed { "Club result" } else { "Clubs" } }</h3>
+                                <table class="tournament-team-table">
+                                    <thead><tr><th scope="col">{"Club"}</th><th scope="col">{"Players"}</th><th scope="col">{"Points"}</th><th scope="col">{"Prizes (chips)"}</th></tr></thead>
+                                    <tbody>
+                                        { for t.standings.iter().map(|row| html! {
+                                            <tr><th scope="row">{self.team_name(&row.club_id)}</th><td>{row.entrants}</td><td>{row.points}</td><td>{chips(row.prizes)}</td></tr>
+                                        }) }
+                                    </tbody>
+                                </table>
+                                <p class="lobby-hint">{"A club's points are the sum of its players' finishing places (first place earns the most) and are counted when the tournament ends. Points have no chip value; prizes go to the players who won them."}</p>
+                            </section>
+                        }
                         <section class="tournament-panel" aria-label={format!("Entrants ({} of {})", t.registered, t.max_players)}>
                             <h3>{format!("Entrants ({}/{})", t.registered, t.max_players)}</h3>
                             if t.entrants.is_empty() {
@@ -1060,6 +1209,9 @@ impl Component for TournamentPage {
                                                     {self.name(id)}
                                                     if *id == my_id { <span class="player-row-you">{" (you)"}</span> }
                                                 </span>
+                                                if let Some(team) = t.team_of(id) {
+                                                    <span class="tournament-entrant-table tournament-entrant-team">{self.team_name(team)}</span>
+                                                }
                                                 if *id == t.creator_id { <span class="tournament-badge host">{"Organiser"}</span> }
                                                 if out { <span class="tournament-badge cancelled">{"Out"}</span> }
                                                 if t.status.in_play() && !out {
@@ -1149,6 +1301,65 @@ impl Component for TournamentPage {
                         </section>
                     </div>
                 </div>
+            </div>
+        }
+    }
+}
+
+impl TournamentPage {
+    /// "Use a ticket": offered only for a public 100-chip tournament, only
+    /// while ticket entry is on, and only when the player holds a ticket no
+    /// other entry is using. It is a separate, explicit choice with its own
+    /// confirmation; the chips button never uses a ticket and a refused
+    /// ticket never becomes a chip entry.
+    fn ticket_entry_view(&self, ctx: &Context<Self>, t: &Tournament, busy: bool, blocked: bool) -> Html {
+        let link = ctx.link();
+        if !t.takes_ticket() {
+            return html! {};
+        }
+        let Some(tickets) = &self.tickets else {
+            return html! {};
+        };
+        let held = tickets.tickets.iter().filter(|ticket| ticket.held).count();
+        // The ticket that ends first is used first.
+        let mut free: Vec<_> = tickets.free().collect();
+        free.sort_by(|a, b| a.expires.unwrap_or(f64::MAX).partial_cmp(&b.expires.unwrap_or(f64::MAX)).unwrap_or(std::cmp::Ordering::Equal));
+        let Some(next) = free.first() else {
+            return if held > 0 {
+                html! { <p class="lobby-hint tournament-ticket-none">{"Your tournament ticket is in use for another entry, so it cannot be used here."}</p> }
+            } else {
+                html! {}
+            };
+        };
+        if !tickets.enabled {
+            return html! { <p class="lobby-hint warning tournament-ticket-paused" role="status">{format!("You hold a tournament ticket. {}", economy::STORE_PAUSED_TEXT)}</p> };
+        }
+        let count = free.len();
+        let expiry = next.expires.map(|at| format!(" It is valid until {}.", local_time(at))).unwrap_or_default();
+        let using = matches!(self.busy, Some(Action::RegisterWithTicket(_)));
+        let ticket = next.id.clone();
+        html! {
+            <div class="tournament-ticket-entry">
+                <p class="tournament-state-line">
+                    { if count == 1 { "You hold 1 tournament ticket.".to_string() } else { format!("You hold {} tournament tickets.", count) } }
+                    {" A ticket covers this 100-chip buy-in instead of your chips."}{expiry}
+                </p>
+                if self.confirm_ticket {
+                    <div class="tournament-confirm tournament-ticket-confirm" role="group" aria-label="Use a ticket">
+                        <span>{"Use 1 ticket for this entry? Your available chips are not touched. If you withdraw before the start, or the tournament is cancelled, the ticket comes back with the same expiry."}</span>
+                        <span class="tournament-actions">
+                            <button type="button" class="lobby-btn primary tournament-ticket-go" disabled={busy || blocked}
+                                onclick={link.callback(move |_: MouseEvent| Msg::Do(Action::RegisterWithTicket(ticket.clone())))}>{"Use 1 ticket"}</button>
+                            <button type="button" class="lobby-btn ghost" disabled={busy} onclick={link.callback(|_: MouseEvent| Msg::ConfirmTicket(false))}>{"Keep my ticket"}</button>
+                        </span>
+                    </div>
+                } else {
+                    <div class="tournament-actions">
+                        <button type="button" class="lobby-btn secondary tournament-ticket-use" disabled={busy || blocked} onclick={link.callback(|_: MouseEvent| Msg::ConfirmTicket(true))}>
+                            { if using { "Registering with a ticket…" } else { "Use a ticket instead" } }
+                        </button>
+                    </div>
+                }
             </div>
         }
     }

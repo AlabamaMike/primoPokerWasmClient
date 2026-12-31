@@ -1,0 +1,386 @@
+/* /invite (referrals and offers) and /store (reward points). Builds on the
+   support and progression page styles. Points are never drawn like chips:
+   no chip mark, no currency sign. */
+.rf-intro,
+.rs-intro {
+    margin: 0 0 1.25rem;
+    color: #cbd5e1;
+    overflow-wrap: anywhere;
+}
+
+.rf-loading,
+.rs-loading,
+.rs-muted {
+    color: #cbd5e1;
+}
+
+.rf-card a,
+.rs-card a {
+    color: var(--accent-gold, #fbbf24);
+    text-decoration: underline;
+}
+
+.rf-totals,
+.rf-facts,
+.rs-facts {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+    gap: 0.6rem 1.2rem;
+    margin: 0.4rem 0 0.6rem;
+}
+
+.rf-totals dt,
+.rf-facts dt,
+.rs-facts dt {
+    color: #94a3b8;
+    font-size: 0.82rem;
+}
+
+.rf-totals dd,
+.rf-facts dd,
+.rs-facts dd {
+    margin: 0.1rem 0 0;
+    color: #f1f5f9;
+    overflow-wrap: anywhere;
+}
+
+.rf-totals dd {
+    font-size: 1.35rem;
+    font-weight: 700;
+}
+
+.rf-mono,
+.rs-mono {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.85em;
+    overflow-wrap: anywhere;
+}
+
+.rf-share {
+    margin: 0.7rem 0 0;
+}
+
+.rf-share-label {
+    display: block;
+    margin-bottom: 0.3rem;
+    color: #e2e8f0;
+    font-size: 0.9rem;
+    font-weight: 600;
+}
+
+.rf-share-row {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.5rem;
+}
+
+.rf-share-link {
+    flex: 1 1 16rem;
+    min-width: 0;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 0.85rem;
+}
+
+.rf-copy,
+.rf-actions .btn,
+.rs-actions .btn,
+.rs-redeem,
+.rs-refund,
+.rs-collect {
+    min-height: 44px;
+}
+
+.rf-copied {
+    margin: 0.35rem 0 0;
+    color: #6ee7b7;
+    font-size: 0.88rem;
+}
+
+.rf-offer-list,
+.rs-offer-list,
+.rs-item-list,
+.rs-earn-list {
+    list-style: none;
+    margin: 0.6rem 0 0;
+    padding: 0;
+    display: grid;
+    gap: 0.8rem;
+}
+
+.rf-offer,
+.rs-offer,
+.rs-item {
+    padding: 0.85rem 1rem;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 12px;
+    background: rgba(255, 255, 255, 0.03);
+    min-width: 0;
+}
+
+.rf-offer-title,
+.rs-offer-name,
+.rs-item-name {
+    margin: 0 0 0.3rem;
+    font-size: 1.05rem;
+    color: #f8fafc;
+    overflow-wrap: anywhere;
+}
+
+.rf-offer-code,
+.rs-count {
+    color: #94a3b8;
+    font-weight: 400;
+    font-size: 0.9rem;
+}
+
+.rf-actions,
+.rs-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.6rem;
+    margin-top: 0.8rem;
+}
+
+.rf-refused,
+.rs-result.refused {
+    margin: 0.8rem 0 0;
+    padding: 0.6rem 0.8rem;
+    border: 1px solid rgba(248, 113, 113, 0.5);
+    border-radius: 10px;
+    background: rgba(127, 29, 29, 0.25);
+    color: #fecaca;
+    overflow-wrap: anywhere;
+}
+
+.rs-result {
+    margin: 0.8rem 0 0;
+    color: #6ee7b7;
+    overflow-wrap: anywhere;
+}
+
+.rs-page > .rs-result {
+    margin: 0 0 1.25rem;
+}
+
+.rf-receipt {
+    padding: 0.8rem 1rem;
+    border-radius: 12px;
+    border: 1px solid rgba(110, 231, 183, 0.45);
+    background: rgba(6, 78, 59, 0.3);
+}
+
+.rf-receipt.pending,
+.rs-pending,
+.rs-paused {
+    border: 1px solid rgba(246, 210, 122, 0.5);
+    background: rgba(246, 210, 122, 0.08);
+}
+
+.rs-paused {
+    margin: 0.4rem 0 0.8rem;
+    padding: 0.6rem 0.8rem;
+    border-radius: 10px;
+    color: #f1f5f9;
+}
+
+.rf-receipt-head,
+.rs-receipt-head {
+    margin: 0 0 0.4rem;
+    font-weight: 700;
+    color: #f8fafc;
+}
+
+.rs-receipt {
+    border-color: rgba(110, 231, 183, 0.45);
+    background: rgba(6, 78, 59, 0.3);
+}
+
+.rf-steps {
+    margin: 0.4rem 0 0;
+    padding-left: 1.3rem;
+    color: #e2e8f0;
+    line-height: 1.5;
+}
+
+.rf-steps li + li {
+    margin-top: 0.35rem;
+}
+
+/* --- /store --- */
+.rs-points {
+    margin: 0.2rem 0 0;
+    font-size: 2rem;
+    font-weight: 800;
+    color: #c4b5fd;
+    line-height: 1.2;
+}
+
+.rs-offer-main {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.8rem;
+}
+
+.rs-offer-text {
+    flex: 1 1 12rem;
+    min-width: 0;
+}
+
+.rs-offer-gives {
+    margin: 0;
+    color: #cbd5e1;
+    font-size: 0.92rem;
+}
+
+.rs-price {
+    margin: 0;
+    padding: 0.25rem 0.7rem;
+    border-radius: 999px;
+    border: 1px solid rgba(196, 181, 253, 0.55);
+    color: #ddd6fe;
+    font-weight: 700;
+    white-space: nowrap;
+}
+
+.rs-preview-avatar {
+    --cz-size: 44px;
+    --cz-ring: 4px;
+    flex: none;
+}
+
+.rs-preview-title,
+.rs-preview-ticket {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    min-width: 52px;
+    min-height: 44px;
+    padding: 0 0.5rem;
+    border-radius: 10px;
+    border: 1px dashed rgba(255, 255, 255, 0.25);
+    font-size: 1rem;
+    flex: none;
+}
+
+.rs-preview-ticket {
+    color: #ddd6fe;
+    font-size: 0.8rem;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+}
+
+.rs-preview-premium {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 0.2rem;
+    flex: none;
+    max-width: 7rem;
+}
+
+.rs-offer-foot {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: flex-end;
+    gap: 0.7rem;
+    margin-top: 0.6rem;
+}
+
+.rs-reason {
+    color: #cbd5e1;
+    font-size: 0.9rem;
+}
+
+.rs-confirm {
+    margin-top: 0.7rem;
+    padding: 0.7rem 0.85rem;
+    border-radius: 10px;
+    border: 1px solid rgba(196, 181, 253, 0.5);
+    background: rgba(76, 29, 149, 0.2);
+}
+
+.rs-question {
+    margin: 0;
+    font-weight: 600;
+    color: #f8fafc;
+    overflow-wrap: anywhere;
+}
+
+.rs-earn-item {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.6rem;
+    padding: 0.55rem 0.8rem;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 10px;
+}
+
+.rs-earn-name {
+    min-width: 0;
+    overflow-wrap: anywhere;
+}
+
+.rs-item .rs-refund {
+    margin-top: 0.6rem;
+}
+
+.rs-table-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+}
+
+.rs-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.92rem;
+}
+
+.rs-table th,
+.rs-table td {
+    padding: 0.45rem 0.6rem;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    text-align: left;
+    vertical-align: top;
+}
+
+.rs-table th {
+    color: #94a3b8;
+    font-weight: 600;
+}
+
+.rs-amount {
+    white-space: nowrap;
+}
+
+/* Membership designs: the same ring and title, with a soft glow. */
+.cz-avatar.cz-framed.cz-premium {
+    box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45), 0 0 10px 1px color-mix(in srgb, var(--cz-a) 55%, transparent);
+}
+
+.cz-title.cz-premium {
+    color: #fde3a7;
+    text-shadow: 0 0 8px rgba(252, 222, 147, 0.45);
+}
+
+@media (max-width: 480px) {
+    .rf-share-row .btn,
+    .rf-actions .btn,
+    .rs-actions .btn {
+        flex: 1 1 100%;
+    }
+
+    .rs-offer-foot {
+        justify-content: flex-start;
+    }
+
+    .rs-table th,
+    .rs-table td {
+        padding: 0.4rem 0.35rem;
+        font-size: 0.85rem;
+    }
+}

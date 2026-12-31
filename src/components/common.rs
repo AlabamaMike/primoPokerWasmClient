@@ -97,6 +97,7 @@ pub fn header(props: &HeaderProps) -> Html {
                             {nav_link(AppRoute::Lobby, "Lobby")}
                             {nav_link(AppRoute::Tournaments, "Tournaments")}
                             {nav_link(AppRoute::Clubs, "Clubs")}
+                            {nav_link(AppRoute::Community, "Community")}
                             {nav_link(AppRoute::Hands, "Hands")}
                             {nav_link(AppRoute::Progress, "Progress")}
                             {nav_link(AppRoute::Rankings, "Rankings")}
@@ -154,6 +155,8 @@ pub fn footer() -> Html {
                 <nav class="footer-links" aria-label="Footer">
                     <Link<AppRoute> to={AppRoute::Rules}>{"Poker rules"}</Link<AppRoute>>
                     <Link<AppRoute> to={AppRoute::Help}>{"Help"}</Link<AppRoute>>
+                    <Link<AppRoute> to={AppRoute::Invite}>{"Invite friends"}</Link<AppRoute>>
+                    <Link<AppRoute> to={AppRoute::Store}>{"Rewards store"}</Link<AppRoute>>
                     <Link<AppRoute> to={AppRoute::Feedback}>{"Feedback"}</Link<AppRoute>>
                 </nav>
                 <p class="footer-note">{"Play-chip poker. No real money is involved."}</p>

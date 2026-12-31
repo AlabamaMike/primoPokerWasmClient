@@ -16,10 +16,12 @@
 @import url('./support.css');
 @import url('./notifications.css');
 @import url('./clubs.css');
+@import url('./community.css');
 @import url('./progression.css');
 @import url('./statistics.css');
 @import url('./cosmetics.css');
 @import url('./activity.css');
+@import url('./rewards.css');
 /* Import visual enhancements last to ensure they override base styles */
 @import url('./visual-enhancements.css');
 /* CSS Reset and Base Styles */
@@ -417,12 +419,14 @@ body {
 
 .footer-links {
     display: flex;
-    gap: 1.25rem;
+    flex-wrap: wrap;
+    gap: 0.4rem 1.25rem;
 }
 
 .footer-links a {
     color: #cbd5e1;
     text-decoration: none;
+    white-space: nowrap;
 }
 
 .footer-links a:hover {
@@ -637,7 +641,7 @@ body {
 /* Small screens */
 /* Laptop widths: the page links and the account pill tighten to share one
    row, and wrap to a second row rather than be cut off. */
-@media (min-width: 721px) and (max-width: 1320px) {
+@media (min-width: 721px) {
     .app-header .navbar {
         padding: 0.65rem 1rem;
         gap: 0.25rem 0.5rem;
@@ -662,7 +666,20 @@ body {
     }
 }
 
-@media (min-width: 1001px) and (max-width: 1100px) {
+/* Ten page links: below a wide laptop they tighten once more and the
+   name in the account pill gets shorter, so the row holds. */
+@media (min-width: 1101px) and (max-width: 1420px) {
+    .app-header .nav-link {
+        padding: 0.5rem 0.36rem;
+        font-size: 0.85rem;
+    }
+
+    .header-user-name {
+        max-width: 8ch;
+    }
+}
+
+@media (min-width: 1101px) and (max-width: 1250px) {
     .app-header .brand-name {
         display: none;
     }
@@ -670,7 +687,7 @@ body {
 
 /* Small tablets: the brand, the bell and the account on the first row,
    the page links on a second. */
-@media (min-width: 721px) and (max-width: 1000px) {
+@media (min-width: 721px) and (max-width: 1100px) {
     .app-header .nav-links {
         display: contents;
     }

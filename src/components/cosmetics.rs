@@ -12,6 +12,7 @@ use gloo_events::EventListener;
 use yew::prelude::*;
 
 use crate::services::challenge_service::{self, Slot, COSMETICS_EVENT};
+use crate::services::economy_service;
 use crate::utils::validation;
 
 /// Render again whenever something that decides how a player looks
@@ -65,6 +66,14 @@ pub struct FramedAvatarProps {
     pub children: Children,
 }
 
+/// How to draw a design: a challenge reward from the catalog, else a
+/// rewards-store design (which the challenge catalog does not list). The
+/// server only reports a design on a player while it is valid, so an
+/// expired or refunded one never reaches this.
+fn design(id: &str) -> Option<challenge_service::Cosmetic> {
+    challenge_service::cosmetic(id).or_else(|| economy_service::store_cosmetic(id))
+}
+
 /// An avatar with the player's frame around it: a ring with a linear
 /// gradient between the frame's two colours, named for screen readers
 /// ("Ember frame"). Without a known frame it is just the avatar.
@@ -73,7 +82,7 @@ pub fn framed_avatar(props: &FramedAvatarProps) -> Html {
     use_cosmetics_watch();
     let failed = use_state(|| None::<String>);
     let frame = worn(Slot::Frame, &props.frame, &props.player_id)
-        .and_then(|id| challenge_service::cosmetic(&id))
+        .and_then(|id| design(&id))
         .filter(|cosmetic| cosmetic.slot == Slot::Frame);
     // `frame_style` is `None` unless both colours are strict #rrggbb.
     let ring = frame.as_ref().and_then(|frame| frame.frame_style().map(|style| (frame, style)));
@@ -107,7 +116,8 @@ pub fn framed_avatar(props: &FramedAvatarProps) -> Html {
 
     match ring {
         Some((frame, style)) => html! {
-            <span class={classes!("cz-avatar", "cz-framed", props.class.clone())} {style} data-frame={frame.id.clone()}>
+            <span class={classes!("cz-avatar", "cz-framed", economy_service::is_premium_style(&frame.id).then_some("cz-premium"), props.class.clone())}
+                {style} data-frame={frame.id.clone()}>
                 <span class="cz-avatar-inner">{inner}</span>
                 <span class="sr-only">{frame.label()}</span>
             </span>
@@ -139,11 +149,12 @@ pub struct TitleTextProps {
 pub fn title_text(props: &TitleTextProps) -> Html {
     use_cosmetics_watch();
     let title = worn(Slot::Title, &props.title, &props.player_id)
-        .and_then(|id| challenge_service::cosmetic(&id))
+        .and_then(|id| design(&id))
         .filter(|cosmetic| cosmetic.slot == Slot::Title);
     match title {
         Some(title) => html! {
-            <span class={classes!("cz-title", props.class.clone())} data-title={title.id.clone()}>
+            <span class={classes!("cz-title", economy_service::is_premium_style(&title.id).then_some("cz-premium"), props.class.clone())}
+                data-title={title.id.clone()}>
                 <span class="sr-only">{"Title: "}</span>{title.name}
             </span>
         },

@@ -389,7 +389,7 @@ impl GamePage {
                 self.halted = true;
                 table_service::forget_table(&self.room);
                 matchmaking_service::forget_funded_seat(&self.room);
-                if self.club.is_some() {
+                if self.members_only() {
                     self.end_club(ClubGone::Unavailable);
                 } else {
                     self.stage = Stage::NotFound;

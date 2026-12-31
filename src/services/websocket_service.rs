@@ -37,6 +37,7 @@ pub fn tab_hidden() -> bool {
 pub struct TableSocket {
     outgoing: UnboundedSender<String>,
     reader: AbortHandle,
+    muted: Rc<Cell<bool>>,
     _heartbeat: Interval,
 }
 
@@ -71,8 +72,14 @@ impl TableSocket {
         let closed = Rc::new(Cell::new(false));
         let (outgoing, mut queue) = unbounded::<String>();
         let writer_closed = closed.clone();
+        let muted = Rc::new(Cell::new(false));
+        let writer_muted = muted.clone();
         wasm_bindgen_futures::spawn_local(async move {
             while let Some(text) = queue.next().await {
+                if writer_muted.get() {
+                    // Leaving: the socket stays open, nothing more is said.
+                    continue;
+                }
                 if writer_closed.get() || sink.send(Message::Text(text)).await.is_err() {
                     break;
                 }
@@ -89,9 +96,12 @@ impl TableSocket {
                 }
                 match message {
                     Ok(Message::Text(text)) => {
-                        let (version, event) = TableEvent::parse_frame(&text);
+                        let (version, deal, event) = TableEvent::parse_frame_with_deal(&text);
                         if let Some(version) = version {
                             on_event.emit(TableEvent::Version(version));
+                        }
+                        if let Some(deal) = deal {
+                            on_event.emit(deal);
                         }
                         if let Some(event) = event {
                             // These frames announce that the table is
@@ -104,6 +114,7 @@ impl TableSocket {
                                 TableEvent::Refused(_)
                                     | TableEvent::AccountRestricted { .. }
                                     | TableEvent::ClubAccessRevoked
+                                    | TableEvent::CommunityAccessRevoked
                                     | TableEvent::ConnectionLimit { .. }
                             ) {
                                 closed.set(true);
@@ -150,8 +161,17 @@ impl TableSocket {
         Ok(Self {
             outgoing,
             reader,
+            muted,
             _heartbeat: heartbeat,
         })
+    }
+
+    /// Write nothing more on this socket, and keep it open. For the
+    /// moments between asking to leave and the server closing the socket:
+    /// the browser already has it as closing then, and a heartbeat or a
+    /// state request written in that instant only logs a browser error.
+    pub fn mute(&self) {
+        self.muted.set(true);
     }
 
     pub fn send(&self, kind: &str, payload: Value) {

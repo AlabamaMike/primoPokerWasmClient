@@ -248,6 +248,106 @@ pub struct TableSnapshot {
     /// described to the club's active members (anyone else gets 404).
     #[serde(default)]
     pub club_id: Option<String>,
+    /// The community game (Phase 8D) this table is: its id, which is the
+    /// table's own. Described to the group's members only (404 otherwise).
+    #[serde(default)]
+    pub community_id: Option<String>,
+}
+
+/// The hand and the commitment to its deal that a table frame carries,
+/// wherever it puts them: the payload itself (`game_started`,
+/// `hand_complete`), its `gameState` (every table state), or the
+/// `gameState` of a `tableState` (sync and spectator replies).
+pub fn deal_in(frame: &Value) -> Option<(String, String)> {
+    let payload = frame.get("payload")?;
+    let at = |value: &Value| {
+        let commitment = value.get("dealCommitment")?.as_str()?;
+        let game_id = value.get("gameId")?.as_str()?;
+        (!game_id.is_empty() && !commitment.is_empty()).then(|| (game_id.to_string(), commitment.to_string()))
+    };
+    at(payload)
+        .or_else(|| payload.get("gameState").and_then(at))
+        .or_else(|| payload.pointer("/tableState/gameState").and_then(at))
+}
+
+/// The public picture of a community game for an unseated viewer
+/// (`spectator_briefing`): no cards and no action log are in it.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Briefing {
+    /// The table this socket follows (from one).
+    pub table_number: u32,
+    pub boards: Vec<BriefingBoard>,
+    /// Up to five finished hands, newest first.
+    pub recent: Vec<BriefingHand>,
+    /// The sides of a club challenge, leading side first; empty otherwise.
+    pub standings: Vec<BriefingStanding>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BriefingBoard {
+    pub table_number: u32,
+    pub pot: i64,
+    pub phase: String,
+    /// (player id, username, chips, seat index from zero).
+    pub seats: Vec<(String, String, i64, Option<i64>)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BriefingHand {
+    pub game_id: String,
+    pub table_number: u32,
+    /// (player id, chips awarded).
+    pub winners: Vec<(String, i64)>,
+}
+
+/// One side of a club challenge in the briefing's standings.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct BriefingStanding {
+    pub club_id: String,
+    pub entrants: i64,
+    pub points: i64,
+    /// Tournament chips won as prizes by this side's players.
+    pub prizes: i64,
+}
+
+impl Briefing {
+    pub fn from_payload(payload: &Value) -> Briefing {
+        let text = |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or_default().to_string();
+        let whole = |value: &Value, key: &str| value.get(key).and_then(Value::as_f64).map(|n| n as i64);
+        let list = |value: &Value, key: &str| value.get(key).and_then(Value::as_array).cloned().unwrap_or_default();
+        Briefing {
+            table_number: whole(payload, "tableNumber").unwrap_or(1).max(1) as u32,
+            boards: list(payload, "boards")
+                .iter()
+                .map(|board| BriefingBoard {
+                    table_number: whole(board, "tableNumber").unwrap_or(1).max(1) as u32,
+                    pot: whole(board, "pot").unwrap_or(0),
+                    phase: text(board, "phase"),
+                    seats: list(board, "seats")
+                        .iter()
+                        .map(|seat| (text(seat, "id"), text(seat, "username"), whole(seat, "chips").unwrap_or(0), whole(seat, "seat")))
+                        .collect(),
+                })
+                .collect(),
+            recent: list(payload, "recent")
+                .iter()
+                .map(|hand| BriefingHand {
+                    game_id: text(hand, "gameId"),
+                    table_number: whole(hand, "tableNumber").unwrap_or(1).max(1) as u32,
+                    winners: list(hand, "winners").iter().map(|winner| (text(winner, "playerId"), whole(winner, "amount").unwrap_or(0))).collect(),
+                })
+                .collect(),
+            standings: list(payload, "standings")
+                .iter()
+                .map(|row| BriefingStanding {
+                    club_id: text(row, "clubId"),
+                    entrants: whole(row, "entrants").unwrap_or(0),
+                    points: whole(row, "points").unwrap_or(0),
+                    prizes: whole(row, "prizes").unwrap_or(0),
+                })
+                .collect(),
+        }
+    }
 }
 
 fn lenient_tournament<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<Tournament>, D::Error> {
@@ -733,6 +833,18 @@ pub enum TableEvent {
     /// (`club_access_revoked`); the table closes the socket with 4003
     /// "Club access revoked" next.
     ClubAccessRevoked,
+    /// The same for a community game (`community_access_revoked`): our
+    /// place in its group ended. The close is 4003 with the same reason.
+    CommunityAccessRevoked,
+    /// `SPECTATOR_ONLY`: our role in this community game is viewer, so a
+    /// seat cannot be reserved or bought.
+    WatchOnly,
+    /// Reply to `spectator_briefing` (an unseated viewer of a community
+    /// game asked for the public picture).
+    Briefing(Briefing),
+    /// A table frame named a hand and the commitment to its deal
+    /// (`dealCommitment`, Phase 8B). Emitted before the frame's own event.
+    Deal { game_id: String, commitment: String },
     /// The table refuses this connection or ended this session (an `error`
     /// frame with one of the `Refusal` codes); the close follows.
     Refused(Refusal),
@@ -758,17 +870,25 @@ impl TableEvent {
     /// the event. The keep-alive answer `pong` is not JSON and is handled
     /// before any parsing.
     pub fn parse_frame(text: &str) -> (Option<u64>, Option<TableEvent>) {
+        let (version, _, event) = Self::parse_frame_with_deal(text);
+        (version, event)
+    }
+
+    /// `parse_frame`, and the deal receipt the frame carries (see
+    /// `deal_in`) as a `Deal` event to be handed on first.
+    pub fn parse_frame_with_deal(text: &str) -> (Option<u64>, Option<TableEvent>, Option<TableEvent>) {
         if text == "pong" {
-            return (None, Some(TableEvent::HeartbeatAck));
+            return (None, None, Some(TableEvent::HeartbeatAck));
         }
-        let Ok(frame) = serde_json::from_str::<Value>(text) else { return (None, None) };
+        let Ok(frame) = serde_json::from_str::<Value>(text) else { return (None, None, None) };
+        let deal = deal_in(&frame).map(|(game_id, commitment)| TableEvent::Deal { game_id, commitment });
         let version = frame.get("payload").and_then(|payload| {
             payload
                 .get("currentVersion")
                 .or_else(|| payload.get("stateVersion"))
                 .and_then(Value::as_u64)
         });
-        (version, Self::parse_value(frame))
+        (version, deal, Self::parse_value(frame))
     }
 
     fn parse_value(frame: Value) -> Option<TableEvent> {
@@ -905,6 +1025,8 @@ impl TableEvent {
                 }
             },
             "club_access_revoked" => TableEvent::ClubAccessRevoked,
+            "community_access_revoked" => TableEvent::CommunityAccessRevoked,
+            "spectator_briefing" => TableEvent::Briefing(Briefing::from_payload(&payload)),
             "account_restricted" => TableEvent::AccountRestricted {
                 kind: payload
                     .pointer("/restriction/type")
@@ -944,6 +1066,14 @@ impl TableEvent {
         }
         if GATE_CODES.contains(&code) {
             return TableEvent::Gated { code: code.to_string(), message: text.to_string() };
+        }
+        if code == "SPECTATOR_ONLY" {
+            return TableEvent::WatchOnly;
+        }
+        if code == "SPECTATOR_REQUIRED" {
+            // A briefing was asked for by someone seated, or at a table
+            // that is not a community game: nothing to show, nothing wrong.
+            return TableEvent::Other(code.to_string());
         }
         match code {
             "CHAT_FILTERED" => TableEvent::ChatRefused(ChatRefusal::Filtered),

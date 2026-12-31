@@ -101,6 +101,7 @@ fn open_target(target: &Target, navigator: &Navigator) {
         Target::Challenges => navigator.push(&AppRoute::Challenges),
         Target::Seating => navigator.push(&AppRoute::Lobby),
         Target::Activity => navigator.push(&AppRoute::Activity),
+        Target::Community => navigator.push(&AppRoute::Community),
         Target::None => {}
     }
 }
@@ -393,7 +394,7 @@ pub fn notifications_page() -> Html {
                 <p class="nt-empty">{"Loading…"}</p>
             } else if inbox.items.is_empty() {
                 <p class="nt-empty" id="nt-empty">
-                    {"Nothing here yet. Friend requests, table and club invitations, club news, tournament reminders and results, support updates and announcements are listed here for 30 days."}
+                    {"Nothing here yet. Friend requests, table, club and group invitations, poker nights, club news, tournament reminders and results, support updates and announcements are listed here for 30 days."}
                 </p>
             } else {
                 <ul class="nt-list" id="nt-list">
@@ -419,10 +420,10 @@ pub fn notifications_page() -> Html {
 // ---------------------------------------------------------------------------
 
 const CATEGORIES: [(&str, &str); 6] = [
-    ("social", "Friend requests and their answers; club invitations, requests to join and approvals"),
+    ("social", "Friend requests and their answers; club invitations, requests to join and approvals; invitations to friend groups"),
     ("presence", "Friends coming online and going offline (shown in the lobby)"),
-    ("tables", "Table invitations, seats opening at tables I watch, new club tables, seats offered to me from a waiting list and table moves"),
-    ("tournaments", "Tournament reminders and results, new club tournaments"),
+    ("tables", "Table invitations, seats opening at tables I watch, new club tables, seats offered to me from a waiting list, table moves, and poker nights in my friend groups (scheduled, moved or cancelled)"),
+    ("tournaments", "Tournament reminders and results, new club tournaments, club competitions and challenges between clubs"),
     ("support", "Updates to my support cases"),
     ("announcements", "Announcements and service notices, including announcements from my clubs"),
 ];

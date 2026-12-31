@@ -1,0 +1,254 @@
+/* Community games: /community and the Competitions section of a club page.
+   Cards, rows, roles and the dialog come from clubs.css; inputs from the
+   lobby's form styles. */
+
+.cm-board {
+    display: flex;
+    flex-direction: column;
+    gap: 1rem;
+    min-width: 0;
+}
+
+.cm-board > .cl-card {
+    margin: 0;
+}
+
+.cm-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    flex-wrap: wrap;
+}
+
+.cm-head h2 {
+    margin: 0;
+}
+
+.cm-list {
+    margin-bottom: 0.75rem;
+}
+
+.cm-game,
+.cm-group {
+    display: flex;
+    flex-direction: column;
+    flex-wrap: nowrap;
+    align-items: stretch;
+    gap: 0.3rem;
+}
+
+.cm-game .cl-row-actions,
+.cm-group .cl-row-actions {
+    margin-left: 0;
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+.cm-state {
+    display: inline-block;
+    padding: 0.1rem 0.55rem;
+    border-radius: 999px;
+    font-size: 0.78rem;
+    font-weight: 600;
+    border: 1px solid rgba(203, 213, 225, 0.5);
+    color: #e2e8f0;
+    background: rgba(15, 23, 42, 0.55);
+}
+
+.cm-state.open,
+.cm-state.ready {
+    border-color: rgba(74, 222, 128, 0.7);
+    color: #bbf7d0;
+}
+
+.cm-state.proposed {
+    border-color: rgba(252, 211, 77, 0.7);
+    color: #fde68a;
+}
+
+.cm-state.cancelled,
+.cm-state.closed {
+    color: #cbd5e1;
+}
+
+.cm-past .cm-game {
+    opacity: 0.92;
+}
+
+.cm-standings {
+    width: 100%;
+    max-width: 30rem;
+    border-collapse: collapse;
+    margin: 0.35rem 0;
+    font-size: 0.9rem;
+}
+
+.cm-standings caption {
+    text-align: left;
+    color: #cbd5e1;
+    font-size: 0.82rem;
+    padding-bottom: 0.25rem;
+}
+
+.cm-standings th,
+.cm-standings td {
+    text-align: left;
+    padding: 0.25rem 0.5rem 0.25rem 0;
+    border-bottom: 1px solid rgba(148, 163, 184, 0.25);
+    font-variant-numeric: tabular-nums;
+}
+
+.cm-panel {
+    margin-top: 0.5rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid rgba(148, 163, 184, 0.25);
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+    min-width: 0;
+}
+
+.cm-panel h3,
+.cm-board form h3 {
+    margin: 0;
+    font-size: 1rem;
+}
+
+.cm-members {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+    display: flex;
+    flex-direction: column;
+    gap: 0.35rem;
+}
+
+.cm-members li {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    flex-wrap: wrap;
+    min-height: 40px;
+}
+
+.cm-member-name {
+    font-weight: 600;
+    overflow-wrap: anywhere;
+}
+
+.cm-members li .btn {
+    margin-left: auto;
+}
+
+.cm-invite {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    align-items: flex-start;
+}
+
+.cm-invite .lobby-field {
+    width: min(22rem, 100%);
+    margin-bottom: 0;
+}
+
+.cm-friends,
+.cm-when {
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 10px;
+    padding: 0.5rem 0.75rem;
+    margin: 0;
+    min-width: 0;
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 0.15rem;
+    max-height: 16rem;
+    overflow-y: auto;
+}
+
+.cm-friends legend,
+.cm-when legend {
+    padding: 0 0.35rem;
+    font-weight: 600;
+    font-size: 0.9rem;
+}
+
+.cm-friend {
+    display: flex;
+    align-items: center;
+    gap: 0.6rem;
+    min-height: 40px;
+    cursor: pointer;
+    overflow-wrap: anywhere;
+}
+
+.cm-friend input {
+    width: 1.15rem;
+    height: 1.15rem;
+    flex: none;
+    accent-color: #ffc107;
+}
+
+.cm-form-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(13rem, 1fr));
+    gap: 0 1rem;
+}
+
+.cm-board select.lobby-input {
+    cursor: pointer;
+}
+
+.cm-inline-form {
+    margin-top: 0.5rem;
+    padding: 0.75rem;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    border-radius: 10px;
+    max-width: 26rem;
+}
+
+.cm-night-form,
+.cm-propose {
+    display: flex;
+    flex-direction: column;
+    gap: 0.6rem;
+    min-width: 0;
+}
+
+.cm-propose {
+    align-items: flex-start;
+}
+
+form.cm-propose,
+.cm-night-form {
+    align-items: stretch;
+    padding: 1rem;
+    border: 1px solid rgba(148, 163, 184, 0.3);
+    border-radius: 12px;
+}
+
+.cm-club-id code {
+    overflow-wrap: anywhere;
+    user-select: all;
+    color: #fde68a;
+}
+
+.cm-dst {
+    max-width: 46rem;
+}
+
+.cm-ending {
+    justify-content: flex-end;
+}
+
+@media (max-width: 720px) {
+    .cm-form-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .cm-members li .btn {
+        margin-left: 0;
+    }
+}

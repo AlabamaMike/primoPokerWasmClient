@@ -729,3 +729,51 @@
 .auth-button-link {
     text-decoration: none;
 }
+
+/* Referral and offer codes on the registration form */
+.auth-codes {
+    margin: 0 0 1rem;
+    padding: 0.8rem 0.9rem 0.9rem;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    border-radius: 10px;
+    min-width: 0;
+}
+
+.auth-codes legend {
+    padding: 0 0.4rem;
+    color: #f1f5f9;
+    font-weight: 600;
+    font-size: 0.95rem;
+}
+
+.auth-codes-note {
+    margin: 0 0 0.8rem;
+    color: #cbd5e1;
+    font-size: 0.9rem;
+    line-height: 1.45;
+}
+
+.auth-codes .btn {
+    margin-bottom: 0.4rem;
+}
+
+.auth-codes-open {
+    margin: 0 0 1rem;
+}
+
+.auth-link-button {
+    padding: 0.35rem 0;
+    min-height: 44px;
+    border: 0;
+    background: none;
+    color: #f6d27a;
+    font: inherit;
+    font-size: 0.92rem;
+    text-decoration: underline;
+    cursor: pointer;
+}
+
+.auth-link-button:focus-visible {
+    outline: 2px solid #f6d27a;
+    outline-offset: 2px;
+}

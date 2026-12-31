@@ -15,8 +15,10 @@
 // can no longer continue). Each says which defect it covers and why it stays
 // inert once the backend is fixed, so it can be deleted later.
 pub mod hand_rank;
+mod community;
 mod launch;
 mod progress;
+pub(crate) mod receipts;
 pub mod replay;
 mod tournament;
 mod view;
@@ -354,6 +356,19 @@ pub struct GamePage {
     club: Option<ClubRef>,
     /// The table said our club membership is gone (`club_access_revoked`).
     club_revoked: bool,
+    /// The community game (Phase 8D) this table is; see `community`.
+    community: Option<String>,
+    /// Our role in its group, as last read.
+    role: Option<crate::services::community_service::Role>,
+    /// The server answered `SPECTATOR_ONLY` to a seat request.
+    refused_as_viewer: bool,
+    /// The public picture for a member without a seat.
+    briefing: Option<crate::services::protocol::Briefing>,
+    briefing_at: f64,
+    _role_events: EventListener,
+    /// A later frame of a hand carried another deal commitment than the
+    /// receipt saved for it (the hand's id).
+    deal_changed: Option<String>,
     /// A manager is asked to confirm closing the table.
     close_confirm: bool,
     /// The close request is under way.
@@ -513,6 +528,12 @@ pub struct GamePage {
 }
 
 pub enum GameMsg {
+    /// Our role in a community game's group was read or changed.
+    RoleChanged,
+    /// The member watching asks for the briefing again.
+    AskBriefing,
+    /// The note about a changed deal commitment was read.
+    DismissDeal,
     /// The club of this game was read: (club id, name and whether we host).
     /// `Err(true)`: the club says we are not a member (any more).
     ClubLoaded(String, Result<(String, bool), bool>),
@@ -597,6 +618,9 @@ pub enum GameMsg {
 /// again); anything else keeps the server's words. Never retried here.
 fn join_error(error: PokerError, asked: launch::Asked) -> String {
     let code = api::error_code(&error).unwrap_or_default().to_string();
+    if code == "SPECTATOR_ONLY" {
+        return community::WATCH_ONLY_TEXT.to_string();
+    }
     let said = error_text(error);
     match launch::gate_text(&code, asked, &said) {
         Some(text) => {
@@ -816,6 +840,17 @@ impl Component for GamePage {
             restriction: None,
             club: None,
             club_revoked: false,
+            community: None,
+            role: None,
+            refused_as_viewer: false,
+            briefing: None,
+            briefing_at: 0.0,
+            _role_events: {
+                let link = ctx.link().clone();
+                let window = web_sys::window().expect("the page runs in a browser window");
+                EventListener::new(&window, crate::services::community_service::ROLE_EVENT, move |_| link.send_message(GameMsg::RoleChanged))
+            },
+            deal_changed: None,
             close_confirm: false,
             closing: false,
             invite_open: false,
@@ -886,6 +921,7 @@ impl Component for GamePage {
     fn update(&mut self, ctx: &Context<Self>, msg: Self::Message) -> bool {
         if let GameMsg::Loaded(Ok(Some(snapshot))) = &msg {
             self.note_club(ctx, snapshot.club_id.as_deref());
+            self.note_community(ctx, snapshot.community_id.as_deref());
         }
         match msg {
             GameMsg::ClubLoaded(id, result) => {
@@ -964,8 +1000,14 @@ impl Component for GamePage {
                 }
                 true
             }
+            GameMsg::RoleChanged => self.role_changed(ctx),
+            GameMsg::AskBriefing => self.briefing_asked(),
+            GameMsg::DismissDeal => {
+                self.deal_changed = None;
+                true
+            }
             GameMsg::Loaded(Err(error))
-                if self.club.is_some()
+                if self.members_only()
                     && matches!(self.stage, Stage::Live | Stage::BuyIn)
                     && error.to_ascii_lowercase().contains("table not found") =>
             {
@@ -982,7 +1024,7 @@ impl Component for GamePage {
                 true
             }
             GameMsg::Loaded(Ok(Some(snapshot))) => {
-                if self.club.is_some() {
+                if self.members_only() {
                     // A club game is reached from its club, never from the
                     // lobby's list of tables this browser has used.
                     table_service::forget_table(&ctx.props().room_id);
@@ -1035,10 +1077,13 @@ impl Component for GamePage {
                     // A seat matchmaking funded here (Quick Seat, Accept, a
                     // move) must never be bought a second time: read the
                     // server's record before the form can be used.
-                    if self.club.is_none() && auth_service::is_signed_in() && matchmaking_service::supported() && self.seat_reloads != launch::SEAT_CHECK_DONE {
+                    if !self.members_only() && auth_service::is_signed_in() && matchmaking_service::supported() && self.seat_reloads != launch::SEAT_CHECK_DONE {
                         self.seat_check = true;
                         self.read_match(ctx);
                     }
+                    // A community game shows its members the public
+                    // picture while they hold no seat.
+                    self.watch_community(ctx);
                 }
                 true
             }
@@ -1117,9 +1162,18 @@ impl Component for GamePage {
                 self.action_error_at = now();
                 true
             }
+            GameMsg::Joined(Err(error)) if error == community::WATCH_ONLY_TEXT => {
+                // `SPECTATOR_ONLY`: a viewer. The form goes; watching goes on.
+                self.rest_rebuy = false;
+                self.rest_joining = false;
+                self.stage = Stage::BuyIn;
+                self.refused_as_viewer();
+                true
+            }
             GameMsg::Joined(Ok(())) => {
                 self.arrival_lost = false;
-                if self.club.is_some() {
+                self.briefing = None;
+                if self.members_only() {
                     table_service::forget_table(&ctx.props().room_id);
                 }
                 if std::mem::take(&mut self.rest_rebuy) {
@@ -1458,6 +1512,9 @@ impl Component for GamePage {
                     return false;
                 }
                 self.leave_timer = None;
+                if let Some(socket) = &self.socket {
+                    socket.mute();
+                }
                 // The socket stays open until the leave has gone through:
                 // the server only tells the other players about a change of
                 // seats when a socket closes, so closing it afterwards is
@@ -1596,6 +1653,12 @@ impl Component for GamePage {
             self.consent_error = None;
             self.config = None;
             self.club = None;
+            self.community = None;
+            self.role = None;
+            self.refused_as_viewer = false;
+            self.briefing = None;
+            self.briefing_at = 0.0;
+            self.deal_changed = None;
             self.buy_in.clear();
             self.rebuy_input.clear();
             self.room = ctx.props().room_id.clone();
@@ -1975,6 +2038,7 @@ impl GamePage {
     pub(super) fn home_route(&self) -> AppRoute {
         match &self.club {
             Some(club) => AppRoute::Club { id: club.id.clone() },
+            None if self.community.is_some() => AppRoute::Community,
             None => AppRoute::Lobby,
         }
     }
@@ -2011,6 +2075,7 @@ impl GamePage {
         self.winners.clear();
         self.chat.clear();
         self.log.clear();
+        self.briefing = None;
         self.hand_note = None;
         self.error = None;
         self.action_error = None;
@@ -2246,6 +2311,19 @@ impl GamePage {
     fn handle_event(&mut self, ctx: &Context<Self>, event: TableEvent) -> bool {
         if !matches!(event, TableEvent::Closed(..)) {
             self.last_frame_at = now();
+        }
+        if let TableEvent::Deal { game_id, commitment } = &event {
+            // The first commitment seen for a hand is our receipt; one
+            // that differs later is said, discreetly, and the first kept.
+            if self.me().is_some() && receipts::note(game_id, commitment) == receipts::Noted::Differs {
+                self.deal_changed = Some(game_id.clone());
+            }
+            return self.deal_changed.as_deref() == Some(game_id.as_str());
+        }
+        if self.briefing_mode() {
+            if let Some(redraw) = self.briefing_event(ctx, &event) {
+                return redraw;
+            }
         }
         match event {
             TableEvent::Connected => {
@@ -2526,6 +2604,10 @@ impl GamePage {
                 self.restriction = Some((kind, expires_at));
                 self.retry = None;
             }
+            TableEvent::CommunityAccessRevoked => self.end_club(ClubGone::Revoked),
+            // Seated players never see these; a stray one changes nothing.
+            TableEvent::Briefing(_) | TableEvent::Deal { .. } => return false,
+            TableEvent::WatchOnly => self.refused_as_viewer(),
             TableEvent::ClubAccessRevoked => {
                 // No longer a member of the club; the close with 4003
                 // "Club access revoked" follows. Nothing more is shown.
@@ -2663,7 +2745,7 @@ impl GamePage {
                     self.end_club(ClubGone::Revoked);
                     return true;
                 }
-                if self.club.is_some() && cause == CloseCause::TableClosed {
+                if self.members_only() && cause == CloseCause::TableClosed {
                     self.end_club(ClubGone::Closed);
                     return true;
                 }

@@ -15,9 +15,18 @@ pub fn home_page(props: &HomePageProps) -> Html {
     crate::components::status::use_status();
     let registration_closed =
         crate::services::status_service::registration() == Some(crate::services::status_service::Registration::Closed);
+    // A signed-in player opened someone's referral or offer link.
+    let link_ignored = use_state(crate::services::referral_service::take_ignored_arrival);
     html! {
         <div class="home-page">
             <section class="hero-section">
+                if *link_ignored && props.signed_in {
+                    <p class="hero-note" id="home-link-ignored" role="status">
+                        {"The link you opened carries a referral or offer code for new accounts. You are already signed in, so it was not used and nothing was kept. "}
+                        <Link<AppRoute> to={AppRoute::Invite}>{"See your own invitation links"}</Link<AppRoute>>
+                        {"."}
+                    </p>
+                }
                 <h1 class="hero-title">{"Primo Poker"}</h1>
                 <p class="hero-subtitle">
                     {"Real-time Texas Hold'em with friends, right in your browser."}
@@ -434,6 +443,56 @@ pub fn help_page() -> Html {
                     <li>{"You can stop sharing at any time, also after the season has ended. Once a quarter is over you cannot start sharing it any more. Your own final place stays visible to you."}</li>
                     <li>{"Equal ratings share a place. For 48 hours after a quarter ends late results are still counted; then the season is final, and everyone tied for first is a champion."}</li>
                     <li>{"Rankings never change chips, stakes, seats, who you are matched with, experience, prizes or cosmetics. They are separate from the leaderboards in the lobby, which show long-term statistics, and from club league seasons."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2 id="fairness">{"Checking a deal, and disputing a hand"}</h2>
+                <ul>
+                    <li>{"At the start of every hand the server sends a commitment: a fingerprint of the shuffled deck, fixed before any card is shown. This app keeps the first one it receives for each hand you are dealt into, on this device, and notices if a later message for the same hand carries a different one."}</li>
+                    <li>{"After the hand, its replay page can check it. The check runs on your device and sends nothing anywhere: it tests that the cards you were allowed to see belong to the deck that was committed to, and that the pot, side pots and payouts follow from the recorded bets. The result is one of three: \"Visible cards and payout match\", \"Verification unavailable\" or a mismatch."}</li>
+                    <li>{"\"Verification unavailable\" is not an alarm. It means there is nothing to compare: the hand is older than this feature, this device did not see the hand start (another device, cleared storage, a late join), or the record is incomplete."}</li>
+                    <li>{"What the check cannot tell you: that the shuffle was random, what the hidden cards were, that every player was sent the same thing, or that the recorded actions are the ones really made. A commitment copied from history after the hand proves nothing about when it was made. A match is evidence of consistency, not a guarantee of fairness; a mismatch alone does not show cheating."}</li>
+                    <li>{"If something looks wrong, with or without a mismatch, you can ask for a review from the hand's replay page. Say in your own words what you think is wrong (3 to 1,200 characters). Your saved commitment is attached when there is one; your hole cards are never sent with the request. A review is a support case: it appears under Support, counts toward the ten cases a day, and staff answer there. Hands older than 90 days cannot be looked up; use an ordinary support case for those."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2 id="invite">{"Inviting friends, and welcome offers"}</h2>
+                <ul>
+                    <li>{"\"Invite friends\", at the foot of every page, shows your personal link, the offers that are running and your totals. A personal code needs a verified email address; it is yours for good."}</li>
+                    <li>{"There are three different codes. An invitation code (32 characters) lets you register while registration is by invitation. A referral code (20 characters) says which player invited you. An offer code names a welcome offer of play chips. A referral or offer code never replaces an invitation code."}</li>
+                    <li>{"Opening a friend's link takes you to the registration form with the codes filled in for you to check, correct or remove. They are taken out of the address bar at once, kept only while that form is open in that tab, sent once with the registration, and never stored. They can only be given while an account is created: an existing account cannot add them, and opening a link while signed in does nothing."}</li>
+                    <li>{"A personal link on its own only records who invited a player; no chips move. For a reward, share an offer link while an offer is running. If you have used up an offer's rewarded referrals, its link becomes a direct offer link: the new player can still earn the welcome reward, and it no longer names you."}</li>
+                    <li>{"Signing up does not reserve a reward. The new player has to verify their email, play the qualifying hands (by default five settled hands at public cash tables against at least two different opponents, with chips put in by choice; hands with the inviter, private rooms, clubs and tournaments do not count) and then claim on the Invite friends page while the offer is still running and has room. The page shows the progress and the exact numbers."}</li>
+                    <li>{"The claim is paid once, as play chips, to the new player; an inviter's bonus is paid in the same step and needs no claim. Both appear in the wallet history as adjustments and do not use up the daily deposit allowance. If a reward is \"reserved\" the payment is still on its way: try the claim again or wait, it cannot be paid twice. During maintenance or while chip movements are suspended no reward is paid."}</li>
+                    <li>{"One reward per player and per mailbox (variants of the same address count as one). Inviters see counts only, never who signed up."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2 id="community">{"Community: friend groups, poker nights and club competitions"}</h2>
+                <ul>
+                    <li>{"A friend group is a private circle of up to 50 people, made from your accepted friends. Its owner invites people as players or as viewers; a viewer can watch the group's games but cannot sit down. An invitation waits on your Community page until you accept or decline it there: nothing is accepted for you, and an invitation holds no seat and no chips."}</li>
+                    <li>{"The owner of a group can start a home game at once or schedule poker nights (one date, or weekly, every two weeks or monthly, up to twelve dates). A night is opened by the owner or a playing member at or after its start; you then join the table and buy in like at any other cash table, and leave the same way."}</li>
+                    <li>{"A single night can be moved or cancelled before it opens; the other dates stay. You get a notification that a night changed, and the Community page shows how it stands."}</li>
+                    <li>{"Club owners and managers can set up a competition inside their club or challenge another club. A challenge has to be approved by an owner or manager of the other club before it exists. Once the host opens it, a competition is an ordinary sit-and-go tournament that is not in the public list; for two clubs each side has half the places, and a full side is refused. Prizes go to individual players as in any tournament. The team table (points by finishing place) carries no chips."}</li>
+                    <li>{"Leaving or being removed from a group, or a block between you and its owner, ends your access, also while you are watching. Chips you have at a table follow the ordinary rules for leaving."}</li>
+                    <li>{"Notifications about groups, nights and competitions are hints. The Community page is always the truth about what you are invited to and what is scheduled."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2 id="rewards-store">{"Reward points and the rewards store"}</h2>
+                <ul>
+                    <li>{"Reward points are separate from play chips and are never money. They cannot be bought, transferred or cashed out, and they do not expire. The store takes no payment of any kind."}</li>
+                    <li>{"You earn points for the titles and frames you unlock through challenges: each one can be collected once, ever, on the Rewards store page (at the foot of every page). Collecting is a button you press; you keep the title or frame. Staff may also grant points."}</li>
+                    <li>{"Points can be redeemed for store frames and titles, a 30-day membership (its own frame and title, which change how you look and nothing about shuffling, seating, payouts or rankings) and tournament tickets. The page always shows the price and asks you to confirm it before any points are spent. An account can hold 24 items; only tickets can be held more than once."}</li>
+                    <li>{"An item can be returned for the points it cost within 24 hours, as long as it is not in use, used or expired. A returned or expired frame or title comes off and other players stop seeing it."}</li>
+                    <li>{"Store frames and titles are worn like challenge rewards, under Titles and frames on your profile."}</li>
+                    <li>{"A tournament ticket covers one entry to a public tournament with a 100-chip buy-in, for 30 days. You choose it yourself when registering; if the ticket cannot be used you are not registered and no chips are taken instead. Withdrawing, or a tournament cancelled before play, gives the same ticket back with its original end date. Club and community tournaments and waiting lists do not take tickets."}</li>
+                    <li>{"Redeeming and ticket entry can be paused; the page says so. While paused you keep your points and items, can still collect points and can still return items."}</li>
+                    <li>{"If a request gets no answer, the page keeps it and lets you send the very same request again or check your points first. It never sends it again by itself, and the same request cannot spend points twice."}</li>
                 </ul>
             </section>
 

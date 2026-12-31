@@ -112,6 +112,19 @@ pub struct Finish {
 pub struct PlayerName {
     pub id: String,
     pub username: String,
+    /// The club the entrant plays for, in a community competition.
+    pub team_id: Option<String>,
+}
+
+/// One club's line in a community competition (`standings`). Points are for
+/// finishing places and have no chip value; they stay 0 until the result.
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct TeamStanding {
+    pub club_id: String,
+    pub entrants: i64,
+    pub points: i64,
+    pub prizes: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Deserialize, Default)]
@@ -129,6 +142,13 @@ pub struct Tournament {
     /// active members only (anyone else gets 404) and are left out of the
     /// public list.
     pub club_id: Option<String>,
+    /// Set for a club competition opened from a community game (same value
+    /// as `id`). Readable by the clubs' members only; not in any list.
+    #[serde(default)]
+    pub community_id: Option<String>,
+    /// The clubs' lines of a community competition.
+    #[serde(default)]
+    pub standings: Vec<TeamStanding>,
     /// The league season this club game belongs to (a game the season's
     /// schedule opened). Absent for any other tournament.
     #[serde(default)]
@@ -228,6 +248,18 @@ impl Tournament {
 
     pub fn is_full(&self) -> bool {
         self.registered >= self.max_players
+    }
+
+    /// A ticket covers one entry to a public tournament with a 100-chip
+    /// buy-in. Club and community events take chips only (the server
+    /// refuses a ticket there with `TICKET_INELIGIBLE`).
+    pub fn takes_ticket(&self) -> bool {
+        self.buy_in == TICKET_BUY_IN && self.club_id.is_none() && self.community_id.is_none() && self.season_id.is_none()
+    }
+
+    /// The club an entrant plays for in a community competition.
+    pub fn team_of(&self, player_id: &str) -> Option<&str> {
+        self.entrant_details.iter().find(|player| player.id == player_id).and_then(|player| player.team_id.as_deref())
     }
 
     pub fn is_entrant(&self, player_id: &str) -> bool {
@@ -347,13 +379,48 @@ pub const ORGANISER_ONLY: &str = "Only the organiser can do that.";
 /// a club event (`403 CLUB_FORBIDDEN`).
 pub const CLUB_MANAGER_ONLY: &str = "Only a manager or the owner of the club can do that.";
 
+/// The buy-in a tournament ticket covers.
+pub const TICKET_BUY_IN: i64 = 100;
+/// 409 `TEAM_FULL`: a competition between two clubs gives each half the field.
+pub const TEAM_FULL_TEXT: &str = "Your club's places in this competition are all taken. Nothing was taken from your bankroll.";
+/// 400 `INVALID_ENTRY`.
+pub const INVALID_ENTRY_TEXT: &str = "The entry was not accepted as sent. Refresh the page and try again. Nothing was charged.";
+/// A ticket registration that got no answer.
+pub const TICKET_UNCLEAR_TEXT: &str = "The server did not answer, so it is not known whether the ticket entry went through. The tournament and your tickets were read again: check above whether you are registered before you try again. Nothing is sent again by itself, and chips are never used in place of the ticket.";
+
+/// The sentence for a refusal that has one, by its code or (for the one
+/// uncoded wallet refusal) its message.
+pub fn entry_refusal(code: Option<&str>, message: &str) -> Option<String> {
+    use crate::services::economy_service as economy;
+    match (code, message) {
+        (Some("TICKET_INELIGIBLE"), _) => Some(economy::TICKET_INELIGIBLE_TEXT.to_string()),
+        (Some("STORE_PAUSED"), _) => Some(economy::STORE_PAUSED_TEXT.to_string()),
+        (Some("TEAM_FULL"), _) => Some(TEAM_FULL_TEXT.to_string()),
+        (Some("INVALID_ENTRY"), _) => Some(INVALID_ENTRY_TEXT.to_string()),
+        (_, "Ticket unavailable") | (_, "Ticket requires a matching tournament") => Some(economy::TICKET_UNAVAILABLE_TEXT.to_string()),
+        _ => None,
+    }
+}
+
+/// True for one of the entry sentences above (the page has advice for it).
+pub fn is_entry_text(text: &str) -> bool {
+    use crate::services::economy_service as economy;
+    [economy::TICKET_INELIGIBLE_TEXT, economy::STORE_PAUSED_TEXT, economy::TICKET_UNAVAILABLE_TEXT, TEAM_FULL_TEXT, INVALID_ENTRY_TEXT, TICKET_UNCLEAR_TEXT].contains(&text)
+}
+
 /// The message of a failed tournament action, with the coded refusals that
 /// have their own wording already put in the player's terms.
 pub fn action_error_text(error: PokerError) -> String {
     match api::error_code(&error).as_deref() {
         Some("CLUB_FORBIDDEN") => CLUB_MANAGER_ONLY.to_string(),
         Some("TOURNAMENT_FORBIDDEN") => ORGANISER_ONLY.to_string(),
-        _ => error_text(error),
+        code => {
+            let raw = match &error {
+                PokerError::GameError(message) => message.clone(),
+                _ => String::new(),
+            };
+            entry_refusal(code, &raw).unwrap_or_else(|| error_text(error))
+        }
     }
 }
 
@@ -456,6 +523,17 @@ async fn action(id: &str, suffix: &str, body: Value) -> Result<Tournament, Poker
 /// Reserve the buy-in from the bankroll and take a place in the field.
 pub async fn register(id: &str) -> Result<Tournament, PokerError> {
     action(id, "/register", json!({})).await
+}
+
+/// Enter with a tournament ticket: `{"ticketId"}`. The ticket is held and
+/// the player's available chips are not touched. A refusal never falls
+/// back to chips, and nothing here sends it twice.
+pub async fn register_with_ticket(id: &str, ticket_id: &str) -> Result<Tournament, PokerError> {
+    action(id, "/register", ticket_body(ticket_id)).await
+}
+
+pub fn ticket_body(ticket_id: &str) -> Value {
+    json!({ "ticketId": ticket_id })
 }
 
 /// Withdraw a registration or a place in the queue before the start.
@@ -738,5 +816,52 @@ mod tests {
         assert_eq!(named.creator_username.as_deref(), Some("pt_host"));
         assert_eq!(known_name("host").as_deref(), Some("pt_host"));
         assert_eq!(event(json!({})).creator_username, None);
+    }
+
+    #[test]
+    fn a_community_competition_carries_teams_and_takes_chips_only() {
+        // As recorded from staging (a7df43d41f70) after the result.
+        let done = event(json!({"communityId": "g", "id": "g", "status": "completed", "buyIn": 100,
+            "standings": [{"clubId": "away", "entrants": 1, "points": 2, "prizes": 200}, {"clubId": "home", "entrants": 1, "points": 1, "prizes": 0}],
+            "entrants": ["a", "b"],
+            "entrantDetails": [{"id": "a", "username": "pt_a", "teamId": "home"}, {"id": "b", "username": "pt_b", "teamId": "away"}]}));
+        assert_eq!(done.community_id.as_deref(), Some("g"));
+        assert_eq!(done.standings.len(), 2);
+        assert_eq!((done.standings[0].club_id.as_str(), done.standings[0].points, done.standings[0].prizes), ("away", 2, 200));
+        assert_eq!((done.team_of("a"), done.team_of("b"), done.team_of("c")), (Some("home"), Some("away"), None));
+        assert!(!done.takes_ticket(), "a community event never takes a ticket");
+        // An ordinary event has neither.
+        let public = event(json!({"id": "t", "buyIn": 100, "entrantDetails": [{"id": "a", "username": "pt_a"}]}));
+        assert!(public.standings.is_empty() && public.community_id.is_none() && public.team_of("a").is_none());
+    }
+
+    #[test]
+    fn a_ticket_is_for_a_public_100_chip_tournament_only() {
+        assert!(event(json!({"buyIn": 100})).takes_ticket());
+        assert!(!event(json!({"buyIn": 200})).takes_ticket());
+        assert!(!event(json!({"buyIn": 50})).takes_ticket());
+        assert!(!event(json!({"buyIn": 100, "clubId": "c"})).takes_ticket());
+        assert!(!event(json!({"buyIn": 100, "clubId": "c", "seasonId": "s"})).takes_ticket());
+        assert!(!event(json!({"buyIn": 100, "communityId": "g"})).takes_ticket());
+        // The body names the ticket and nothing else; chips entry sends {}.
+        assert_eq!(ticket_body("item-1"), json!({"ticketId": "item-1"}));
+    }
+
+    #[test]
+    fn entry_refusals_have_their_own_sentences() {
+        use crate::services::economy_service as economy;
+        assert_eq!(entry_refusal(Some("TICKET_INELIGIBLE"), "Use a ticket at a public 100-chip tournament").as_deref(), Some(economy::TICKET_INELIGIBLE_TEXT));
+        assert_eq!(entry_refusal(Some("STORE_PAUSED"), "x").as_deref(), Some(economy::STORE_PAUSED_TEXT));
+        assert_eq!(entry_refusal(Some("TEAM_FULL"), "Team full").as_deref(), Some(TEAM_FULL_TEXT));
+        assert_eq!(entry_refusal(Some("INVALID_ENTRY"), "Invalid tournament entry").as_deref(), Some(INVALID_ENTRY_TEXT));
+        // The wallet's refusal of a ticket hold has no code of its own.
+        assert_eq!(entry_refusal(None, "Ticket unavailable").as_deref(), Some(economy::TICKET_UNAVAILABLE_TEXT));
+        assert_eq!(entry_refusal(Some("SOMETHING"), "Ticket unavailable").as_deref(), Some(economy::TICKET_UNAVAILABLE_TEXT));
+        assert_eq!(entry_refusal(None, "Seat unavailable"), None);
+        for text in [TEAM_FULL_TEXT, INVALID_ENTRY_TEXT, TICKET_UNCLEAR_TEXT, economy::TICKET_UNAVAILABLE_TEXT] {
+            assert!(is_entry_text(text) && !text.contains('$'));
+        }
+        assert!(TICKET_UNCLEAR_TEXT.contains("never used in place of the ticket"));
+        assert!(!is_entry_text("Seat unavailable"));
     }
 }

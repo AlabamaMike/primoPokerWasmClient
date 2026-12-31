@@ -63,6 +63,8 @@ src/
 │   ├── activity.rs        # /activity (private activity board) and `ActivitySummary`
 │   ├── challenges.rs      # /challenges, the profile's titles and frames, Progress teaser
 │   ├── rankings.rs        # /rankings: seasons, ladders, my standing, sharing
+│   ├── referrals.rs       # /invite: referral code, share links, offers, welcome reward claim
+│   ├── store.rs           # /store: reward points, offers, items, refunds; `use_economy`
 │   ├── cosmetics.rs       # FramedAvatar and TitleText, used wherever a player is shown
 │   ├── status.rs          # the service notice bar, `use_status`, `BlockedNote`
 │   ├── support/           # /support, cases, /feedback, appeal, password recovery
@@ -76,6 +78,8 @@ src/
 │   ├── auth_service.rs    # login, register (invitation codes), profile, wallet
 │   ├── engagement_service.rs # /api/engagement: activity board, goal, recaps
 │   ├── ranking_service.rs # /api/rankings: seasons, boards, standing, visibility
+│   ├── referral_service.rs # /api/referrals, and the referral / offer codes a visitor arrives with
+│   ├── economy_service.rs # /api/economy: points, offers, items, tickets, store designs
 │   ├── status_service.rs  # launch status: registration mode, feature flags, freeze, maintenance
 │   ├── table_service.rs   # tables: create, join, leave, look up
 │   ├── protocol.rs        # WebSocket message types
@@ -513,6 +517,71 @@ assets/                    # logos and textures
   fires the `primo-wallet` window event, on which the shell re-reads the wallet.
 - **Server unreachable**: any failed request raises a banner under the header;
   the client retries every 5 seconds and clears it when the server answers.
+
+### Phase 8: deal checks, referrals, community games, reward points
+
+- **Deal verification and hand disputes (8B)**: the table keeps the first
+  `dealCommitment` of each hand on the device; the replay page runs the
+  backend's verifier locally (no network) and shows *verified*,
+  *unavailable* or *mismatch*, and can open a hand dispute
+  (`POST /api/cases/hand-dispute`, a support case). Wording never claims
+  more than the verifier checks: it cannot attest to the randomness of the
+  shuffle, hidden cards, identical delivery to every client or the action
+  transcript; a mismatch alone does not establish cheating. Hole cards are
+  never sent with a dispute or written to a log.
+- **Referrals and campaign rewards (8C)**, `/invite` ("Invite friends", in
+  the footer), `referral_service.rs`:
+  - `GET /api/referrals` for totals, conditions, offers, enrollment,
+    progress and receipt; `POST /api/referrals/code {}` (needs a verified
+    mailbox); `POST /api/referrals/claim {}`: one empty request per click,
+    never repeated by the client, never for another player. `AWARD_PENDING`
+    shows the reserved receipt and a "Try the claim again" button.
+  - Share links are the server's relative links resolved against
+    `window.location.origin`, and only shown when they are `/?` plus the
+    two documented fields with well-formed codes. A link is labelled as a
+    referral link, an offer-only link (no personal code yet) or a direct
+    offer link (`referralLimitReached`).
+  - Arrival: `referral_service::capture_arrival()` runs before the router,
+    takes `referralCode` / `campaignCode` out of the query, rewrites the
+    address without them (`history.replaceState`) and keeps them in one
+    in-memory slot. A signed-out visitor is taken to the registration form
+    once, where both codes are shown for review, correction or removal and
+    sent only when present. They are dropped on registration, removal,
+    any sign-in and reload; never written to storage, logs or analytics. A
+    signed-in visitor's codes are dropped at once (a note says so).
+    `ATTRIBUTION_INVALID` offers "correct or remove". Invitation-only
+    registration still needs `inviteCode`.
+- **Community games (8D)**, `/community` (main navigation):
+  friend groups with player / viewer invitations, home games and recurring
+  poker nights, club competitions and challenges, watch-only viewers at the
+  table. Inbox kinds `group_invite`, `poker_night`, `poker_night_changed`,
+  `club_challenge`, `club_competition` are hints that lead to `/community`;
+  the dashboard is the truth and an item grants nothing.
+- **Reward points and the rewards store (8E)**, `/store` ("Rewards store",
+  in the footer), `economy_service.rs`:
+  - Points are shown apart from chips, without a chip mark or currency
+    sign. No payment control exists anywhere; `checkout` is ignored for
+    rendering and `enabled: false` / `STORE_PAUSED` disables redemption and
+    ticket entry while earning and refunds stay.
+  - Earning: each unlocked challenge cosmetic has a "Collect N points"
+    button (`POST /api/economy/earn {rewardId}`); nothing is collected
+    automatically.
+  - Redeeming: the price is confirmed first; the request carries
+    `expectedPoints` and one idempotency key per confirmed action. A
+    request without an answer is kept with its key: the player can send
+    the same request again or check the account first; the client never
+    re-sends by itself and blocks new point-moving actions until it is
+    settled. Refunds work the same way.
+  - Store designs (`styles`, `premiumStyle`) join the choices under
+    "Titles and frames" on the profile and are equipped with the same
+    `PUT /api/profiles/me/cosmetics` (both slots). `FramedAvatar` and
+    `TitleText` draw the store ids too (built-in names and colours for
+    other players, the server's own when the account is known); an expired
+    design drops out of the choices on the client's clock.
+  - Tournament tickets: `economy_service::entry_tickets(force)` gives the
+    unexpired `entry-100` items and `enabled`; the tournament page sends
+    `{ticketId}` only on the player's explicit choice and never falls back
+    to chips.
 
 ## 🎨 Visual Design & Branding
 
