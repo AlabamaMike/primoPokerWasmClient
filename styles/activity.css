@@ -1,0 +1,461 @@
+/* /activity (the private activity board), its compact summary, and
+   /rankings. Builds on the support and progression page styles. */
+
+/* --- Compact summary (mounted by other pages) --- */
+.ac-summary {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.35rem 0.5rem;
+    max-width: 100%;
+    padding: 0.35rem 0.6rem;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    border-radius: 999px;
+    background: rgba(0, 0, 0, 0.25);
+    color: #e2e8f0;
+    font-size: 0.85rem;
+    line-height: 1.3;
+    text-decoration: none;
+}
+
+.ac-summary:hover,
+.ac-summary:focus-visible {
+    border-color: var(--accent-gold, #fbbf24);
+    color: #ffffff;
+}
+
+.ac-summary:focus-visible {
+    outline: 2px solid var(--accent-gold, #fbbf24);
+    outline-offset: 2px;
+}
+
+.ac-summary-item + .ac-summary-item::before {
+    content: "·";
+    margin-right: 0.5rem;
+    color: #94a3b8;
+}
+
+.ac-summary-item.met {
+    color: #6ee7b7;
+}
+
+/* --- /activity --- */
+.ac-private,
+.rk-intro {
+    margin: 0 0 1.25rem;
+    color: #cbd5e1;
+    overflow-wrap: anywhere;
+}
+
+.ac-loading,
+.rk-loading {
+    color: #cbd5e1;
+}
+
+.ac-failed,
+.rk-failed {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    gap: 0.6rem;
+    color: #fecaca;
+}
+
+.ac-failed p,
+.rk-failed p {
+    margin: 0;
+}
+
+.ac-stale {
+    margin: 0 0 1rem;
+    padding: 0.6rem 0.8rem;
+    border-left: 3px solid #f6d27a;
+    background: rgba(246, 210, 122, 0.08);
+    color: #fef3c7;
+    overflow-wrap: anywhere;
+}
+
+.ac-comparison {
+    margin: 0 0 0.9rem;
+    font-size: 1.05rem;
+    color: #ffffff;
+}
+
+.ac-figures,
+.rk-figures {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+    gap: 0.75rem;
+    margin: 0;
+}
+
+.ac-figure,
+.rk-figure {
+    padding: 0.7rem 0.8rem;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    border-radius: 10px;
+    background: rgba(255, 255, 255, 0.03);
+    min-width: 0;
+}
+
+.ac-figure dt,
+.rk-figure dt {
+    font-size: 0.8rem;
+    color: #94a3b8;
+}
+
+.ac-figure dd,
+.rk-figure dd {
+    margin: 0.2rem 0 0;
+    font-weight: 600;
+    color: #f8fafc;
+    overflow-wrap: anywhere;
+}
+
+.ac-figure-note {
+    display: block;
+    font-weight: 400;
+    font-size: 0.85rem;
+    color: #cbd5e1;
+}
+
+.ac-suggestion {
+    margin: 0.9rem 0 0;
+}
+
+.ac-suggestion a,
+.ac-saved a,
+.ac-refused a,
+.rk-page p a {
+    color: var(--accent-gold, #fbbf24);
+    text-decoration: underline;
+}
+
+.ac-calendar {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 0.3rem;
+    max-width: 34rem;
+}
+
+.ac-weekday {
+    font-size: 0.75rem;
+    color: #94a3b8;
+    text-align: center;
+}
+
+.ac-day {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 3rem;
+    padding: 0.2rem 0.1rem;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.03);
+    color: #94a3b8;
+    min-width: 0;
+}
+
+.ac-day.blank {
+    border-color: transparent;
+    background: none;
+}
+
+.ac-day.active {
+    border-color: #34d399;
+    background: rgba(16, 185, 129, 0.2);
+    color: #ecfdf5;
+}
+
+.ac-day.today {
+    outline: 2px solid var(--accent-gold, #fbbf24);
+    outline-offset: 1px;
+}
+
+.ac-day-date {
+    font-size: 0.68rem;
+    white-space: nowrap;
+}
+
+.ac-day-hands {
+    font-weight: 700;
+    font-size: 0.95rem;
+    font-variant-numeric: tabular-nums;
+}
+
+.ac-goal-progress {
+    height: 0.75rem;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.1);
+    overflow: hidden;
+    max-width: 24rem;
+}
+
+.ac-goal-fill {
+    display: block;
+    height: 100%;
+    background: var(--accent-gold, #fbbf24);
+}
+
+.ac-goal-progress.met .ac-goal-fill {
+    background: #34d399;
+}
+
+.ac-goal-text {
+    margin: 0.5rem 0 0.9rem;
+}
+
+.ac-form {
+    display: flex;
+    flex-direction: column;
+    gap: 0.75rem;
+}
+
+.ac-field,
+.rk-field {
+    display: flex;
+    flex-direction: column;
+    gap: 0.3rem;
+    max-width: 18rem;
+}
+
+.ac-field.ac-check {
+    flex-direction: row;
+    align-items: flex-start;
+    gap: 0.6rem;
+    max-width: none;
+}
+
+.ac-check input {
+    width: 1.25rem;
+    height: 1.25rem;
+    margin-top: 0.15rem;
+    flex: none;
+}
+
+.ac-actions,
+.rk-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.75rem;
+    margin-top: 0.5rem;
+}
+
+.ac-actions .btn,
+.rk-actions .btn,
+.rk-pager .btn,
+.ac-failed .btn,
+.rk-failed .btn {
+    min-height: 44px;
+}
+
+.ac-saved,
+.rk-saved {
+    color: #a7f3d0;
+    overflow-wrap: anywhere;
+}
+
+.ac-refused,
+.rk-refused {
+    color: #fecaca;
+    overflow-wrap: anywhere;
+}
+
+#ac-goal:focus {
+    outline: 2px solid var(--accent-gold, #fbbf24);
+    outline-offset: 2px;
+}
+
+/* --- /rankings --- */
+.rk-choose {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    gap: 0.9rem 1.25rem;
+}
+
+.rk-choose .rk-note {
+    flex-basis: 100%;
+    margin: 0;
+}
+
+.rk-ladders {
+    display: inline-flex;
+    flex-wrap: wrap;
+    gap: 0.4rem;
+}
+
+.rk-ladder {
+    min-height: 44px;
+    padding: 0.4rem 0.9rem;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    border-radius: 999px;
+    background: transparent;
+    color: #e2e8f0;
+    font: inherit;
+    cursor: pointer;
+}
+
+.rk-ladder.active {
+    border-color: var(--accent-gold, #fbbf24);
+    background: rgba(251, 191, 36, 0.15);
+    color: #ffffff;
+    font-weight: 600;
+}
+
+.rk-ladder:focus-visible {
+    outline: 2px solid var(--accent-gold, #fbbf24);
+    outline-offset: 2px;
+}
+
+.rk-champion {
+    margin: 0.75rem 0 0;
+    font-weight: 700;
+    color: var(--accent-gold, #fbbf24);
+}
+
+.rk-mine > p {
+    margin: 0.75rem 0 0;
+    overflow-wrap: anywhere;
+}
+
+.rk-recent {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 0.35rem;
+    margin: 0.35rem 0 0;
+    padding: 0;
+    list-style: none;
+    font-variant-numeric: tabular-nums;
+}
+
+.rk-recent li {
+    padding: 0.15rem 0.5rem;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.04);
+}
+
+.rk-confirm {
+    margin-top: 0.75rem;
+    padding: 0.9rem 1rem;
+    border: 1px solid var(--accent-gold, #fbbf24);
+    border-radius: 10px;
+    background: rgba(251, 191, 36, 0.08);
+}
+
+.rk-confirm h3 {
+    margin: 0 0 0.4rem;
+}
+
+.rk-confirm p {
+    margin: 0;
+}
+
+.rk-table-wrap {
+    overflow-x: auto;
+    max-width: 100%;
+}
+
+.rk-table,
+.rk-tiers {
+    width: 100%;
+    border-collapse: collapse;
+}
+
+.rk-tiers {
+    max-width: 20rem;
+    margin-top: 0.75rem;
+}
+
+.rk-tiers caption {
+    text-align: left;
+    color: #cbd5e1;
+    padding-bottom: 0.3rem;
+}
+
+.rk-table th,
+.rk-table td,
+.rk-tiers th,
+.rk-tiers td {
+    padding: 0.5rem 0.6rem;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.08);
+    text-align: left;
+    font-weight: 400;
+    overflow-wrap: anywhere;
+}
+
+.rk-table thead th,
+.rk-tiers thead th {
+    font-size: 0.8rem;
+    color: #94a3b8;
+    font-weight: 600;
+}
+
+.rk-table .num {
+    text-align: right;
+    font-variant-numeric: tabular-nums;
+}
+
+.rk-table .rk-rank {
+    font-weight: 700;
+    width: 3.5rem;
+}
+
+.rk-table tr.mine {
+    background: rgba(251, 191, 36, 0.1);
+}
+
+.rk-you {
+    color: var(--accent-gold, #fbbf24);
+}
+
+.rk-pager {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 0.75rem;
+    margin-top: 0.9rem;
+}
+
+.rk-rules {
+    margin: 0 0 1.25rem;
+    padding: 0.9rem 1.1rem;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    border-radius: 14px;
+    background: rgba(0, 0, 0, 0.25);
+}
+
+.rk-rules summary {
+    cursor: pointer;
+    font-weight: 600;
+    min-height: 28px;
+}
+
+.rk-rules p {
+    margin: 0.75rem 0 0;
+    overflow-wrap: anywhere;
+}
+
+@media (max-width: 480px) {
+    .ac-day {
+        min-height: 2.75rem;
+    }
+
+    .ac-day-date {
+        font-size: 0.6rem;
+    }
+
+    .rk-table th,
+    .rk-table td {
+        padding: 0.45rem 0.35rem;
+        font-size: 0.9rem;
+    }
+
+    .rk-table .rk-rank {
+        width: 2.5rem;
+    }
+}

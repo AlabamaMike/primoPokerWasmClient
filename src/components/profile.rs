@@ -424,6 +424,25 @@ fn deposit_limit_text(limit: Option<u64>, until_reset_ms: Option<f64>) -> String
     )
 }
 
+/// A statistics read refused with 400 `INVALID_QUERY`: the control of the
+/// filter `error.field` names (when this card has one) and what to say.
+/// `None` for any other failure.
+fn statistics_refusal(code: Option<&str>, field: Option<&str>) -> Option<(Option<&'static str>, String)> {
+    if code != Some("INVALID_QUERY") {
+        return None;
+    }
+    Some(match field.map(str::trim) {
+        Some("period") => (Some("stats-period"), "Period: the server did not accept this choice. Choose another period.".to_string()),
+        Some("gameType") => (Some("stats-game-type"), "Games: the server did not accept this choice. Choose another kind of game.".to_string()),
+        // A filter this card does not have: named as plain text.
+        Some(other) if !other.is_empty() => {
+            let plain: String = other.chars().filter(|c| !c.is_control()).take(40).collect();
+            (None, format!("The server did not accept the filter \u{201c}{}\u{201d} of this request.", plain))
+        }
+        _ => (None, "The server did not accept this combination of filters.".to_string()),
+    })
+}
+
 fn chips_failure(error: &PokerError, adding: bool) -> String {
     let code = crate::services::api::error_code(error);
     // Deposits switched off, chip movements suspended, maintenance: the same
@@ -587,9 +606,11 @@ fn statistics_card(props: &StatisticsCardProps) -> Html {
     let statistics = use_state(|| Remote::<Statistics>::Loading);
     // Answers can arrive out of order when the selection changes quickly.
     let latest = use_mut_ref(|| 0u32);
+    // The filter a 400 `INVALID_QUERY` named in `error.field`, as its control's id.
+    let refused = use_state(|| None::<&'static str>);
 
     {
-        let (statistics, latest) = (statistics.clone(), latest.clone());
+        let (statistics, latest, refused) = (statistics.clone(), latest.clone(), refused.clone());
         use_effect_with((props.reload, *period, *game_type), move |(_, period, game_type)| {
             let (period, game_type) = (*period, *game_type);
             let ticket = {
@@ -598,6 +619,7 @@ fn statistics_card(props: &StatisticsCardProps) -> Html {
                 *latest
             };
             statistics.set(Remote::Loading);
+            refused.set(None);
             wasm_bindgen_futures::spawn_local(async move {
                 let result = auth_service::fetch_statistics(None, period, game_type).await;
                 if *latest.borrow() != ticket {
@@ -605,7 +627,16 @@ fn statistics_card(props: &StatisticsCardProps) -> Html {
                 }
                 statistics.set(match result {
                     Ok(found) => Remote::Ready(found),
-                    Err(error) => Remote::Failed(describe(&error)),
+                    Err(error) => {
+                        let named = statistics_refusal(crate::services::api::error_code(&error).as_deref(), crate::services::api::error_field(&error).as_deref());
+                        match named {
+                            Some((control, text)) => {
+                                refused.set(control);
+                                Remote::Failed(text)
+                            }
+                            None => Remote::Failed(describe(&error)),
+                        }
+                    }
                 });
             });
         });
@@ -622,7 +653,8 @@ fn statistics_card(props: &StatisticsCardProps) -> Html {
         html! {
             <label class="stats-filter" for={id}>
                 <span>{label}</span>
-                <select id={id} class="form-input" onchange={on_change}>
+                <select id={id} class={classes!("form-input", (*refused == Some(id)).then_some("error"))}
+                    aria-invalid={(*refused == Some(id)).then_some("true")} onchange={on_change}>
                     { for options.iter().map(|(value, text)| html! {
                         <option value={*value} selected={*value == current}>{*text}</option>
                     }) }
@@ -669,7 +701,7 @@ fn statistics_card(props: &StatisticsCardProps) -> Html {
                     <p class="profile-muted">{"This server does not keep player statistics."}</p>
                 },
                 Remote::Failed(error) => html! {
-                    <p class="profile-muted">{format!("Statistics could not be loaded: {}", error)}</p>
+                    <p class="profile-muted" id="stats-failed" role="alert">{format!("Statistics could not be loaded: {}", error)}</p>
                 },
             } }
             </div>
@@ -1205,6 +1237,18 @@ fn display_name_form(props: &UserFormProps) -> Html {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_refused_statistics_filter_is_named() {
+        assert_eq!(statistics_refusal(Some("INVALID_QUERY"), Some("period")).map(|named| named.0), Some(Some("stats-period")));
+        assert_eq!(statistics_refusal(Some("INVALID_QUERY"), Some("gameType")).map(|named| named.0), Some(Some("stats-game-type")));
+        let other = statistics_refusal(Some("INVALID_QUERY"), Some("endDate")).expect("named");
+        assert_eq!(other.0, None);
+        assert!(other.1.contains("\u{201c}endDate\u{201d}"));
+        assert!(statistics_refusal(Some("INVALID_QUERY"), None).is_some());
+        assert_eq!(statistics_refusal(Some("RATE_LIMIT_EXCEEDED"), Some("period")), None);
+        assert_eq!(statistics_refusal(None, None), None);
+    }
 
     #[test]
     fn server_refusals_land_on_their_fields() {

@@ -235,7 +235,7 @@ pub fn help_page() -> Html {
                     <li>{"Tick \"Remember me\" to stay signed in on this device after closing the browser. Without it, the session ends when you close the tab."}</li>
                     <li>{"You stay signed in while you keep playing: the session is renewed in the background. If it can no longer be renewed you are asked to sign in again and then returned to where you were."}</li>
                     <li>{"Keep your password somewhere safe."}</li>
-                    <li>{"Registration can be open, by invitation or closed. When it is by invitation, the Create account form asks for your invitation code: 32 characters, the digits 0 to 9 and the letters a to f. Paste it exactly as you received it. A code that is mistyped, expired, withdrawn or used up gets the same answer, so ask whoever invited you for a new one. When registration is open the code is optional; when it is closed the form is not offered, and signing in and password recovery still work. There is also a daily limit on new accounts, which resets at midnight UTC."}</li>
+                    <li>{"Registration can be open, by invitation or closed. When it is by invitation, the Create account form asks for your invitation code: 32 characters, the digits 0 to 9 and the letters a to f. Paste it exactly as you received it. A code that is mistyped, expired, withdrawn or used up gets the same answer, so ask whoever invited you for a new one. When registration is open the code is optional, and one that cannot be used does not stop you: the account is created and the code simply adds nothing. When it is closed the form is not offered, and signing in and password recovery still work. There is also a daily limit on new accounts, which resets at midnight UTC."}</li>
                 </ul>
             </section>
 
@@ -259,7 +259,8 @@ pub fn help_page() -> Html {
                     <li>{"A hand is dealt automatically as soon as two players are seated, and the next one follows shortly after each hand ends."}</li>
                     <li>{"At the end of a hand the winner is announced and the pot is added to their stack."}</li>
                 </ol>
-                <p>{"The lobby lists every open public table, so your friends can also find your table there. Private tables are reached by invite link or ID."}</p>
+                <p>{"The lobby lists public tables, so your friends can also find your table there. Private tables are reached by invite link or ID."}</p>
+                <p id="lobby-listing">{"By default the lobby shows live tables: those where somebody is seated. Tick \"Include empty tables\" to see empty ones too; an empty table that nobody uses leaves the list after about ten minutes, but its link and ID keep working. You can search by table name, hide full tables, filter by stakes and by game (Hold'em or Omaha) and sort; \"Show more\" loads the next 30. Quick Seat only seats you where players already sit: when there is no match it offers to queue with the same settings or to create a table."}</p>
                 <p>{"Players you meet can be added as friends from the lobby. Friend requests you receive appear there too."}</p>
             </section>
 
@@ -406,6 +407,33 @@ pub fn help_page() -> Html {
                     <li>{"Every completion also adds one star, even when you already own the reward. Stars are a permanent tally and nothing more. They cannot be spent, bought or given to anyone, and they change nothing about chips, experience, buy-ins, winnings, standings or who you are seated with. Reaching 10, 30 and 100 stars earns three more rewards."}</li>
                     <li>{"Under \"Titles and frames\" on your profile you choose one title and one frame to wear, or none. They are part of your public profile, so you need to have saved one, and other players see them only while your profile is public. Titles and frames are for show: they have no effect on any game."}</li>
                     <li>{"You are told when you complete a challenge or earn a reward the same way as for levels and badges, and the same notification setting and quiet hours apply. If a notification is missed, the challenges page is still right: it always shows what the server has recorded."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2 id="activity">{"Activity, weekly goal and recaps"}</h2>
+                <ul>
+                    <li>{"The Activity page (linked from the Progress page and from the lobby) shows the last 28 days, this week next to last week, and your streak of days in a row. It is private: nobody else can see it, and it says nothing about any other player."}</li>
+                    <li>{"A day counts once you were dealt into a hand that was completed, in any cash game or tournament, private and club games included. Sitting down, watching or signing in does not count. Days are UTC dates and weeks run from Monday to Sunday, so a day can begin and end at a different hour than yours."}</li>
+                    <li>{"If you have not played today yet, your streak stays as it is until midnight UTC. Missing a day costs nothing: activity never changes chips, prizes, experience, cosmetics or rankings."}</li>
+                    <li>{"You can set a weekly goal of 1 to 7 days, or none. Changing it re-counts the current week straight away, including days already played."}</li>
+                    <li>{"\"Save a recap\" puts a summary of today and the six days before into your notifications. One is kept per week; saving again that week shows the first one. It needs at least one completed hand in those seven days, and progress notifications must be switched on."}</li>
+                    <li>{"You can also ask for a recap each Monday of the week before. A week without a hand is skipped, it can arrive a little after midnight UTC, and it is never an email. The two choices are separate: saving a recap does not switch the weekly one on. Switching progress notifications off stops new recaps."}</li>
+                    <li>{"The page may suggest where to go next, such as the lobby, your hands or your challenges. It is only a link: nothing is ever joined, bought or bet for you."}</li>
+                </ul>
+            </section>
+
+            <section>
+                <h2 id="rankings">{"Rankings and seasons"}</h2>
+                <ul>
+                    <li>{"Rankings give you a rating for public games in each calendar quarter, on two ladders: cash games and tournaments. Everyone starts each season from the same rating. The Rankings page shows the rules, the tiers and the numbers needed to qualify exactly as the server sets them."}</li>
+                    <li>{"Only settled public games count. Private, password-protected and club games do not, and neither does joining, watching, registering or a cancelled tournament. A tournament counts in the quarter it finishes in, and its hands do not also count as cash hands."}</li>
+                    <li>{"Until you qualify your rating is provisional: it is kept, but you have no tier and no place. \"My standing\" shows what is still missing."}</li>
+                    <li>{"Your standing is private. Sharing is off at the start of every season and is one choice for both ladders of that season; the page asks you to confirm before anything is shown. Shared means your display name, rating, tier, games counted and place, including results from earlier in the same quarter."}</li>
+                    <li>{"Sharing needs a public profile. If yours is private the page says so and points to the profile privacy setting; it never changes that for you. If you share and later make your profile private, nothing is shown until it is public again."}</li>
+                    <li>{"You can stop sharing at any time, also after the season has ended. Once a quarter is over you cannot start sharing it any more. Your own final place stays visible to you."}</li>
+                    <li>{"Equal ratings share a place. For 48 hours after a quarter ends late results are still counted; then the season is final, and everyone tied for first is a champion."}</li>
+                    <li>{"Rankings never change chips, stakes, seats, who you are matched with, experience, prizes or cosmetics. They are separate from the leaderboards in the lobby, which show long-term statistics, and from club league seasons."}</li>
                 </ul>
             </section>
 

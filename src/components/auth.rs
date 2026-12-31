@@ -238,6 +238,16 @@ fn register_failure(error: &PokerError) -> (&'static str, String) {
     // The launch controls: each code has one sentence, and the status is
     // read again because this page's idea of it was out of date.
     if let Some(code) = api::error_code(error) {
+        // "This invitation cannot be used" stops a registration only in
+        // invitation mode. In open mode the server ignores a code it cannot
+        // use, so that refusal there means the mode has just changed (the
+        // status is read again by `rejected`), not that the player must
+        // find another code.
+        let invite_mode = crate::services::status_service::registration() == Some(crate::services::status_service::Registration::Invite);
+        if code == "INVITE_INVALID" && !invite_mode {
+            crate::services::status_service::rejected(&code);
+            return ("reg-invite", "The server did not accept this invitation code. The registration rules may have just changed: check the note above the form, or clear this field to register without a code.".to_string());
+        }
         if let Some(text) = crate::services::status_service::rejected(&code) {
             let field = if matches!(code.as_str(), "INVITE_REQUIRED" | "INVITE_INVALID") { "reg-invite" } else { "form" };
             return (field, text.to_string());
@@ -638,7 +648,7 @@ pub fn register_page() -> Html {
                         hint={ if invite_required {
                             "Paste the code exactly as you received it: 32 characters, digits and the letters a to f.".to_string()
                         } else {
-                            "Only if you were given one: 32 characters, digits and the letters a to f. Leave empty otherwise.".to_string()
+                            "Only if you were given one: 32 characters, digits and the letters a to f. Leave empty otherwise. Anyone can register for now: a code that is unknown, expired or used up does not stop you, it just adds nothing to the account.".to_string()
                         } }
                         value={form.invite.clone()}
                         on_input={edit("reg-invite", |form, value| form.invite = value)}

@@ -9,7 +9,7 @@
 //   shows what is unresolved and offers "Check again" (a read) and, for
 //   this browser's own request, sending the SAME request again.
 // * Refreshing (timer, notification, return to the tab) only reads.
-use gloo_timers::callback::Interval;
+use gloo_timers::callback::{Interval, Timeout};
 use wasm_bindgen::JsValue;
 use yew::prelude::*;
 
@@ -25,6 +25,8 @@ use crate::services::{api, status_service};
 const TICKET_REFRESH_SECONDS: f64 = 15.0;
 /// How long a finished attempt stays mentioned (milliseconds, server clock).
 const RECENT_MS: f64 = 10.0 * 60_000.0;
+/// The shortest time between two status reads caused by refresh events.
+const REFRESH_GAP_MS: f64 = 1_500.0;
 
 /// A full table whose waitlist the player asked to join.
 #[derive(Clone, PartialEq, Debug)]
@@ -66,6 +68,12 @@ pub struct MatchPanelProps {
     /// The ticket changed (for the cards).
     #[prop_or_default]
     pub on_ticket: Callback<Option<TicketMark>>,
+    /// Quick Seat found nobody to sit with: the player chose to open a table.
+    #[prop_or_default]
+    pub on_create_table: Callback<()>,
+    /// Why a new table cannot be created right now, if it cannot.
+    #[prop_or_default]
+    pub create_blocked: Option<&'static str>,
 }
 
 #[derive(Clone, PartialEq)]
@@ -203,6 +211,9 @@ pub enum Msg {
     Check,
     DismissNote,
     DismissEnded,
+    /// The delayed read that stands for a burst of refresh events.
+    ReadNow,
+    CreateTable,
     OpenTable(String),
     StateChanged,
 }
@@ -222,6 +233,10 @@ pub struct MatchPanel {
     /// No reads before this time (a 429 said to wait).
     pause_until: f64,
     last_read: f64,
+    /// Another read was asked for while one was in flight or too soon after
+    /// the last: one read follows, however many events arrived.
+    again: bool,
+    _pending: Option<Timeout>,
     /// The ticket whose end was already followed by a read.
     lapsed: Option<String>,
     /// A request that ended without the player ending it here: the ticket
@@ -255,6 +270,23 @@ impl MatchPanel {
         wasm_bindgen_futures::spawn_local(async move {
             link.send_message(Msg::Loaded(matchmaking::refresh().await));
         });
+    }
+
+    /// Read after a refresh event, at most once per `REFRESH_GAP_MS`: a
+    /// burst of `matchmaking_changed` frames costs one read now and at most
+    /// one more when it is over.
+    fn coalesced_read(&mut self, ctx: &Context<Self>) {
+        if self.loading {
+            self.again = true;
+            return;
+        }
+        let wait = REFRESH_GAP_MS - (now() - self.last_read);
+        if wait <= 0.0 {
+            self.read(ctx);
+        } else if self._pending.is_none() {
+            let link = ctx.link().clone();
+            self._pending = Some(Timeout::new(wait as u32 + 1, move || link.send_message(Msg::ReadNow)));
+        }
     }
 
     fn mark(&mut self, ctx: &Context<Self>) {
@@ -323,9 +355,19 @@ impl MatchPanel {
     fn handle(&mut self, ctx: &Context<Self>, msg: Msg) -> bool {
         match msg {
             Msg::Refresh => {
-
+                self.coalesced_read(ctx);
+                false
+            }
+            Msg::ReadNow => {
+                self._pending = None;
+                self.again = false;
                 self.read(ctx);
                 false
+            }
+            Msg::CreateTable => {
+                self.close();
+                ctx.props().on_create_table.emit(());
+                true
             }
             Msg::StateChanged => {
                 self.kept_status();
@@ -334,6 +376,10 @@ impl MatchPanel {
             }
             Msg::Loaded(result) => {
                 self.loading = false;
+                if self.again {
+                    self.again = false;
+                    self.coalesced_read(ctx);
+                }
                 let checking = self.busy == Some(Busy::Check);
                 if checking {
                     self.busy = None;
@@ -800,6 +846,8 @@ impl Component for MatchPanel {
             note: None,
             pause_until: 0.0,
             last_read: 0.0,
+            again: false,
+            _pending: None,
             lapsed: None,
             ended: None,
             asked_name: None,
@@ -1246,12 +1294,19 @@ impl MatchPanel {
                         if self.no_match {
                             <div class="lobby-notice info in-dialog match-no-match" role="status">
                                 <span class="lobby-notice-text">
-                                    {"No public cash table matches these settings right now. Nothing was taken from your wallet. Change the settings, or queue: you are then offered a seat when one comes up, or a new table when another player wants the same game with the same buy-in."}
+                                    {"Nobody is playing at a public cash table with these settings right now, and Quick Seat only seats you where players already sit. Nothing was taken from your wallet. Change the settings, queue (you are offered a seat when one comes up, or a new table when another player wants the same game with the same buy-in), or open a table yourself and wait there."}
                                 </span>
-                                <button type="button" class="lobby-btn secondary small match-queue-same-btn" disabled={busy}
-                                    onclick={link.callback(|_: MouseEvent| Msg::QueueSame)}>
-                                    { if self.busy == Some(Busy::Queue) { "Joining the queue…" } else { "Queue with these settings" } }
-                                </button>
+                                <span class="match-no-match-actions">
+                                    <button type="button" class="lobby-btn secondary small match-queue-same-btn" disabled={busy}
+                                        onclick={link.callback(|_: MouseEvent| Msg::QueueSame)}>
+                                        { if self.busy == Some(Busy::Queue) { "Joining the queue…" } else { "Queue with these settings" } }
+                                    </button>
+                                    <button type="button" class="lobby-btn ghost small match-create-table-btn"
+                                        disabled={busy || ctx.props().create_blocked.is_some()} title={ctx.props().create_blocked}
+                                        onclick={link.callback(|_: MouseEvent| Msg::CreateTable)}>
+                                        {"Create a table"}
+                                    </button>
+                                </span>
                             </div>
                         }
                     </>

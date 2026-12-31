@@ -1,15 +1,19 @@
 // The lobby's data layer. Components only talk to the functions in this file,
 // so the UI does not care which generation of the backend it is talking to.
 //
-// * Tables. `load_lobby` lists every public table from `/api/lobby/tables`
-//   (paged with `limit` + `cursor`, at most `LISTING_MAX_PAGES` pages; the
-//   server keeps an empty table listed for 24 hours after its last activity).
-//   Filtering and sorting are done in the browser on the loaded list; the
-//   endpoint also takes `search`, `stakes`, `game_type`, `seats_available`
-//   and `sort`, which this client does not send yet. `GET /api/tables/:id` is only
-//   asked for tables this browser remembers (created or joined here) that have
-//   someone seated or are not in the listing (private tables are never
-//   listed). That keeps a refresh at one request plus a handful.
+// * Tables. The lobby never loads the whole listing. `load_lobby` reads ONE
+//   page of `/api/lobby/tables`, filtered and ordered by the server
+//   (`occupiedOnly`, `hasSeats`, `search`, `minStakes`/`maxStakes`,
+//   `game_type`, `sort`, `limit`, `cursor`; filtering precedes paging and
+//   `pagination.total` counts the filtered tables). "Show more" reads the
+//   next page; a periodic refresh re-reads one page-sized block of what is
+//   on screen. The default view is live (occupied) tables.
+//   `GET /api/tables/:id` is asked for the tables this browser remembers
+//   (created or joined here; private tables are never listed): all of them
+//   on a full load (first load, manual refresh, once a minute), and on the
+//   refreshes in between only where the player sits or the seat count
+//   changed. The server has no filter for the table size; that one filter
+//   narrows the loaded rows in the browser and the page says so.
 //   On the old backend, which has no listing, the remembered ids are the list.
 // * Friends. `load_social` and the `*_friend*` functions use `/api/friends/*`.
 //   Sent requests come from `/api/friends/requests/sent`; a server without
@@ -35,15 +39,21 @@ use crate::types::{GameRoom, GameType, PokerError, RoomConfig, RoomFilter};
 
 const FAVOURITES_KEY: &str = "primo_poker_favourite_players";
 const SENT_REQUESTS_KEY: &str = "primo_poker_sent_friend_requests";
-const FILTER_KEY: &str = "primo_poker_room_filters_v2";
+// v3: the default became "live tables only" (empty tables are opt-in).
+const FILTER_KEY: &str = "primo_poker_room_filters_v3";
 const SORT_KEY: &str = "primo_poker_room_sort";
-/// Tables asked for per listing request, and how many pages are followed.
-const LISTING_PAGE_SIZE: usize = 100;
-const LISTING_MAX_PAGES: usize = 10;
+/// Tables per listing page ("Show more" adds one page).
+pub const LISTING_PAGE_SIZE: usize = 30;
+/// The most rows the server gives in one read; a refresh never asks more.
+pub const LISTING_MAX_LIMIT: usize = 100;
+/// An empty table the player visited stays in "Tables you visited" this
+/// long after its last activity in the live view (the server's own rule for
+/// keeping an idle empty table listed).
+const EMPTY_GRACE_MS: f64 = 10.0 * 60_000.0;
 /// Occupied tables the browser does not remember whose players are looked up
-/// per refresh.
+/// per full load.
 const EXTRA_DETAIL_LOOKUPS: usize = 6;
-/// Most listed tables asked per refresh for a betting structure the listing left null.
+/// Most listed tables asked per full load for a betting structure the listing left null.
 const BETTING_LOOKUPS: usize = 8;
 
 // ---------------------------------------------------------------------------
@@ -117,14 +127,39 @@ pub struct StaleTable {
     pub reason: String,
 }
 
+/// What one lobby load asks for.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LobbyRequest {
+    pub query: ListingQuery,
+    /// The block of the listing to read: rows `offset..offset + limit`.
+    pub offset: usize,
+    pub limit: usize,
+    /// Look every remembered table up (first load, manual refresh, once a
+    /// minute). Otherwise only where the player sits or the seat count moved.
+    pub full: bool,
+    /// The tables on screen now: what is not read again is carried over.
+    pub previous: Vec<LobbyTable>,
+    pub my_id: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct LobbySnapshot {
-    /// Remembered tables first (most recently visited first), then the rest of
-    /// the public listing, newest first.
-    pub tables: Vec<LobbyTable>,
+    /// The key of the query this answers (`ListingQuery::key`); an answer to
+    /// an older query is dropped by the page.
+    pub query_key: String,
+    pub offset: usize,
+    pub limit: usize,
+    /// Every remembered table was asked about (see `LobbyRequest::full`).
+    pub full: bool,
+    /// The rows of the block read, in the server's order.
+    pub rows: Vec<LobbyTable>,
+    /// How many public tables pass the filters on the server.
+    pub total: usize,
+    /// The tables this browser remembers, most recently visited first.
+    pub mine: Vec<LobbyTable>,
     pub stale: Vec<StaleTable>,
-    /// The server's public table listing answered, so the list is every public
-    /// table and not just the ones this browser remembers.
+    /// The server's public table listing answered, so the list is public
+    /// tables and not just the ones this browser remembers.
     pub public_listing: bool,
 }
 
@@ -294,91 +329,232 @@ thread_local! {
     static LISTING_AVAILABLE: Cell<bool> = const { Cell::new(true) };
 }
 
-/// Every public table, following the listing's cursor.
+/// The filters, search text and order of the table list: what the server is
+/// asked with.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ListingQuery {
+    pub filter: RoomFilter,
+    pub search: String,
+    pub sort: RoomSort,
+}
+
+/// The longest search text sent (a table name is at most this long).
+pub const SEARCH_MAX: usize = 50;
+
+fn percent_encode(text: &str) -> String {
+    let mut encoded = String::new();
+    for byte in text.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => encoded.push(byte as char),
+            _ => encoded.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    encoded
+}
+
+impl ListingQuery {
+    pub fn search_text(&self) -> String {
+        self.search.trim().chars().take(SEARCH_MAX).collect::<String>().to_lowercase()
+    }
+
+    /// The filter part of the query string (no paging). Every key appears at
+    /// most once: the server refuses a repeated key.
+    pub fn key(&self) -> String {
+        let filter = &self.filter;
+        let mut parts: Vec<String> = Vec::new();
+        if !filter.show_empty_rooms {
+            parts.push("occupiedOnly=true".to_string());
+        }
+        if !filter.show_full_rooms {
+            parts.push("hasSeats=true".to_string());
+        }
+        let search = self.search_text();
+        if !search.is_empty() {
+            parts.push(format!("search={}", percent_encode(&search)));
+        }
+        // The server compares the big blind; a reversed range is refused, so
+        // it is never sent.
+        let (min, max) = match (filter.min_stakes, filter.max_stakes) {
+            (Some(min), Some(max)) if min > max => (Some(max), Some(min)),
+            range => range,
+        };
+        if let Some(min) = min.filter(|min| *min > 0) {
+            parts.push(format!("minStakes={}", min));
+        }
+        if let Some(max) = max.filter(|max| *max > 0) {
+            parts.push(format!("maxStakes={}", max));
+        }
+        // One game at a time; the server knows `texas_holdem` and `omaha`.
+        match filter.game_types.first() {
+            Some(GameType::TexasHoldem) => parts.push("game_type=texas_holdem".to_string()),
+            Some(GameType::Omaha) => parts.push("game_type=omaha".to_string()),
+            _ => {}
+        }
+        if let Some(sort) = self.sort.wire() {
+            parts.push(format!("sort={}", sort));
+        }
+        parts.join("&")
+    }
+
+    /// `GET` path for rows `offset..offset + limit`.
+    pub fn path(&self, limit: usize, offset: usize) -> String {
+        let mut path = format!("/api/lobby/tables?limit={}", limit.clamp(1, LISTING_MAX_LIMIT));
+        if offset > 0 {
+            path.push_str(&format!("&cursor={}", offset));
+        }
+        let key = self.key();
+        if !key.is_empty() {
+            path.push('&');
+            path.push_str(&key);
+        }
+        path
+    }
+
+    /// A game the server cannot filter by was chosen: it has no such tables.
+    pub fn unanswerable(&self) -> bool {
+        self.filter
+            .game_types
+            .first()
+            .is_some_and(|game| !matches!(game, GameType::TexasHoldem | GameType::Omaha))
+    }
+}
+
+/// One block of the listing.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ListingPage {
+    pub rows: Vec<LobbyTable>,
+    pub total: usize,
+}
+
+/// Read a listing answer (`{tables, pagination{total, hasMore}}`; a bare
+/// array on older servers). Club rows are left out.
+fn parse_listing(listing: &Value) -> ListingPage {
+    let entries = listing
+        .as_array()
+        .or_else(|| listing.get("tables").and_then(Value::as_array))
+        .cloned()
+        .unwrap_or_default();
+    let mut rows: Vec<LobbyTable> = Vec::new();
+    for entry in &entries {
+        // Club games are never listed publicly; should a row carry `clubId`
+        // all the same, it stays out of the lobby.
+        if entry.get("clubId").and_then(Value::as_str).is_some_and(|club| !club.is_empty()) {
+            if let Some(id) = entry.get("id").or_else(|| entry.get("tableId")).and_then(Value::as_str) {
+                note_club_table(id);
+            }
+            continue;
+        }
+        if let Some(table) = table_from_listing(entry) {
+            if !rows.iter().any(|known| known.room.id == table.room.id) {
+                rows.push(table);
+            }
+        }
+    }
+    let total = listing
+        .get("pagination")
+        .and_then(|pagination| pagination.get("total"))
+        .and_then(Value::as_u64)
+        .map(|total| total as usize)
+        .unwrap_or(rows.len());
+    ListingPage { rows, total }
+}
+
+/// One block of the public listing, filtered and ordered by the server: a
+/// single request.
 ///
 /// `Ok(None)` when the endpoint does not exist (old backend).
-async fn fetch_listing() -> Result<Option<Vec<LobbyTable>>, PokerError> {
+async fn fetch_page(query: &ListingQuery, limit: usize, offset: usize) -> Result<Option<ListingPage>, PokerError> {
     if !LISTING_AVAILABLE.with(Cell::get) {
         return Ok(None);
     }
-    let mut tables: Vec<LobbyTable> = Vec::new();
-    let mut cursor: Option<String> = None;
-    for page in 0..LISTING_MAX_PAGES {
-        let mut path = format!("/api/lobby/tables?limit={}", LISTING_PAGE_SIZE);
-        if let Some(cursor) = &cursor {
-            path.push_str(&format!("&cursor={}", cursor));
-        }
-        let listing: Value = match api::get(&path, Auth::None).await {
-            Ok(listing) => listing,
-            // Asked to slow down: keep the last list and pause the refresh.
-            Err(PokerError::GameError(message)) if note_rate_limit(&message) => {
-                if page == 0 {
-                    return Err(PokerError::GameError(message));
+    if query.unanswerable() {
+        return Ok(Some(ListingPage::default()));
+    }
+    match api::get::<Value>(&query.path(limit, offset), Auth::None).await {
+        Ok(listing) => Ok(Some(parse_listing(&listing))),
+        Err(error) => {
+            if api::error_code(&error).as_deref() == Some("INVALID_LOBBY_QUERY") {
+                let field = api::error_field(&error).unwrap_or_else(|| "filter".to_string());
+                return Err(PokerError::GameError(format!(
+                    "The server did not accept the table filters (\"{}\"). Reset the filters and try again.",
+                    field
+                )));
+            }
+            match error {
+                // The server answered that it has no listing: an old backend.
+                PokerError::GameError(message) if !note_rate_limit(&message) && says_not_found(&message) => {
+                    LISTING_AVAILABLE.with(|flag| flag.set(false));
+                    Ok(None)
                 }
-                break;
+                error => Err(error),
             }
-            // The server answered that it has no listing: an old backend.
-            Err(PokerError::GameError(message)) if page == 0 && says_not_found(&message) => {
-                LISTING_AVAILABLE.with(|flag| flag.set(false));
-                return Ok(None);
-            }
-            Err(error) if page == 0 => return Err(error),
-            // A later page failed: show what was loaded.
-            Err(_) => break,
-        };
-        let entries = listing
-            .as_array()
-            .or_else(|| listing.get("tables").and_then(Value::as_array))
-            .cloned()
-            .unwrap_or_default();
-        // Club games are never listed publicly; should a row carry `clubId`
-        // all the same, it stays out of the lobby.
-        let public = entries.iter().filter(|entry| {
-            let club = entry.get("clubId").and_then(Value::as_str).is_some_and(|club| !club.is_empty());
-            if club {
-                if let Some(id) = entry.get("id").or_else(|| entry.get("tableId")).and_then(Value::as_str) {
-                    note_club_table(id);
-                }
-            }
-            !club
-        });
-        for table in public.filter_map(table_from_listing) {
-            // The listing's order shifts between requests; skip repeats.
-            if !tables.iter().any(|known| known.room.id == table.room.id) {
-                tables.push(table);
-            }
-        }
-        let pagination = listing.get("pagination");
-        let has_more = pagination
-            .and_then(|p| p.get("hasMore"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        cursor = pagination.and_then(|p| p.get("cursor")).and_then(|c| match c {
-            // The server takes a non-negative whole number as the cursor
-            // and answers 400 INVALID_LOBBY_QUERY for anything else.
-            Value::String(text) if !text.is_empty() && text.chars().all(|c| c.is_ascii_digit()) => Some(text.clone()),
-            Value::Number(number) if number.is_u64() => Some(number.to_string()),
-            _ => None,
-        });
-        if !has_more || cursor.is_none() || entries.is_empty() {
-            break;
         }
     }
-    Ok(Some(tables))
 }
 
-/// Everything the lobby list needs. Fails only when the server could not be
-/// reached at all.
-pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
+/// Put a block read from the server into the rows held: rows
+/// `offset..offset + limit` are replaced by `block`, a table appears once,
+/// and nothing is kept beyond `total`.
+pub fn merge_rows(held: &[LobbyTable], block: Vec<LobbyTable>, offset: usize, limit: usize, total: usize) -> Vec<LobbyTable> {
+    let in_block = |table: &LobbyTable| block.iter().any(|row| row.room.id == table.room.id);
+    let offset = offset.min(held.len());
+    let mut merged: Vec<LobbyTable> = held[..offset].iter().filter(|table| !in_block(table)).cloned().collect();
+    let after: Vec<LobbyTable> = held
+        .iter()
+        .skip(offset + limit)
+        .filter(|table| !in_block(table))
+        .cloned()
+        .collect();
+    // A short block is the end of the list: nothing held comes after it.
+    let ended = block.len() < limit;
+    merged.extend(block);
+    if !ended {
+        merged.extend(after);
+    }
+    merged.truncate(total);
+    merged
+}
+
+/// The list the page works with: remembered tables first (with what the
+/// listing rows add), then the listing rows that are not remembered.
+pub fn combine(mine: &[LobbyTable], rows: &[LobbyTable]) -> Vec<LobbyTable> {
+    let mut tables: Vec<LobbyTable> = mine
+        .iter()
+        .map(|table| match rows.iter().find(|row| row.room.id == table.room.id) {
+            Some(row) if table.players_known => LobbyTable {
+                listed: true,
+                created_ms: row.created_ms,
+                avg_pot: row.avg_pot,
+                hands_per_hour: row.hands_per_hour,
+                waiting: row.waiting,
+                available: row.available,
+                ..table.clone()
+            },
+            Some(row) => LobbyTable { remembered: true, ..row.clone() },
+            None => LobbyTable { listed: false, ..table.clone() },
+        })
+        .collect();
+    tables.extend(
+        rows.iter()
+            .filter(|row| !mine.iter().any(|table| table.room.id == row.room.id))
+            .cloned(),
+    );
+    tables
+}
+
+/// The table list: one block of the public listing plus the tables this
+/// browser remembers. Fails only when the server could not be reached at all.
+pub async fn load_lobby(request: LobbyRequest) -> Result<LobbySnapshot, PokerError> {
     // Remembered ids are kept most-recent-first by `remember_table`.
     let known = table_service::known_table_ids();
-    let listing = fetch_listing().await?;
-    let public_listing = listing.is_some();
-    let listed = listing.unwrap_or_default();
+    let page = fetch_page(&request.query, request.limit, request.offset).await?;
+    let public_listing = page.is_some();
+    let ListingPage { rows: listed, total } = page.unwrap_or_default();
+    let previous = |id: &str| request.previous.iter().find(|table| table.room.id == id);
 
     if !public_listing && known.is_empty() {
         return if table_service::server_reachable().await {
-            Ok(LobbySnapshot::default())
+            Ok(LobbySnapshot { query_key: request.query.key(), full: true, ..LobbySnapshot::default() })
         } else {
             Err(PokerError::NetworkError(
                 "The poker server did not answer".to_string(),
@@ -386,43 +562,44 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
         };
     }
 
-    // Detail lookups: remembered tables that are occupied (to know who sits
-    // there, the player included), that the listing does not show, or whose
-    // betting structure is not known yet (asked once per page load).
-    let detail_ids: Vec<String> = known
+    // Detail lookups. A full load (or a server without a listing) asks about
+    // every remembered table. In between, only about those where the player
+    // sits, those not looked up yet, and those whose seat count moved.
+    let full = request.full || !public_listing;
+    let mut detail_ids: Vec<String> = known
         .iter()
         .filter(|id| {
-            listed
+            if full {
+                return true;
+            }
+            let Some(before) = previous(id).filter(|table| table.players_known) else { return true };
+            let moved = listed
                 .iter()
-                .find(|table| &table.room.id == *id)
-                .map(|table| table.room.current_players > 0 || table.betting.is_none())
-                .unwrap_or(true)
+                .find(|row| &row.room.id == *id)
+                .is_some_and(|row| row.room.current_players != before.room.current_players);
+            moved || before.seat_of(&request.my_id).is_some()
         })
         .cloned()
         .collect();
-    // ...plus a few of the busiest other tables, so the lobby can show who is
-    // playing (and notice a seat taken from another browser).
-    let mut busiest: Vec<&LobbyTable> = listed
-        .iter()
-        .filter(|table| table.room.current_players > 0 && !known.contains(&table.room.id))
-        .collect();
-    busiest.sort_by(|a, b| b.room.current_players.cmp(&a.room.current_players));
-    let mut detail_ids = detail_ids;
-    detail_ids.extend(
-        busiest
+    if full {
+        // ...plus a few of the busiest other tables on screen, so the lobby
+        // can show who is playing (and notice a seat taken elsewhere).
+        let mut busiest: Vec<&LobbyTable> = listed
             .iter()
-            .take(EXTRA_DETAIL_LOOKUPS)
-            .map(|table| table.room.id.clone()),
-    );
-    // Rows published before the listing carried `bettingStructure` report it
-    // as null; the table itself knows. A few per refresh, remembered after.
-    let unlabelled: Vec<String> = listed
-        .iter()
-        .filter(|table| table.betting.is_none() && !detail_ids.contains(&table.room.id))
-        .take(BETTING_LOOKUPS)
-        .map(|table| table.room.id.clone())
-        .collect();
-    detail_ids.extend(unlabelled);
+            .filter(|table| table.room.current_players > 0 && !known.contains(&table.room.id))
+            .collect();
+        busiest.sort_by(|a, b| b.room.current_players.cmp(&a.room.current_players));
+        detail_ids.extend(busiest.iter().take(EXTRA_DETAIL_LOOKUPS).map(|table| table.room.id.clone()));
+        // Rows published before the listing carried `bettingStructure` report
+        // it as null; the table itself knows. A few, remembered after.
+        let unlabelled: Vec<String> = listed
+            .iter()
+            .filter(|table| table.betting.is_none() && !detail_ids.contains(&table.room.id))
+            .take(BETTING_LOOKUPS)
+            .map(|table| table.room.id.clone())
+            .collect();
+        detail_ids.extend(unlabelled);
+    }
     let results = join_all(detail_ids.iter().map(|id| fetch_table(id))).await;
 
     let mut details: Vec<LobbyTable> = Vec::new();
@@ -457,7 +634,7 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
                     answered = true;
                     continue;
                 }
-                if !is_listed {
+                if !is_listed && previous(id).is_none() {
                     stale.push(StaleTable {
                         id: id.clone(),
                         gone: false,
@@ -474,58 +651,53 @@ pub async fn load_lobby() -> Result<LobbySnapshot, PokerError> {
         }
     }
 
-    // Remembered tables first, in remembered order; then the other public
-    // tables, newest first.
-    let mut tables: Vec<LobbyTable> = Vec::new();
-    for id in &known {
-        let from_listing = listed.iter().find(|table| &table.room.id == id);
-        let detail = details.iter().find(|table| &table.room.id == id);
-        let merged = match (from_listing, detail) {
-            (Some(listing), Some(detail)) => Some(LobbyTable {
-                listed: true,
-                created_ms: listing.created_ms,
-                avg_pot: listing.avg_pot,
-                hands_per_hour: listing.hands_per_hour,
-                waiting: listing.waiting,
-                available: listing.available,
-                ..detail.clone()
-            }),
-            (Some(listing), None) => Some(listing.clone()),
-            (None, Some(detail)) => Some(detail.clone()),
-            (None, None) => None,
-        };
-        if let Some(mut table) = merged {
-            table.remembered = true;
-            tables.push(table);
+    // Remembered tables, in remembered order: what was just looked up, else
+    // what was known before, else the listing row.
+    let gone = |id: &str| stale.iter().any(|table| table.id == id && table.gone);
+    let mut mine: Vec<LobbyTable> = Vec::new();
+    for id in known.iter().filter(|id| !is_club_table(id)) {
+        let found = details
+            .iter()
+            .find(|table| &table.room.id == id)
+            .or_else(|| if gone(id) { None } else { previous(id) })
+            .or_else(|| listed.iter().find(|table| &table.room.id == id));
+        if let Some(table) = found {
+            mine.push(LobbyTable { remembered: true, ..table.clone() });
         }
     }
-    let mut others: Vec<LobbyTable> = listed
+    // The rows of the block, with the players where they are known.
+    let rows: Vec<LobbyTable> = listed
         .into_iter()
-        .filter(|table| !known.contains(&table.room.id))
-        .map(|listing| match details.iter().find(|table| table.room.id == listing.room.id) {
-            Some(detail) => LobbyTable {
-                listed: true,
-                remembered: false,
-                created_ms: listing.created_ms,
-                avg_pot: listing.avg_pot,
-                hands_per_hour: listing.hands_per_hour,
-                waiting: listing.waiting,
-                available: listing.available,
-                ..detail.clone()
-            },
-            None => listing,
+        .map(|row| {
+            let detail = details.iter().find(|table| table.room.id == row.room.id).or_else(|| {
+                // Carried over while the seat count stands.
+                previous(&row.room.id)
+                    .filter(|table| table.players_known && table.room.current_players == row.room.current_players)
+            });
+            match detail {
+                Some(detail) => LobbyTable {
+                    listed: true,
+                    remembered: false,
+                    created_ms: row.created_ms,
+                    avg_pot: row.avg_pot,
+                    hands_per_hour: row.hands_per_hour,
+                    waiting: row.waiting,
+                    available: row.available,
+                    ..detail.clone()
+                },
+                None => row,
+            }
         })
         .collect();
-    others.sort_by(|a, b| {
-        b.created_ms
-            .unwrap_or(0.0)
-            .partial_cmp(&a.created_ms.unwrap_or(0.0))
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    tables.extend(others);
 
     Ok(LobbySnapshot {
-        tables,
+        query_key: request.query.key(),
+        offset: request.offset,
+        limit: request.limit,
+        full,
+        rows,
+        total,
+        mine,
         stale,
         public_listing,
     })
@@ -798,6 +970,16 @@ impl RoomSort {
             .find(|sort| sort.key() == key)
             .unwrap_or_default()
     }
+
+    /// The server's `sort` value; `None` is its default order (newest first).
+    pub fn wire(self) -> Option<&'static str> {
+        match self {
+            RoomSort::Recent => None,
+            RoomSort::MostPlayers => Some("players_desc"),
+            RoomSort::StakesLowHigh => Some("stakes_asc"),
+            RoomSort::StakesHighLow => Some("stakes_desc"),
+        }
+    }
 }
 
 pub fn saved_sort() -> RoomSort {
@@ -808,7 +990,7 @@ pub fn save_sort(sort: RoomSort) {
     let _ = LocalStorage::set(SORT_KEY, sort);
 }
 
-/// A filter that hides nothing.
+/// The default view: live tables (someone is seated), any game, any stakes.
 pub fn default_filter() -> RoomFilter {
     RoomFilter {
         min_stakes: None,
@@ -816,7 +998,7 @@ pub fn default_filter() -> RoomFilter {
         max_players_filter: None,
         game_types: Vec::new(),
         show_full_rooms: true,
-        show_empty_rooms: true,
+        show_empty_rooms: false,
     }
 }
 
@@ -842,51 +1024,74 @@ pub fn size_bucket(max_players: u8) -> u8 {
     }
 }
 
-pub fn matches_filter(table: &LobbyTable, filter: &RoomFilter) -> bool {
+/// The one filter the server does not have: the table size, applied in the
+/// browser to the rows that are loaded.
+pub fn size_matches(table: &LobbyTable, filter: &RoomFilter) -> bool {
+    filter
+        .max_players_filter
+        .is_none_or(|bucket| size_bucket(table.room.max_players) == bucket)
+}
+
+/// The server's filters, repeated in the browser for a table the listing
+/// did not send (a remembered table: private, or outside the loaded pages).
+/// In the live view an empty table still shows for ten minutes after its
+/// last activity, so a table just created or just left does not vanish.
+pub fn matches_filter(table: &LobbyTable, query: &ListingQuery, now_ms: f64) -> bool {
     let room = &table.room;
+    let filter = &query.filter;
     if !filter.game_types.is_empty() && !filter.game_types.contains(&room.game_type) {
         return false;
     }
-    if filter.min_stakes.is_some_and(|min| room.big_blind < min) {
+    let (min, max) = match (filter.min_stakes, filter.max_stakes) {
+        (Some(min), Some(max)) if min > max => (Some(max), Some(min)),
+        range => range,
+    };
+    if min.is_some_and(|min| room.big_blind < min) || max.is_some_and(|max| room.big_blind > max) {
         return false;
     }
-    if filter.max_stakes.is_some_and(|max| room.big_blind > max) {
+    if !size_matches(table, filter) {
         return false;
     }
-    if filter
-        .max_players_filter
-        .is_some_and(|bucket| size_bucket(room.max_players) != bucket)
-    {
+    let search = query.search_text();
+    if !search.is_empty() && !room.name.to_lowercase().contains(&search) {
         return false;
     }
     if room.current_players == 0 && !filter.show_empty_rooms {
-        return false;
+        let last = table.last_activity_ms.or(table.created_ms);
+        if !last.is_some_and(|last| now_ms - last < EMPTY_GRACE_MS) {
+            return false;
+        }
     }
-    if table.is_full() && !filter.show_full_rooms {
+    if !filter.show_full_rooms && (table.is_full() || table.seats_held()) {
         return false;
     }
     true
 }
 
-/// Apply the filter, then order. `tables` arrives most-recent-first and the
-/// sorts are stable, so recency breaks ties.
-pub fn visible_tables(tables: &[LobbyTable], filter: &RoomFilter, sort: RoomSort) -> Vec<LobbyTable> {
-    let mut visible: Vec<LobbyTable> = tables
-        .iter()
-        .filter(|table| matches_filter(table, filter))
-        .cloned()
-        .collect();
-    match sort {
-        RoomSort::Recent => {}
-        RoomSort::MostPlayers => {
-            visible.sort_by(|a, b| b.room.current_players.cmp(&a.room.current_players))
-        }
-        RoomSort::StakesLowHigh => visible.sort_by_key(|table| table.room.big_blind),
-        RoomSort::StakesHighLow => {
-            visible.sort_by(|a, b| b.room.big_blind.cmp(&a.room.big_blind))
+/// The lobby's groups: (tables the player visited and is not seated at,
+/// other public tables). A visited table shows when the server sent it for
+/// these filters or when it passes them here; the rest are the listing rows
+/// in the server's order. Tables the player is seated at are shown apart,
+/// whatever the filters say.
+pub fn visible_tables(
+    tables: &[LobbyTable],
+    query: &ListingQuery,
+    my_id: &str,
+    now_ms: f64,
+) -> (Vec<LobbyTable>, Vec<LobbyTable>) {
+    let mut visited = Vec::new();
+    let mut others = Vec::new();
+    for table in tables.iter().filter(|table| table.seat_of(my_id).is_none()) {
+        if table.remembered {
+            let shown = if table.listed { size_matches(table, &query.filter) } else { matches_filter(table, query, now_ms) };
+            if shown {
+                visited.push(table.clone());
+            }
+        } else if size_matches(table, &query.filter) {
+            others.push(table.clone());
         }
     }
-    visible
+    (visited, others)
 }
 
 /// Outcome of looking for a table to quick-join.
@@ -2246,5 +2451,212 @@ mod release_5a1_tests {
         assert_eq!(friend_from(&row).unwrap().display_name, "pt Zebra");
         let bare = json!({"friendshipId": 1, "userId": "p1", "username": "pt_ab"});
         assert_eq!(friend_from(&bare).unwrap().display_name, "pt_ab");
+    }
+}
+
+#[cfg(test)]
+mod paged_listing_tests {
+    use super::*;
+
+    fn query() -> ListingQuery {
+        ListingQuery { filter: default_filter(), search: String::new(), sort: RoomSort::Recent }
+    }
+
+    fn row(id: &str, occupied: u8, seats: u8) -> LobbyTable {
+        LobbyTable {
+            room: GameRoom {
+                id: id.to_string(),
+                name: format!("pt {}", id),
+                game_type: GameType::TexasHoldem,
+                current_players: occupied,
+                max_players: seats,
+                small_blind: 1,
+                big_blind: 2,
+                min_buy_in: 40,
+                max_buy_in: 200,
+                is_private: false,
+                is_active: false,
+                created_at: chrono::Utc::now(),
+            },
+            players: Vec::new(),
+            players_known: false,
+            betting: Some("no_limit".to_string()),
+            hand_in_progress: false,
+            last_activity_ms: None,
+            created_ms: None,
+            remembered: false,
+            listed: true,
+            avg_pot: 0,
+            hands_per_hour: 0,
+            waiting: 0,
+            available: Some((seats - occupied) as i64),
+        }
+    }
+
+    fn ids(tables: &[LobbyTable]) -> Vec<&str> {
+        tables.iter().map(|table| table.room.id.as_str()).collect()
+    }
+
+    #[test]
+    fn the_default_view_asks_for_live_tables_one_page() {
+        assert_eq!(query().key(), "occupiedOnly=true");
+        assert_eq!(query().path(LISTING_PAGE_SIZE, 0), "/api/lobby/tables?limit=30&occupiedOnly=true");
+        assert_eq!(query().path(30, 60), "/api/lobby/tables?limit=30&cursor=60&occupiedOnly=true");
+        // Never more than the server gives in one read, never zero.
+        assert!(query().path(500, 0).starts_with("/api/lobby/tables?limit=100&"));
+        assert!(query().path(0, 0).starts_with("/api/lobby/tables?limit=1&"));
+    }
+
+    #[test]
+    fn every_filter_is_sent_once_with_the_servers_names() {
+        let mut query = query();
+        query.filter.show_empty_rooms = true;
+        assert_eq!(query.key(), "");
+        assert_eq!(query.path(30, 0), "/api/lobby/tables?limit=30");
+        query.filter.show_full_rooms = false;
+        query.filter.min_stakes = Some(11);
+        query.filter.max_stakes = Some(50);
+        query.filter.game_types = vec![GameType::Omaha];
+        query.filter.max_players_filter = Some(6);
+        query.search = "  Pt Acc & more  ".to_string();
+        query.sort = RoomSort::StakesLowHigh;
+        let key = query.key();
+        assert_eq!(key, "hasSeats=true&search=pt%20acc%20%26%20more&minStakes=11&maxStakes=50&game_type=omaha&sort=stakes_asc");
+        // The table size has no server filter: it is not sent.
+        assert!(!key.contains("axPlayers") && !key.contains("seats_available"));
+        let mut names: Vec<&str> = key.split('&').map(|part| part.split('=').next().unwrap()).collect();
+        let count = names.len();
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), count);
+        // A reversed range would be refused: it is sent in order.
+        query.filter.min_stakes = Some(50);
+        query.filter.max_stakes = Some(11);
+        assert!(query.key().contains("minStakes=11&maxStakes=50"));
+        assert_eq!(RoomSort::MostPlayers.wire(), Some("players_desc"));
+        assert_eq!(RoomSort::StakesHighLow.wire(), Some("stakes_desc"));
+        assert_eq!(RoomSort::Recent.wire(), None);
+        // A long search is cut to a table name's length.
+        query.search = "x".repeat(200);
+        assert_eq!(query.search_text().len(), SEARCH_MAX);
+        // A game the server does not deal is not asked for.
+        query.filter.game_types = vec![GameType::SevenCardStud];
+        assert!(query.unanswerable() && !query.key().contains("game_type"));
+    }
+
+    #[test]
+    fn a_listing_answer_gives_rows_and_the_filtered_total() {
+        let answer = json!({
+            "tables": [
+                {"id": "a", "name": "pt a", "gameType": "texas_holdem", "bettingStructure": "no_limit", "isActive": true,
+                 "minBuyIn": 100, "maxBuyIn": 400, "stakes": {"smallBlind": 1, "bigBlind": 2, "currency": "chips"},
+                 "seats": {"total": 2, "occupied": 1, "available": 0}, "statistics": {"avgPot": 12, "handsPerHour": 30, "playersPerFlop": 0},
+                 "waitingList": 3},
+                {"id": "a", "name": "repeat", "stakes": {"smallBlind": 1, "bigBlind": 2}},
+                {"id": "club", "name": "club game", "clubId": "c1", "stakes": {"smallBlind": 1, "bigBlind": 2}},
+                {"id": "broken"}
+            ],
+            "pagination": {"total": 41, "hasMore": true, "cursor": "30"}
+        });
+        let page = parse_listing(&answer);
+        assert_eq!(page.total, 41);
+        assert_eq!(ids(&page.rows), vec!["a"]);
+        let table = &page.rows[0];
+        assert_eq!((table.room.current_players, table.room.max_players, table.available, table.waiting), (1, 2, Some(0), 3));
+        assert!(table.seats_held() && table.listed && !table.players_known);
+        assert!(is_club_table("club"));
+        // An older server answers with a bare array: the rows are the total.
+        let bare = json!([{"id": "b", "name": "pt b", "smallBlind": 1, "bigBlind": 2}]);
+        assert_eq!(parse_listing(&bare).total, 1);
+        assert_eq!(parse_listing(&json!({})), ListingPage::default());
+    }
+
+    #[test]
+    fn a_block_replaces_its_rows_and_a_table_appears_once() {
+        let held: Vec<LobbyTable> = ["a", "b", "c", "d", "e"].iter().map(|id| row(id, 1, 6)).collect();
+        // The first block again, with one table gone and one new.
+        let block = vec![row("n", 2, 6), row("a", 3, 6), row("c", 1, 6)];
+        let merged = merge_rows(&held, block, 0, 3, 5);
+        assert_eq!(ids(&merged), vec!["n", "a", "c", "d", "e"]);
+        assert_eq!(merged[1].room.current_players, 3);
+        // "Show more": the next block is appended; a row that shifted into it is not doubled.
+        let merged = merge_rows(&held, vec![row("e", 1, 6), row("f", 1, 6)], 5, 3, 6);
+        assert_eq!(ids(&merged), vec!["a", "b", "c", "d", "e", "f"]);
+        // A short block is the end of the list; nothing stays beyond the total.
+        let merged = merge_rows(&held, vec![row("a", 1, 6)], 0, 3, 1);
+        assert_eq!(ids(&merged), vec!["a"]);
+        let merged = merge_rows(&held, Vec::new(), 0, 30, 0);
+        assert!(merged.is_empty());
+        // New filters: nothing is held.
+        assert_eq!(ids(&merge_rows(&[], vec![row("z", 1, 2)], 0, 30, 1)), vec!["z"]);
+    }
+
+    #[test]
+    fn remembered_tables_come_first_and_are_not_doubled() {
+        let mut private = row("p", 0, 6);
+        private.listed = true; // carried from an earlier answer
+        private.remembered = true;
+        let mut seen = row("a", 1, 6);
+        seen.remembered = true;
+        seen.players_known = true;
+        seen.players = vec![SeatedPlayer { id: "me".to_string(), username: "pt_me".to_string(), chips: 100, seat: 0 }];
+        let mut listing_a = row("a", 1, 6);
+        listing_a.waiting = 2;
+        let tables = combine(&[private, seen], &[listing_a, row("b", 2, 6)]);
+        assert_eq!(ids(&tables), vec!["p", "a", "b"]);
+        assert!(!tables[0].listed && tables[0].remembered);
+        assert!(tables[1].listed && tables[1].remembered && tables[1].players_known && tables[1].waiting == 2);
+        assert!(tables[2].listed && !tables[2].remembered);
+
+        // Groups: seated tables apart, visited ones by the same filters, the rest in the server's order.
+        let now = 1_000_000_000.0;
+        let (visited, others) = visible_tables(&tables, &query(), "me", now);
+        assert!(visited.is_empty(), "an idle empty table is not part of the live view");
+        assert_eq!(ids(&others), vec!["b"]);
+        let mut include = query();
+        include.filter.show_empty_rooms = true;
+        assert_eq!(ids(&visible_tables(&tables, &include, "me", now).0), vec!["p"]);
+        assert_eq!(ids(&visible_tables(&tables, &include, "someone", now).0), vec!["p", "a"]);
+    }
+
+    #[test]
+    fn an_unlisted_table_is_filtered_like_the_server_would() {
+        let now = 1_000_000_000.0;
+        let mut table = row("p", 0, 6);
+        table.listed = false;
+        // Live view: an empty table shows for ten minutes after its last activity.
+        table.last_activity_ms = Some(now - 9.0 * 60_000.0);
+        assert!(matches_filter(&table, &query(), now));
+        table.last_activity_ms = Some(now - 11.0 * 60_000.0);
+        assert!(!matches_filter(&table, &query(), now));
+        table.last_activity_ms = None;
+        table.created_ms = Some(now - 1_000.0);
+        assert!(matches_filter(&table, &query(), now));
+        table.created_ms = None;
+        assert!(!matches_filter(&table, &query(), now));
+        table.room.current_players = 1;
+        assert!(matches_filter(&table, &query(), now));
+
+        let mut query = query();
+        query.search = "PT P".to_string();
+        assert!(matches_filter(&table, &query, now));
+        query.search = "other".to_string();
+        assert!(!matches_filter(&table, &query, now));
+        query.search.clear();
+        query.filter.min_stakes = Some(11);
+        assert!(!matches_filter(&table, &query, now));
+        query.filter.min_stakes = None;
+        query.filter.max_players_filter = Some(2);
+        assert!(!matches_filter(&table, &query, now) && !size_matches(&table, &query.filter));
+        query.filter.max_players_filter = Some(6);
+        assert!(matches_filter(&table, &query, now));
+        // "Hide full tables" also hides a table whose free seats are all held.
+        query.filter.show_full_rooms = false;
+        table.available = Some(0);
+        assert!(!matches_filter(&table, &query, now));
+        table.available = Some(2);
+        assert!(matches_filter(&table, &query, now));
+        query.filter.game_types = vec![GameType::Omaha];
+        assert!(!matches_filter(&table, &query, now));
     }
 }

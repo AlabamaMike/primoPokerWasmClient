@@ -1296,3 +1296,5 @@ html[data-pp-replay-bar] body { padding-bottom: var(--pp-replay-bar, 0px); }
 .pp-consent label { display: flex; gap: 0.5rem; align-items: flex-start; font-size: 0.85rem; cursor: pointer; }
 .pp-consent input { margin-top: 0.15rem; width: 1.1rem; height: 1.1rem; flex: none; }
 .pp-consent .pp-note { margin: 0.25rem 0 0; }
+.pp-seat.arriving { opacity: 0.85; border-style: dashed; }
+.pp-seat-status.arriving { color: var(--pp-accent, #4fb286); font-style: italic; }

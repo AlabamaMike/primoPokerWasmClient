@@ -58,6 +58,12 @@ pub enum AppRoute {
     SupportNew,
     #[at("/feedback")]
     Feedback,
+    /// The private activity board: calendar, weekly goal, recaps.
+    #[at("/activity")]
+    Activity,
+    /// Competitive rankings by season.
+    #[at("/rankings")]
+    Rankings,
     /// One case with its thread.
     #[at("/support/:id")]
     SupportCase { id: String },

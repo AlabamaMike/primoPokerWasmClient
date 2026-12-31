@@ -33,10 +33,12 @@
 //   `funded_seat(table_id)` says so to the table page, which must then
 //   never show or send a buy-in for it.
 //
-// Consolidation consent has no read endpoint. What this client knows is
-// what the player chose here: the `autoConsolidate` setting a matched seat
-// was funded with, and the last answer of `set_consolidation`. It is kept
-// per table for the browser session and is off when unknown.
+// Consolidation consent is read with `GET /api/matchmaking?tableId=`
+// (`read_consolidation`): true/false is the choice stored for the player's
+// seat there, null means no active public cash seat. `consolidation()` is
+// the last value known in this browser session (from that read, from the
+// `autoConsolidate` setting a matched seat was funded with, or from the
+// last `set_consolidation` answer); `None` is unknown or no seat.
 use std::cell::RefCell;
 use std::collections::HashMap;
 
@@ -816,8 +818,31 @@ pub fn funded_seat(table_id: &str) -> Option<Receipt> {
 /// server says they are not seated): the receipt no longer describes a seat.
 pub fn forget_funded_seat(table_id: &str) {
     let removed = FUNDED.with(|funded| funded.borrow_mut().remove(table_id).is_some());
-    let consent = CONSENT.with(|kept| kept.borrow_mut().as_mut().is_some_and(|tables| tables.remove(table_id).is_some()));
-    if consent {
+    let consent = drop_consent(table_id);
+    if removed || consent {
+        announce();
+    }
+}
+
+/// What `data.consolidation.enabled` of `GET /api/matchmaking?tableId=` says:
+/// `Some(Some(bool))` an explicit choice for the player's seat there,
+/// `Some(None)` no active public cash seat there for this player (`null`),
+/// `None` when the answer carries no readable `consolidation` for this table.
+pub fn parse_consolidation(data: &Value, table_id: &str) -> Option<Option<bool>> {
+    let consent = data.get("consolidation")?.as_object()?;
+    if consent.get("tableId").and_then(Value::as_str).is_some_and(|id| id != table_id) {
+        return None;
+    }
+    match consent.get("enabled")? {
+        Value::Bool(enabled) => Some(Some(*enabled)),
+        Value::Null => Some(None),
+        _ => None,
+    }
+}
+
+fn drop_consent(table_id: &str) -> bool {
+    let removed = CONSENT.with(|kept| kept.borrow_mut().as_mut().is_some_and(|tables| tables.remove(table_id).is_some()));
+    if removed {
         let owner = player_id();
         CONSENT.with(|kept| {
             let map: Map<String, Value> = kept
@@ -828,15 +853,52 @@ pub fn forget_funded_seat(table_id: &str) {
             store(CONSENT_KEY, Some(&json!({ "player": owner, "tables": map })));
         });
     }
-    if removed || consent {
+    removed
+}
+
+/// Ask the server whether the player's seat at `table_id` may be moved to a
+/// busier table (`GET /api/matchmaking?tableId=`, one read from the 60 per
+/// minute). `Ok(Some(bool))` is the stored choice for that seat, on any
+/// device; `Ok(None)` means the player has no active public cash seat there.
+/// The answer replaces what `consolidation(table_id)` returns and, when it
+/// changed, `STATE_EVENT` is fired. The same answer also refreshes the kept
+/// status (ticket, last match). It only reads: it never funds a seat. Call
+/// it when the seat appears, on reconnect and on a `primo-matchmaking`
+/// refresh; on `Err` the last known value stays.
+pub async fn read_consolidation(table_id: &str) -> Result<Option<bool>, MatchError> {
+    check_owner();
+    let path = format!("{}?tableId={}", BASE, js_sys::encode_uri_component(table_id));
+    let result: Result<Value, PokerError> = api::get(&path, Auth::Bearer).await;
+    let value = result.map_err(|error| error_from(Call::Read, &error))?;
+    if let Some(status) = parse_status(&value, js_sys::Date::now()) {
+        if keep_status(status) {
+            announce();
+        }
+    }
+    let Some(answer) = parse_consolidation(&value, table_id) else {
+        return Err(MatchError {
+            kind: MatchErrorKind::Unsupported,
+            message: "The server did not say whether this seat may be moved.".to_string(),
+        });
+    };
+    let before = consolidation(table_id);
+    match answer {
+        Some(enabled) => note_consent(table_id, enabled),
+        None => {
+            drop_consent(table_id);
+        }
+    }
+    if before != answer {
         announce();
     }
+    Ok(answer)
 }
 
 /// Whether the player allowed this seat to be moved to a busier table:
-/// what they chose here (the setting the seat was funded with, or the last
-/// `set_consolidation` answer). `None` when this browser session does not
-/// know; the server has no read for it, and the default is off.
+/// `Some(true | false)` is an explicit value (the server's, once
+/// `read_consolidation` has run; before that the setting the seat was funded
+/// with or the last `set_consolidation` answer in this session). `None`:
+/// not known yet, or the player has no seat there.
 pub fn consolidation(table_id: &str) -> Option<bool> {
     check_owner();
     CONSENT.with(|kept| kept.borrow().as_ref().and_then(|tables| tables.get(table_id).copied()))
@@ -981,7 +1043,9 @@ pub async fn quick_seat(attempt: &Attempt) -> Result<Receipt, MatchError> {
         }
         Err(error) => {
             keep_attempt(None);
-            if error.kind == MatchErrorKind::Conflict {
+            // The seat or the opponent may have gone during admission: the
+            // player sees current state before deciding to try again.
+            if matches!(error.kind, MatchErrorKind::Conflict | MatchErrorKind::NoMatch | MatchErrorKind::SeatHeld) {
                 let _ = refresh().await;
             }
         }
@@ -1076,6 +1140,24 @@ mod tests {
             "lastMatch": null,
             "serverTime": 1798641453989u64
         })
+    }
+
+    #[test]
+    fn seat_consent_is_read_as_three_answers() {
+        let table = "0f5aa84a-9cf5-4c79-8416-cb248783cb55";
+        let with = |enabled: Value| json!({"consolidation": {"tableId": table, "enabled": enabled}, "serverTime": 1});
+        assert_eq!(parse_consolidation(&with(json!(true)), table), Some(Some(true)));
+        assert_eq!(parse_consolidation(&with(json!(false)), table), Some(Some(false)));
+        // null: no active public cash seat there for this player.
+        assert_eq!(parse_consolidation(&with(Value::Null), table), Some(None));
+        // Absent (no query was sent), malformed, or about another table: no answer.
+        assert_eq!(parse_consolidation(&status_value(), table), None);
+        assert_eq!(parse_consolidation(&with(json!("yes")), table), None);
+        assert_eq!(parse_consolidation(&json!({"consolidation": {"tableId": table}}), table), None);
+        assert_eq!(parse_consolidation(&json!({"consolidation": true}), table), None);
+        assert_eq!(parse_consolidation(&with(json!(true)), "another-table"), None);
+        // A row without the id is taken as the answer to the question asked.
+        assert_eq!(parse_consolidation(&json!({"consolidation": {"enabled": true}}), table), Some(Some(true)));
     }
 
     #[test]

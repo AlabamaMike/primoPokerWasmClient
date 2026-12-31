@@ -8,9 +8,18 @@ use crate::types::{GameType, RoomFilter};
 pub struct RoomFiltersProps {
     pub current_filter: RoomFilter,
     pub sort: RoomSort,
-    /// Tables passing the filter / tables in the list.
+    /// Text searched for in table names.
+    #[prop_or_default]
+    pub search: String,
+    /// Tables on screen / public tables passing the filters on the server.
     pub shown: usize,
     pub total: usize,
+    /// The server filters and orders the list (false on a server without a
+    /// public listing, where the browser's own list is all there is).
+    #[prop_or(true)]
+    pub server_filtered: bool,
+    #[prop_or_default]
+    pub on_search: Callback<String>,
     pub on_filter_change: Callback<RoomFilter>,
     pub on_sort_change: Callback<RoomSort>,
     pub on_reset_filters: Callback<()>,
@@ -24,19 +33,19 @@ const STAKE_BANDS: [(&str, &str, Option<i64>, Option<i64>); 4] = [
     ("high", "High (big blind over 200)", Some(201), None),
 ];
 
-const GAME_TYPES: [(&str, GameType); 4] = [
+/// The games the server deals and filters by.
+const GAME_TYPES: [(&str, GameType); 2] = [
     ("texas_holdem", GameType::TexasHoldem),
     ("omaha", GameType::Omaha),
-    ("omaha_hi_lo", GameType::OmahaHiLo),
-    ("seven_card_stud", GameType::SevenCardStud),
 ];
 
-/// Filter and sort bar for the table list. Controlled by its props; the lobby
-/// page owns (and persists) the filter.
+/// Filter, search and sort bar for the table list. Controlled by its props;
+/// the lobby page owns (and persists) the filter and asks the server with it
+/// (only the table size is applied in the browser).
 #[function_component(RoomFilters)]
 pub fn room_filters(props: &RoomFiltersProps) -> Html {
     let filter = &props.current_filter;
-    let is_default = *filter == default_filter();
+    let is_default = *filter == default_filter() && props.search.trim().is_empty();
 
     let change = |apply: fn(&mut RoomFilter, String)| {
         let filter = filter.clone();
@@ -74,7 +83,15 @@ pub fn room_filters(props: &RoomFiltersProps) -> Html {
         })
     };
     let on_hide_full = toggle(|filter| filter.show_full_rooms = !filter.show_full_rooms);
-    let on_hide_empty = toggle(|filter| filter.show_empty_rooms = !filter.show_empty_rooms);
+    let on_include_empty = toggle(|filter| filter.show_empty_rooms = !filter.show_empty_rooms);
+    let on_search = {
+        let callback = props.on_search.clone();
+        Callback::from(move |event: InputEvent| {
+            if let Some(input) = event.target_dyn_into::<web_sys::HtmlInputElement>() {
+                callback.emit(input.value());
+            }
+        })
+    };
 
     let on_sort = {
         let callback = props.on_sort_change.clone();
@@ -124,6 +141,18 @@ pub fn room_filters(props: &RoomFiltersProps) -> Html {
     html! {
         <section class="room-filters" aria-label="Filter and sort tables">
             <div class="filter-grid">
+                <label class="filter-field filter-search">
+                    <span class="filter-label">{"Table name"}</span>
+                    <input
+                        type="search"
+                        class="lobby-input table-search"
+                        placeholder="Search by name"
+                        maxlength="50"
+                        autocomplete="off"
+                        value={props.search.clone()}
+                        oninput={on_search}
+                    />
+                </label>
                 <label class="filter-field">
                     <span class="filter-label">{"Game"}</span>
                     <LobbySelect value={selected_game} options={game_options} onchange={on_game_type} />
@@ -148,14 +177,20 @@ pub fn room_filters(props: &RoomFiltersProps) -> Html {
                     <span>{"Hide full tables"}</span>
                 </label>
                 <label class="filter-check">
-                    <input type="checkbox" checked={!filter.show_empty_rooms} onchange={on_hide_empty} />
-                    <span>{"Hide empty tables"}</span>
+                    <input type="checkbox" class="include-empty" checked={filter.show_empty_rooms} onchange={on_include_empty} />
+                    <span>{"Include empty tables"}</span>
                 </label>
                 <span class="filter-summary" aria-live="polite">
-                    if is_default {
-                        {"Showing all tables"}
+                    if !props.server_filtered {
+                        {format!("Showing {} of your tables", props.shown)}
+                    } else if is_default {
+                        {"Showing live tables: players are seated"}
+                    } else if filter.max_players_filter.is_some() {
+                        {format!("Showing {} of the loaded tables ({} before table size)", props.shown, props.total)}
                     } else {
-                        {format!("Showing {} of {}", props.shown, props.total)}
+                        {format!("{} public table{} match{}", props.total,
+                            if props.total == 1 { "" } else { "s" },
+                            if props.total == 1 { "es" } else { "" })}
                     }
                 </span>
                 <button

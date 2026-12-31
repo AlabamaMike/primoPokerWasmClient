@@ -326,6 +326,11 @@ impl GamePage {
                     } else if self.players.is_empty() {
                         <p>{"You will be the first player here. A hand starts once a second player sits down."}</p>
                     }
+                    if self.arrival_lost {
+                        <div class="pp-gate" role="alert" data-gate="arrival-lost">
+                            <p><strong>{"Your seat here was released."}</strong>{" You were moved to this table, but the page did not connect within the 30 seconds the seat is held for. The table then gave the seat up and your chips went back to your wallet. Check your balance before buying in again; nothing is bought for you."}</p>
+                        </div>
+                    }
                     if let Some(table_id) = &moved_to {
                         <div class="pp-gate" role="status" data-gate="moved">
                             <p><strong>{"You were moved from this table to a busier one."}</strong>{" Your seat and your chips are there; there is nothing to buy in for here."}</p>
@@ -499,6 +504,15 @@ impl GamePage {
                     <span class="pp-clock" {title}>{clock(left.unwrap_or(waited))}</span>
                 </div>
             })
+        } else if player.awaiting_arrival {
+            // Moved here from another table: the seat and stack are held
+            // while they connect; no cards and no blinds until then.
+            Some(html! {
+                <div class="pp-seat-status arriving" data-arriving="true"
+                    title="Moved here from another table. The seat and the chips are reserved for up to 30 seconds while they connect; no cards or blinds until then.">
+                    { if is_me { "Connecting you…" } else { "Arriving" } }
+                </div>
+            })
         } else if !player.is_active() {
             Some(html! {
                 <div class="pp-seat-status away"
@@ -531,7 +545,8 @@ impl GamePage {
             is_turn.then_some("turn"),
             folded.then_some("folded"),
             won.is_some().then_some("winner"),
-            (!player.is_active()).then_some("away"),
+            (!player.is_active() && !player.awaiting_arrival).then_some("away"),
+            player.awaiting_arrival.then_some("arriving"),
         );
         html! {
             <div class={classes} {style} role="group" aria-label={label}>
@@ -995,6 +1010,12 @@ impl GamePage {
                     "Buy-in",
                     "Buy in",
                 ),
+                Away::ArrivalLost => (
+                    "Your seat here was released.",
+                    "You were moved to this table, but the page did not connect within the 30 seconds the seat is held for. The table gave the seat up and your chips went back to your wallet. Check your balance before buying in again.".to_string(),
+                    "Buy-in",
+                    "Buy in",
+                ),
                 Away::MoveFailed => (
                     "You were not moved, and you are no longer seated here.",
                     launch::MOVE_FAILED_TEXT.to_string(),
@@ -1013,6 +1034,7 @@ impl GamePage {
                         Away::Moving => "moving",
                         Away::MoveUnsettled => "move-unsettled",
                         Away::MoveFailed => "move-failed",
+                        Away::ArrivalLost => "arrival-lost",
                     }}>{note}</p>
                     if sat_out.why == Away::MoveUnsettled {
                         <button type="button" class="pp-btn subtle small" onclick={link.callback(|_| GameMsg::MoveCheck)}>{"Check again"}</button>
@@ -1176,7 +1198,7 @@ impl GamePage {
                     <input type="checkbox" checked={on} disabled={self.consent_busy} {onchange} aria-describedby="pp-consent-hint" />
                     <span>{"Move me to a busier table when I am alone here"}</span>
                 </label>
-                <p id="pp-consent-hint" class="pp-note">{ if self.consent_busy { "Saving..." } else { launch::consent_hint(known) } }</p>
+                <p id="pp-consent-hint" class="pp-note">{ if self.consent_busy { "Saving..." } else { launch::consent_hint(known, self.consent_read) } }</p>
                 if let Some(error) = &self.consent_error {
                     <p class="pp-note warn" role="alert">{error}</p>
                 }
