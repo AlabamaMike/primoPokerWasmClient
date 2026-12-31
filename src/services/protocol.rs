@@ -147,6 +147,11 @@ pub struct PlayerDto {
     pub is_all_in: bool,
     #[serde(default)]
     pub is_button: bool,
+    /// Moved here from another table and not connected yet: the seat and
+    /// stack are reserved, and the player gets no cards and posts no blinds
+    /// until their socket arrives (or the 30 second grace runs out).
+    #[serde(default)]
+    pub awaiting_arrival: bool,
     #[serde(default)]
     pub hole_cards: Option<Vec<CardDto>>,
 }
@@ -1186,6 +1191,21 @@ mod tests {
             TableEvent::parse_frame(r#"{"type":"table_moved","payload":{"tableId":"64008eaf","seatIndex":1,"sourceTableId":"47458d6e","stateVersion":13}}"#),
             (Some(13), Some(TableEvent::TableMoved { source_table_id: "47458d6e".to_string(), table_id: "64008eaf".to_string(), seat_index: Some(1) }))
         );
+    }
+
+    #[test]
+    fn a_moved_player_is_read_as_arriving_with_a_zero_based_seat() {
+        // As recorded on staging (fcb515feaebb) at the destination of a move.
+        let frame = r#"{"type":"table_state_update","payload":{"players":[
+            {"id":"y","username":"pt_mvy","position":0,"seatIndex":0,"awaitingArrival":false,"chips":300,"status":"active","waiting":false},
+            {"id":"x","username":"pt_mvx","position":1,"seatIndex":1,"awaitingArrival":true,"chips":500,"status":"disconnected","waiting":true}],"stateVersion":11}}"#;
+        match event(frame) {
+            TableEvent::TableState { players, .. } => {
+                assert_eq!((players[0].position, players[0].awaiting_arrival), (0, false));
+                assert_eq!((players[1].position, players[1].awaiting_arrival, players[1].chips), (1, true, 500));
+            }
+            other => panic!("{:?}", other),
+        }
     }
 
     #[test]

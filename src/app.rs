@@ -123,6 +123,8 @@ pub fn take_return_route() -> AppRoute {
                     | AppRoute::Support
                     | AppRoute::SupportNew
                     | AppRoute::Feedback
+                    | AppRoute::Activity
+                    | AppRoute::Rankings
                     | AppRoute::SupportCase { .. }
             )
         })
@@ -330,6 +332,8 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
             | AppRoute::Support
             | AppRoute::SupportNew
             | AppRoute::Feedback
+            | AppRoute::Activity
+            | AppRoute::Rankings
             | AppRoute::SupportCase { .. }
     );
     if needs_session && !signed_in {
@@ -363,6 +367,8 @@ fn switch(route: AppRoute, signed_in: bool) -> Html {
         AppRoute::Support => html! { <crate::components::support::SupportPage /> },
         AppRoute::SupportNew => html! { <crate::components::support::SupportNewPage /> },
         AppRoute::Feedback => html! { <crate::components::support::FeedbackPage /> },
+        AppRoute::Activity => html! { <crate::components::activity::ActivityPage /> },
+        AppRoute::Rankings => html! { <crate::components::rankings::RankingsPage /> },
         AppRoute::SupportCase { id } => html! { <crate::components::support::SupportCasePage {id} /> },
         AppRoute::Appeal => html! { <crate::components::support::AppealPage /> },
         AppRoute::ForgotPassword => html! { <crate::components::support::ForgotPasswordPage /> },

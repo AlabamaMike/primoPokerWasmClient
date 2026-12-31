@@ -100,6 +100,7 @@ fn open_target(target: &Target, navigator: &Navigator) {
         Target::Progress => navigator.push(&AppRoute::Progress),
         Target::Challenges => navigator.push(&AppRoute::Challenges),
         Target::Seating => navigator.push(&AppRoute::Lobby),
+        Target::Activity => navigator.push(&AppRoute::Activity),
         Target::None => {}
     }
 }
@@ -428,7 +429,7 @@ const CATEGORIES: [(&str, &str); 6] = [
 
 /// The seventh category. Its switch is shown only when the server sent the
 /// member; for an older server it stays absent and is never sent.
-const PROGRESSION: (&str, &str) = ("progression", "New levels, badges, challenge completions and rewards I earn");
+const PROGRESSION: (&str, &str) = ("progression", "New levels, badges, challenge completions, rewards I earn and activity recaps");
 
 fn category(in_app: &InApp, key: &str) -> bool {
     match key {

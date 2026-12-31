@@ -94,6 +94,20 @@ impl TableSocket {
                             on_event.emit(TableEvent::Version(version));
                         }
                         if let Some(event) = event {
+                            // These frames announce that the table is
+                            // closing this socket: the browser already
+                            // has it as CLOSING, and anything written now
+                            // (a heartbeat, a state request) would only
+                            // log a browser error.
+                            if matches!(
+                                event,
+                                TableEvent::Refused(_)
+                                    | TableEvent::AccountRestricted { .. }
+                                    | TableEvent::ClubAccessRevoked
+                                    | TableEvent::ConnectionLimit { .. }
+                            ) {
+                                closed.set(true);
+                            }
                             on_event.emit(event);
                         }
                     }

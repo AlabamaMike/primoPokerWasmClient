@@ -210,6 +210,9 @@ pub(crate) enum Away {
     MoveUnsettled,
     /// The move did not complete; the chips are in the wallet.
     MoveFailed,
+    /// Moved here, but this page did not connect within the 30 seconds
+    /// the seat was held for; the stack went back to the wallet.
+    ArrivalLost,
 }
 
 /// Our last stack and seat while we watch without a seat.
@@ -397,11 +400,20 @@ pub struct GamePage {
     /// The server's record of funded seats is being read before the buy-in
     /// form is offered (a seat matchmaking funded is never bought twice).
     pub(crate) seat_check: bool,
+    /// We were moved here but the seat was gone when the page arrived.
+    pub(crate) arrival_lost: bool,
+    /// A socket of this page has been accepted at this table.
+    arrived: bool,
     /// This table's id, for the code that has no `ctx` at hand.
     room: String,
     seat_reloads: u8,
     /// The consent control: a change is on its way; the last refusal.
     pub(crate) consent_busy: bool,
+    /// Reading the seat's consent from the server (see `read_consent`).
+    pub(crate) consent_read: launch::ConsentRead,
+    consent_read_at: f64,
+    consent_wanted: bool,
+    consent_timer: Option<Timeout>,
     pub(crate) consent_error: Option<String>,
     /// The table refused a chat line because chat is off or paused.
     pub(crate) chat_gate: Option<String>,
@@ -574,6 +586,9 @@ pub enum GameMsg {
     /// The player set the consent to be moved to a busier table.
     Consent(bool),
     ConsentSet(Result<bool, String>),
+    /// Time to read the seat's consent; and (table id, read or not) its answer.
+    ConsentWanted,
+    ConsentRead(String, bool),
     DismissArrival,
 }
 
@@ -780,9 +795,15 @@ impl Component for GamePage {
             move_timer: None,
             arrival: launch::take_arrival(&ctx.props().room_id),
             seat_check: false,
+            arrival_lost: false,
+            arrived: false,
             room: ctx.props().room_id.clone(),
             seat_reloads: 0,
             consent_busy: false,
+            consent_read: launch::ConsentRead::Reading,
+            consent_read_at: 0.0,
+            consent_wanted: true,
+            consent_timer: None,
             consent_error: None,
             chat_gate: None,
             session_rechecks: 0,
@@ -1002,6 +1023,15 @@ impl Component for GamePage {
                 } else {
                     self.players = snapshot.players;
                     self.stage = Stage::BuyIn;
+                    if !self.arrived && self.arrival.take().is_some() {
+                        // Moved here, but the 30 seconds the seat is held
+                        // for ran out before this page connected: the
+                        // table says we are not seated. The stack was
+                        // settled to the wallet; read it again.
+                        self.arrival_lost = true;
+                        auth_service::forget_wallet();
+                        self.announce = "Your seat at this table was released before the page connected. Your chips went back to your wallet.".to_string();
+                    }
                     // A seat matchmaking funded here (Quick Seat, Accept, a
                     // move) must never be bought a second time: read the
                     // server's record before the form can be used.
@@ -1088,6 +1118,7 @@ impl Component for GamePage {
                 true
             }
             GameMsg::Joined(Ok(())) => {
+                self.arrival_lost = false;
                 if self.club.is_some() {
                     table_service::forget_table(&ctx.props().room_id);
                 }
@@ -1196,6 +1227,22 @@ impl Component for GamePage {
                 if inbox && matches!(self.move_state, launch::MoveState::Released { .. }) && self.move_timer.is_some() {
                     self.move_timer = None;
                     self.read_match(ctx);
+                }
+                if inbox && self.can_consent() && self.consent_timer.is_none() {
+                    // Something about matchmaking changed (perhaps the
+                    // consent, on another device): one read, a second on.
+                    let link = ctx.link().clone();
+                    self.consent_timer = Some(Timeout::new(1_000, move || link.send_message(GameMsg::ConsentWanted)));
+                }
+                true
+            }
+            GameMsg::ConsentWanted => {
+                self.read_consent(ctx);
+                false
+            }
+            GameMsg::ConsentRead(table_id, read) => {
+                if table_id == ctx.props().room_id {
+                    self.consent_read = if read { launch::ConsentRead::Read } else { launch::ConsentRead::Failed };
                 }
                 true
             }
@@ -1538,8 +1585,14 @@ impl Component for GamePage {
             self.move_state = launch::MoveState::Idle;
             self.move_timer = None;
             self.seat_check = false;
+            self.arrival_lost = false;
+            self.arrived = false;
             self.seat_reloads = 0;
             self.consent_busy = false;
+            self.consent_read = launch::ConsentRead::Reading;
+            self.consent_read_at = 0.0;
+            self.consent_wanted = true;
+            self.consent_timer = None;
             self.consent_error = None;
             self.config = None;
             self.club = None;
@@ -2198,6 +2251,9 @@ impl GamePage {
             TableEvent::Connected => {
                 let reconnected = self.reconnects > 0 || self.hand_open;
                 self.opened = true;
+                self.arrived = true;
+                // Read the seat's consent again on this connection.
+                self.consent_wanted = true;
                 self.limit_refusals = 0;
                 self.limit_hit = None;
                 self.connected = true;
@@ -2830,6 +2886,8 @@ impl GamePage {
                 let draining = status_service::maintenance().is_some_and(|window| window.active);
                 let why = if was_broke {
                     Away::Bust
+                } else if !self.arrived && self.arrival.take().is_some() {
+                    Away::ArrivalLost
                 } else if draining {
                     Away::Maintenance
                 } else if self.can_be_moved() {
@@ -2843,6 +2901,7 @@ impl GamePage {
                     Away::Bust => "You are out of chips and the server gave up your seat",
                     Away::Maintenance => "Maintenance began: the table settled after the hand and your chips went back to your wallet",
                     Away::Moving => "The table released your seat; checking whether you were moved to a busier table",
+                    Away::ArrivalLost => "The page did not connect within the 30 seconds your seat was held for: the table released it and your chips went back to your wallet",
                     _ => "The server gave up your seat",
                 });
                 // The stack was settled by the server: the wallet changed.
@@ -2864,6 +2923,10 @@ impl GamePage {
                 self.hole_cards.clear();
             }
             None => {}
+        }
+
+        if self.consent_wanted && self.can_consent() {
+            self.read_consent(ctx);
         }
 
         // Turn.

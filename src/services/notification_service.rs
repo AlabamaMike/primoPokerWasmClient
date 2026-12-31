@@ -270,6 +270,8 @@ pub enum Target {
     /// The challenges page (`progression` items about challenges and
     /// rewards only).
     Challenges,
+    /// The private activity board (`activity_recap` items).
+    Activity,
     /// The lobby, where the matchmaking panel shows the ticket: an offered
     /// seat is accepted (and paid for) there, never by opening the table.
     Seating,
@@ -321,6 +323,7 @@ pub fn target(item: &Notification) -> Target {
             Some("seated") => reference().map_or(Target::Seating, Target::Table),
             _ => Target::Seating,
         },
+        "activity_recap" => Target::Activity,
         "tournament" | "tournament_result" => reference().map_or(Target::None, Target::Tournament),
         "support" => reference().map_or(Target::None, Target::Case),
         "security" => Target::Security,
@@ -355,6 +358,7 @@ pub fn action_label(target: &Target) -> &'static str {
         Target::Progress => "See your progress",
         Target::Challenges => "See your challenges",
         Target::Seating => "Review in the lobby",
+        Target::Activity => "See your activity",
         Target::None => "",
     }
 }
@@ -433,6 +437,13 @@ pub fn describe(item: &Notification) -> String {
                     .to_string()
             }
             _ => "A move to another table is being checked. Do not buy in again; look at your seat and wallet in the lobby.".to_string(),
+        },
+        // The text is built from the four period fields of the snapshot
+        // and says which kind of recap it is.
+        "activity_recap" => match crate::services::engagement_service::Recap::parse(&item.detail) {
+            Some(recap) if recap.automatic => format!("Your weekly recap. {}", recap.sentence()),
+            Some(recap) => format!("The recap you saved. {}", recap.sentence()),
+            None => "A recap of your recent activity.".to_string(),
         },
         "tournament" => "A tournament you entered starts soon.".to_string(),
         "tournament_result" => {
@@ -546,7 +557,7 @@ impl Preferences {
             "tournament" | "tournament_result" => self.in_app.tournaments,
             "support" => self.in_app.support,
             "announcement" | "service" => self.in_app.announcements,
-            "progression" => self.in_app.progression.unwrap_or(true),
+            "progression" | "activity_recap" => self.in_app.progression.unwrap_or(true),
             _ => true,
         }
     }
@@ -1613,6 +1624,31 @@ pub async fn mark_all_read() -> Result<(), PokerError> {
     });
     api::notify(INBOX_EVENT);
     post_read(json!({ "through": through })).await
+}
+
+#[cfg(test)]
+mod recap_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_activity_recap_is_described_from_its_detail() {
+        let monday = 1_798_416_000_000_i64;
+        let detail = |automatic: bool| json!({"startsAt": monday, "endsAt": monday + 7 * 86_400_000, "activeDays": 2, "hands": 31, "automatic": automatic});
+        let make = |detail: Value| Notification::from_value(&json!({"id": 5, "kind": "activity_recap", "actorId": null, "username": null, "ref": null, "detail": detail, "createdAt": 1, "readAt": null})).expect("item");
+        let weekly = make(detail(true));
+        assert_eq!(describe(&weekly), "Your weekly recap. 28 Dec to 3 Jan (UTC): you played 31 hands on 2 of 7 days.");
+        assert_eq!(describe(&make(detail(false))), "The recap you saved. 28 Dec to 3 Jan (UTC): you played 31 hands on 2 of 7 days.");
+        assert_eq!(describe(&make(json!({}))), "A recap of your recent activity.");
+        assert_eq!(target(&weekly), Target::Activity);
+        assert_eq!(action_label(&Target::Activity), "See your activity");
+        // Recaps follow the progression category.
+        let mut preferences = Preferences::default();
+        preferences.in_app.progression = Some(false);
+        assert!(!preferences.allows("activity_recap"));
+        preferences.in_app.progression = Some(true);
+        assert!(preferences.allows("activity_recap"));
+    }
 }
 
 #[cfg(test)]

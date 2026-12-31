@@ -365,6 +365,15 @@ pub fn progress_page() -> Html {
                         <Link<AppRoute> to={AppRoute::Statistics}>{"statistics"}</Link<AppRoute>>
                         {"."}
                     </p>
+                    // Days played, the streak and the weekly goal, private
+                    // to the player: one line that leads to /activity.
+                    <p class="pg-note" id="pg-activity">
+                        <crate::components::activity::ActivitySummary />
+                        {" "}
+                        <Link<AppRoute> to={AppRoute::Activity}>{"Activity, weekly goal and recaps"}</Link<AppRoute>>
+                        {" · "}
+                        <Link<AppRoute> to={AppRoute::Rankings}>{"Rankings"}</Link<AppRoute>>
+                    </p>
                 </div>
             </header>
             { match &*loaded {

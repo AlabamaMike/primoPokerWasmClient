@@ -291,13 +291,26 @@ pub(crate) fn take_arrival(table_id: &str) -> Option<Arrival> {
 pub(crate) const MOVE_FAILED_TEXT: &str = "A move to a busier table did not complete after your seat here was released. Your chips went back to your wallet: check the balance before buying in again.";
 pub(crate) const MOVE_UNSETTLED_TEXT: &str = "Your seat here was released for a move to a busier table, and the server has not said yet where you are seated. Do not buy in again: your chips are either at the new table or back in your wallet.";
 
-/// The consent control's state line. `known` is what this browser session
-/// knows; the server has no read for it.
-pub(crate) fn consent_hint(known: Option<bool>) -> &'static str {
-    match known {
-        Some(true) => "On. When you are alone here between hands, the server may move your seat and whole stack to a busier table with the same game, blinds and buy-in range. Nothing is taken from your wallet for it.",
-        Some(false) => "Off. You stay at this table even when you are alone.",
-        None => "Shown as off: the server does not tell this page the setting of a seat, only the answer when you change it here. Tick or untick it to set it for certain.",
+/// How far the page is with reading the seat's consent from the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ConsentRead {
+    /// Not answered yet.
+    Reading,
+    /// The server answered (the value is in the matchmaking service).
+    Read,
+    /// The read failed; the last known value stays.
+    Failed,
+}
+
+/// The consent control's state line. `known` is the server's value for
+/// this seat (set on any device) once it has been read.
+pub(crate) fn consent_hint(known: Option<bool>, read: ConsentRead) -> &'static str {
+    match (known, read) {
+        (Some(true), _) => "On. When you are alone here between hands, the server may move your seat and whole stack to a busier table with the same game, blinds and buy-in range. Nothing is taken from your wallet for it.",
+        (Some(false), _) => "Off. You stay at this table even when you are alone.",
+        (None, ConsentRead::Reading) => "Reading your setting for this seat...",
+        (None, ConsentRead::Failed) => "Your setting for this seat could not be read just now, so it is shown as off. Tick or untick it to set it for certain.",
+        (None, ConsentRead::Read) => "The server has no setting for you at this table yet (it takes a moment after sitting down). Shown as off.",
     }
 }
 
@@ -440,6 +453,24 @@ impl GamePage {
             self.action_error = gate_text(code, Asked::Seat, message);
             self.action_error_at = now();
         }
+    }
+
+    /// Read the seat's consent from the server: once the own seat is seen,
+    /// after a reconnect, and (a second later, once) after a matchmaking
+    /// event. Never per render, and not twice within a second.
+    pub(super) fn read_consent(&mut self, ctx: &Context<Self>) {
+        self.consent_timer = None;
+        if !self.can_consent() || now() - self.consent_read_at < 1_000.0 {
+            return;
+        }
+        self.consent_read_at = now();
+        self.consent_wanted = false;
+        let table_id = self.room.clone();
+        let link = ctx.link().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let read = matchmaking_service::read_consolidation(&table_id).await.is_ok();
+            link.send_message(GameMsg::ConsentRead(table_id, read));
+        });
     }
 
     pub(super) fn read_match(&self, ctx: &Context<Self>) {
@@ -691,8 +722,12 @@ mod tests {
 
     #[test]
     fn unknown_consent_is_shown_as_off_and_says_so() {
-        assert!(consent_hint(None).starts_with("Shown as off"));
-        assert!(consent_hint(Some(true)).starts_with("On."));
-        assert!(consent_hint(Some(false)).starts_with("Off."));
+        for read in [ConsentRead::Reading, ConsentRead::Read, ConsentRead::Failed] {
+            assert!(consent_hint(Some(true), read).starts_with("On."));
+            assert!(consent_hint(Some(false), read).starts_with("Off."));
+        }
+        assert!(consent_hint(None, ConsentRead::Reading).starts_with("Reading"));
+        assert!(consent_hint(None, ConsentRead::Failed).contains("could not be read") && consent_hint(None, ConsentRead::Failed).contains("shown as off"));
+        assert!(consent_hint(None, ConsentRead::Read).ends_with("Shown as off."));
     }
 }

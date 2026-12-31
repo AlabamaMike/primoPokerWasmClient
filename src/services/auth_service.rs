@@ -527,7 +527,8 @@ pub fn invite_code(typed: &str) -> Result<Option<String>, String> {
 }
 
 /// The body of `POST /api/auth/register`. `inviteCode` is present only when
-/// a code is used: an empty one would be refused as an invalid invitation.
+/// a code is used. (In open mode the server ignores an empty or unusable
+/// code; in invitation mode an empty one is refused.)
 fn register_body(username: &str, email: &str, password: &str, invite: Option<&str>) -> Value {
     let mut body = json!({
         "username": username.trim(),

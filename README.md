@@ -60,7 +60,9 @@ src/
 │   ├── profile.rs         # profile: account, bankroll, transactions
 │   ├── progression/       # /progress, badge showcase, badge chips
 │   ├── statistics/        # /statistics: filters, figures, tables, SVG trend chart
+│   ├── activity.rs        # /activity (private activity board) and `ActivitySummary`
 │   ├── challenges.rs      # /challenges, the profile's titles and frames, Progress teaser
+│   ├── rankings.rs        # /rankings: seasons, ladders, my standing, sharing
 │   ├── cosmetics.rs       # FramedAvatar and TitleText, used wherever a player is shown
 │   ├── status.rs          # the service notice bar, `use_status`, `BlockedNote`
 │   ├── support/           # /support, cases, /feedback, appeal, password recovery
@@ -72,6 +74,8 @@ src/
 ├── services/
 │   ├── api.rs             # HTTP client, token storage, refresh, session events
 │   ├── auth_service.rs    # login, register (invitation codes), profile, wallet
+│   ├── engagement_service.rs # /api/engagement: activity board, goal, recaps
+│   ├── ranking_service.rs # /api/rankings: seasons, boards, standing, visibility
 │   ├── status_service.rs  # launch status: registration mode, feature flags, freeze, maintenance
 │   ├── table_service.rs   # tables: create, join, leave, look up
 │   ├── protocol.rs        # WebSocket message types
@@ -124,8 +128,37 @@ assets/                    # logos and textures
   shows no form (and no "Create account" links), keeping sign-in and
   recovery. A code is exactly 32 lowercase hex characters, checked locally
   (`auth_service::invite_code`); `inviteCode` is left out of the body when
-  unused (an empty one is refused as `INVITE_INVALID`). The code lives in
+  unused. In `open` mode the server ignores an unusable code (no cohort,
+  ordinary registration), so the `INVITE_INVALID` sentence is used only in
+  `invite` mode. The code lives in
   the form's memory only: never in an address, storage or a log.
+- **Activity** (`/activity`, `components/activity.rs`,
+  `services::engagement_service`): the private board from
+  `GET /api/engagement` (28 UTC dates, this week and last week, streak,
+  goal, suggestion). One board is kept per signed-in account and dropped
+  when the session changes; it is read when something on screen shows it
+  and again after a settled hand (`primo-progress`, at most every 6 s), on
+  return to the foreground and at the next UTC date by the server's clock
+  (`serverTime` plus elapsed), never on an interval. Window event
+  `primo-activity`. `POST /api/engagement/preferences` always sends both
+  `weeklyGoalDays` (1-7 or null) and `weeklyRecap`; `POST
+  /api/engagement/recap` sends `{}`. A suggestion is only ever a link.
+  `ActivitySummary` (no props) is the one-line version other pages mount
+  (Progress page, lobby header). Inbox kind `activity_recap` is worded
+  from its `detail` (`startsAt`, `endsAt`, `activeDays`, `hands`,
+  `automatic`) and follows the `progression` preference.
+- **Rankings** (`/rankings`, `components/rankings.rs`,
+  `services::ranking_service`): season selector from
+  `GET /api/rankings/seasons` (first season = current), cash and
+  tournament ladders, a paged board (`rank` as sent; ties share a place)
+  and the player's private standing from `GET /api/rankings/me`. Tier
+  names, floors and rule numbers are rendered from the catalog. Sharing
+  (`POST /api/rankings/visibility {season, visible}`) is asked for in a
+  confirmation step, is never sent by itself, and is not offered while
+  the profile is private: the page explains and links to the profile, and
+  never changes the privacy setting. Nothing is kept between reads: on
+  any failed read (503 included) the board is removed, so no earlier
+  names stay on screen.
 - **Feedback** (`/feedback`, `components/support/feedback.rs`):
   `POST /api/feedback` with exactly `{category, area, rating?, subject,
   message}`; nothing is attached by the client. Local validation mirrors
@@ -554,6 +587,13 @@ The API base URL is resolved in this order (see `src/config.rs`):
 
 What the deployed backend does, as the client relies on it:
 
+- The lobby shows live (occupied) public tables by default, one
+  server-filtered page of 30 at a time ("Show more"), with "Include empty
+  tables", a table-name search, hide full, stakes, game (Hold'em and Omaha)
+  and sort sent as query parameters; table size narrows only the rows
+  already loaded. Idle empty tables leave the listing after ten minutes
+  (a direct ID still works). Quick Seat needs an occupied table; on
+  `NO_MATCH` it offers "Queue with these settings" and "Create a table".
 - Public tables are listed in the lobby (`/api/lobby/tables`); private tables
   are reached by invite link or "Join by ID".
 - A hand is dealt automatically once two players are seated, and the next one

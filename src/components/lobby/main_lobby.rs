@@ -1,9 +1,9 @@
-use gloo_timers::callback::Interval;
+use gloo_timers::callback::{Interval, Timeout};
 use yew::prelude::*;
 use yew_router::prelude::*;
 
 use super::controls::{focused_element, input_value};
-use super::lobby_data::{
+use super::lobby_data::{ListingQuery, LobbyRequest, 
     self, error_text, format_chips, initial, LobbySnapshot, LobbyTable, QuickJoin, RoomSort,
     SocialAction, SocialOutcome, SocialSnapshot, SocialView, StaleTable, WatchAnswer,
 };
@@ -17,6 +17,10 @@ use crate::types::{AppRoute, GameRoom, PokerError, RoomFilter, User};
 
 /// How often the table list is reloaded while the lobby is open.
 const REFRESH_INTERVAL_MS: u32 = 10_000;
+/// Every this many refreshes, all remembered tables are looked up again.
+const FULL_LOAD_EVERY: u32 = 6;
+/// How long the search text rests before the server is asked.
+const SEARCH_REST_MS: u32 = 450;
 /// Friends and requests are reloaded on every this-many-th list refresh.
 /// Sent by the app's notification socket when a friend request arrives, is
 /// answered or is withdrawn. Friends are no longer polled.
@@ -56,8 +60,23 @@ struct Notice {
 
 pub struct LobbyPage {
     user: Option<User>,
-    /// Tables in the list, most recently visited first.
+    /// Everything on screen: `mine` first, then `rows` (see `lobby_data::combine`).
     tables: Vec<LobbyTable>,
+    /// The rows of the public listing that are loaded, in the server's order.
+    rows: Vec<LobbyTable>,
+    /// The filters `rows` were loaded with (`ListingQuery::key`).
+    rows_key: String,
+    /// The tables this browser remembers, most recently visited first.
+    mine: Vec<LobbyTable>,
+    /// Public tables that pass the filters on the server.
+    total: usize,
+    /// Listing rows wanted on screen ("Show more" adds a page).
+    window: usize,
+    /// "Show more" is being read.
+    loading_more: bool,
+    /// Text searched for in table names (sent to the server).
+    search: String,
+    _search_timer: Option<Timeout>,
     stale: Vec<StaleTable>,
     /// The server's public table listing answered on the last load.
     public_listing: bool,
@@ -150,6 +169,10 @@ pub enum LobbyMsg {
     UpdateFilter(RoomFilter),
     UpdateSort(RoomSort),
     ResetFilters,
+    UpdateSearch(String),
+    /// The search text has rested: ask the server.
+    SearchNow,
+    ShowMore,
     ShowCreateRoomModal,
     HideCreateRoomModal,
     RoomCreated((GameRoom, Option<String>)),
@@ -289,6 +312,14 @@ impl Component for LobbyPage {
             _location: location,
             user: None,
             tables: Vec::new(),
+            rows: Vec::new(),
+            rows_key: String::new(),
+            mine: Vec::new(),
+            total: 0,
+            window: lobby_data::LISTING_PAGE_SIZE,
+            loading_more: false,
+            search: String::new(),
+            _search_timer: None,
             stale: Vec::new(),
             public_listing: false,
             loaded: false,
@@ -366,7 +397,11 @@ impl Component for LobbyPage {
                     && self.private_join.is_none()
                 {
                     self.ticks += 1;
-                    self.fetch_lobby(ctx);
+                    // One block of the listing per interval; the remembered
+                    // tables are all looked up again once a minute.
+                    let full = self.ticks % FULL_LOAD_EVERY == 0;
+                    let (offset, limit) = self.refresh_block();
+                    self.fetch(ctx, offset, limit, full);
                     return true;
                 }
                 false
@@ -376,8 +411,20 @@ impl Component for LobbyPage {
                 self.loaded = true;
                 self.load_error = None;
                 self.server_online = Some(true);
+                if snapshot.query_key != self.query().key() {
+                    // The filters changed while this was on its way; the
+                    // request made for them answers instead.
+                    self.refreshing = false;
+                    return true;
+                }
+                self.loading_more = false;
                 self.last_updated = Some(lobby_data::clock_time());
-                self.tables = snapshot.tables;
+                let held: &[LobbyTable] = if self.rows_key == snapshot.query_key { &self.rows } else { &[] };
+                self.rows = lobby_data::merge_rows(held, snapshot.rows, snapshot.offset, snapshot.limit, snapshot.total);
+                self.rows_key = snapshot.query_key;
+                self.total = snapshot.total;
+                self.mine = snapshot.mine;
+                self.tables = lobby_data::combine(&self.mine, &self.rows);
                 // A watch ends on the server when a seat opens or after 24
                 // hours: once a watched table shows a seat, or a watch has run
                 // out, the list is read again rather than guessed.
@@ -389,12 +436,26 @@ impl Component for LobbyPage {
                     self.watches.retain(|_, until| *until > now);
                     self.fetch_watches(ctx);
                 }
-                self.stale = snapshot.stale;
+                if snapshot.full {
+                    self.stale = snapshot.stale;
+                } else {
+                    // Only some remembered tables were asked about.
+                    self.stale.retain(|table| {
+                        !self.tables.iter().any(|known| known.room.id == table.id)
+                            && !snapshot.stale.iter().any(|new| new.id == table.id)
+                    });
+                    self.stale.extend(snapshot.stale);
+                }
                 self.public_listing = snapshot.public_listing;
                 true
             }
             LobbyMsg::LobbyLoadFailed(error) => {
                 self.refreshing = false;
+                if self.loading_more {
+                    // The page was not added: "Show more" can be pressed again.
+                    self.loading_more = false;
+                    self.window = self.window.saturating_sub(lobby_data::LISTING_PAGE_SIZE).max(lobby_data::LISTING_PAGE_SIZE);
+                }
                 self.loaded = true;
                 // A 429 is an answer: the server is there, and asked us to wait.
                 self.server_online = Some(lobby_data::note_rate_limit(&error));
@@ -403,17 +464,52 @@ impl Component for LobbyPage {
             }
             LobbyMsg::UpdateFilter(filter) => {
                 lobby_data::save_filter(&filter);
+                let asked = self.query().key();
                 self.filter = filter;
+                // The table size is the one filter applied here; the others
+                // are the server's, so the list is read again from the top.
+                if self.query().key() != asked {
+                    self.restart_listing(ctx);
+                }
                 true
             }
             LobbyMsg::UpdateSort(sort) => {
                 lobby_data::save_sort(sort);
                 self.sort = sort;
+                self.restart_listing(ctx);
+                true
+            }
+            LobbyMsg::UpdateSearch(text) => {
+                self.search = text;
+                let link = ctx.link().clone();
+                self._search_timer = Some(Timeout::new(SEARCH_REST_MS, move || link.send_message(LobbyMsg::SearchNow)));
+                true
+            }
+            LobbyMsg::SearchNow => {
+                self._search_timer = None;
+                if self.query().key() != self.rows_key || !self.loaded {
+                    self.restart_listing(ctx);
+                }
+                true
+            }
+            LobbyMsg::ShowMore => {
+                if self.refreshing || self.rows.len() >= self.total {
+                    return false;
+                }
+                let offset = self.rows.len();
+                self.window = offset + lobby_data::LISTING_PAGE_SIZE;
+                self.loading_more = true;
+                self.fetch(ctx, offset, lobby_data::LISTING_PAGE_SIZE, false);
                 true
             }
             LobbyMsg::ResetFilters => {
                 self.filter = lobby_data::default_filter();
                 lobby_data::save_filter(&self.filter);
+                self.search.clear();
+                self._search_timer = None;
+                if self.query().key() != self.rows_key {
+                    self.restart_listing(ctx);
+                }
                 true
             }
             LobbyMsg::ShowCreateRoomModal => {
@@ -548,7 +644,8 @@ impl Component for LobbyPage {
                     self.notify(NoticeKind::Info, "The table list is still loading. Try again in a moment.");
                     return true;
                 }
-                let visible = lobby_data::visible_tables(&self.tables, &self.filter, self.sort);
+                let (mut visible, others) = lobby_data::visible_tables(&self.tables, &self.query(), &my_id, js_sys::Date::now());
+                visible.extend(others);
                 match lobby_data::pick_quick_join(&self.tables, &visible, &my_id, bankroll) {
                     QuickJoin::Table(table_id) => {
                         ctx.link().send_message(LobbyMsg::JoinRoom(table_id));
@@ -596,13 +693,8 @@ impl Component for LobbyPage {
             LobbyMsg::RemoveTable(table_id) => {
                 table_service::forget_table(&table_id);
                 // A table the server lists publicly stays visible either way.
-                if self.public_listing {
-                    for table in self.tables.iter_mut().filter(|table| table.room.id == table_id) {
-                        table.remembered = false;
-                    }
-                } else {
-                    self.tables.retain(|table| table.room.id != table_id);
-                }
+                self.mine.retain(|table| table.room.id != table_id);
+                self.tables = lobby_data::combine(&self.mine, &self.rows);
                 self.stale.retain(|table| table.id != table_id);
                 true
             }
@@ -1013,7 +1105,8 @@ impl Component for LobbyPage {
         };
         let my_id = user.id.to_string();
 
-        let visible = lobby_data::visible_tables(&self.tables, &self.filter, self.sort);
+        let query = self.query();
+        let (visited, other_tables) = lobby_data::visible_tables(&self.tables, &query, &my_id, js_sys::Date::now());
         let players = lobby_data::players_at_tables(&self.tables);
         let seated_count = self
             .tables
@@ -1042,10 +1135,10 @@ impl Component for LobbyPage {
             .filter(|table| table.seat_of(&my_id).is_some())
             .cloned()
             .collect();
-        let other_tables: Vec<&LobbyTable> = visible
-            .iter()
-            .filter(|table| table.seat_of(&my_id).is_none())
-            .collect();
+        let shown = my_seats.len() + visited.len() + other_tables.len();
+        let filters_default = self.filter == lobby_data::default_filter() && query.search_text().is_empty();
+        let more = self.public_listing && self.rows.len() < self.total;
+        let size_filter = self.filter.max_players_filter.is_some();
         let render_card = |table: &LobbyTable| {
             html! {
                 <RoomCard
@@ -1092,6 +1185,7 @@ impl Component for LobbyPage {
                                     </span>
                                 }
                             </p>
+                            <crate::components::activity::ActivitySummary />
                             <super::level_summary::LevelSummary />
                             if !self.social.incoming.is_empty() {
                                 <button type="button" class="lobby-requests-btn"
@@ -1212,11 +1306,14 @@ impl Component for LobbyPage {
                             on_open_table={link.callback(LobbyMsg::OpenFunded)}
                             on_changed={link.callback(|_| LobbyMsg::MatchChanged)}
                             on_ticket={link.callback(LobbyMsg::TicketChanged)}
+                            on_create_table={link.callback(|_| LobbyMsg::ShowCreateRoomModal)}
+                            create_blocked={lobby_data::new_table_blocked()}
                         />
 
                         <section class="rooms-section" aria-label="Tables">
                             <div class="rooms-header">
-                                <h3>{format!("{} ({})", if self.public_listing { "Tables" } else { "Your tables" }, my_seats.len() + other_tables.len())}</h3>
+                                <h3>{format!("{} ({})", if self.public_listing { "Tables" } else { "Your tables" },
+                                    if self.public_listing && !size_filter { self.total.max(other_tables.len()) } else { shown })}</h3>
                                 <div class="rooms-header-tools">
                                     <span class="rooms-updated" aria-live="off">
                                         { if self.refreshing {
@@ -1238,14 +1335,17 @@ impl Component for LobbyPage {
                                 </div>
                             </div>
 
-                            if !self.tables.is_empty() {
+                            if self.public_listing || !self.tables.is_empty() {
                                 <RoomFilters
                                     current_filter={self.filter.clone()}
                                     sort={self.sort}
-                                    shown={my_seats.len() + other_tables.len()}
-                                    total={self.tables.len()}
+                                    search={self.search.clone()}
+                                    shown={shown}
+                                    total={self.total}
+                                    server_filtered={self.public_listing}
                                     on_filter_change={link.callback(LobbyMsg::UpdateFilter)}
                                     on_sort_change={link.callback(LobbyMsg::UpdateSort)}
+                                    on_search={link.callback(LobbyMsg::UpdateSearch)}
                                     on_reset_filters={link.callback(|_| LobbyMsg::ResetFilters)}
                                 />
                             }
@@ -1275,61 +1375,97 @@ impl Component for LobbyPage {
                                 <div class="rooms-grid" aria-busy="true" aria-label="Loading tables">
                                     { for (0..3).map(|_| html! { <div class="room-card skeleton" aria-hidden="true"></div> }) }
                                 </div>
-                            } else if self.tables.is_empty() {
+                            } else if shown == 0 {
                                 if self.load_error.is_none() {
                                     <div class="rooms-empty">
-                                        if self.public_listing {
-                                            <h4>{"No tables are open right now"}</h4>
-                                            <p>{"Create a table and other players will be able to find it, or paste a table ID or invite link above."}</p>
-                                        } else {
+                                        if !self.public_listing {
                                             <h4>{"No tables in your list yet"}</h4>
                                             <p>
                                                 {"Tables you create or join are kept here. The server has no public table list, so to play with someone, create a table and send them its invite link, or paste the ID they sent you above."}
                                             </p>
+                                        } else if filters_default {
+                                            <h4>{"Nobody is playing right now"}</h4>
+                                            <p>{"This list shows tables with players seated. Include the empty tables to sit down first, or create a table; a table ID or invite link from another player also works above."}</p>
+                                        } else {
+                                            <h4>{"No tables match your filters"}</h4>
+                                            <p>{ if self.filter.show_empty_rooms {
+                                                "Change or reset the filters above."
+                                            } else {
+                                                "Change or reset the filters above, or include the empty tables."
+                                            } }</p>
                                         }
-                                        <button type="button" class="lobby-btn primary" onclick={on_show_create_modal.clone()}
-                                            disabled={lobby_data::new_table_blocked().is_some()} title={lobby_data::new_table_blocked()}>
-                                            {"Create your first table"}
-                                        </button>
+                                        <div class="rooms-empty-actions">
+                                            if self.public_listing && !self.filter.show_empty_rooms {
+                                                <button type="button" class="lobby-btn secondary include-empty-btn"
+                                                    onclick={{
+                                                        let mut filter = self.filter.clone();
+                                                        filter.show_empty_rooms = true;
+                                                        link.callback(move |_: MouseEvent| LobbyMsg::UpdateFilter(filter.clone()))
+                                                    }}>
+                                                    {"Include empty tables"}
+                                                </button>
+                                            }
+                                            if self.public_listing && !filters_default {
+                                                <button type="button" class="lobby-btn secondary"
+                                                    onclick={link.callback(|_: MouseEvent| LobbyMsg::ResetFilters)}>
+                                                    {"Reset filters"}
+                                                </button>
+                                            }
+                                            <button type="button" class="lobby-btn primary" onclick={on_show_create_modal.clone()}
+                                                disabled={lobby_data::new_table_blocked().is_some()} title={lobby_data::new_table_blocked()}>
+                                                {"Create a table"}
+                                            </button>
+                                        </div>
                                     </div>
                                 }
-                            } else if visible.is_empty() && my_seats.is_empty() {
-                                <div class="rooms-empty">
-                                    <h4>{"No tables match your filters"}</h4>
-                                    <p>{format!("{} table{} {} hidden by the filters above.",
-                                        self.tables.len(),
-                                        if self.tables.len() == 1 { "" } else { "s" },
-                                        if self.tables.len() == 1 { "is" } else { "are" })}</p>
-                                    <button type="button" class="lobby-btn secondary"
-                                        onclick={link.callback(|_: MouseEvent| LobbyMsg::ResetFilters)}>
-                                        {"Reset filters"}
-                                    </button>
-                                </div>
                             } else {
                                 if !my_seats.is_empty() {
                                     <h4 class="rooms-group-title">{format!("Your seats ({})", my_seats.len())}</h4>
                                     <div class="rooms-grid your-seats">
                                         { for my_seats.iter().map(&render_card) }
                                     </div>
-                                    <h4 class="rooms-group-title">
-                                        {format!("{} ({})", if self.public_listing { "Other public tables" } else { "Other tables in your list" }, other_tables.len())}
-                                    </h4>
                                 }
-                                if other_tables.is_empty() {
-                                    <p class="rooms-group-empty">
-                                        { if self.tables.len() > my_seats.len() {
-                                            "No other table matches your filters."
-                                        } else if self.public_listing {
-                                            "There are no other public tables right now."
-                                        } else {
-                                            "There are no other tables in your list."
-                                        } }
-                                    </p>
-                                } else {
-                                    <div class="rooms-grid">
-                                        { for other_tables.iter().map(|table| render_card(table)) }
+                                if !visited.is_empty() {
+                                    <h4 class="rooms-group-title">{format!("Tables you visited ({})", visited.len())}</h4>
+                                    <div class="rooms-grid visited-tables">
+                                        { for visited.iter().map(&render_card) }
                                     </div>
                                 }
+                                if self.public_listing && (!my_seats.is_empty() || !visited.is_empty()) {
+                                    <h4 class="rooms-group-title">{format!("Other public tables ({})", other_tables.len())}</h4>
+                                }
+                                if !other_tables.is_empty() {
+                                    <div class="rooms-grid public-tables">
+                                        { for other_tables.iter().map(&render_card) }
+                                    </div>
+                                } else if self.public_listing {
+                                    <p class="rooms-group-empty">
+                                        { if more {
+                                            "No other table among the ones loaded so far."
+                                        } else if filters_default {
+                                            "No other table has players right now."
+                                        } else {
+                                            "No other public table matches your filters."
+                                        } }
+                                    </p>
+                                }
+                            }
+                            if self.loaded && self.public_listing && (more || self.rows.len() > lobby_data::LISTING_PAGE_SIZE) {
+                                <div class="rooms-more" role="status">
+                                    <span class="rooms-more-count">
+                                        {format!("{} of {} public tables loaded.", self.rows.len().min(self.total), self.total)}
+                                        if size_filter && more {
+                                            {" The table size narrows only the tables loaded so far."}
+                                        }
+                                    </span>
+                                    if more {
+                                        <button type="button" class="lobby-btn secondary small show-more-btn"
+                                            disabled={self.refreshing}
+                                            onclick={link.callback(|_: MouseEvent| LobbyMsg::ShowMore)}>
+                                            { if self.loading_more { "Loading…" } else { "Show more" } }
+                                        </button>
+                                    }
+                                </div>
                             }
 
                             <StaleTables
@@ -1449,12 +1585,57 @@ impl LobbyPage {
             .unwrap_or_else(|| "the table".to_string())
     }
 
-    /// Reload the table list from the backend.
+    /// What the server is asked for: the filters, the search text, the order.
+    fn query(&self) -> ListingQuery {
+        ListingQuery {
+            filter: self.filter.clone(),
+            search: self.search.clone(),
+            sort: self.sort,
+        }
+    }
+
+    /// The block of the listing a refresh reads: everything on screen when
+    /// that fits one request, else the hundred-row blocks in turn. One read
+    /// per interval either way.
+    fn refresh_block(&self) -> (usize, usize) {
+        let max = lobby_data::LISTING_MAX_LIMIT;
+        if self.window <= max {
+            return (0, self.window);
+        }
+        let blocks = self.window.div_ceil(max);
+        let offset = (self.ticks as usize % blocks) * max;
+        (offset, max.min(self.window - offset))
+    }
+
+    /// The filters, search or order changed: back to the first page.
+    fn restart_listing(&mut self, ctx: &Context<Self>) {
+        self.window = lobby_data::LISTING_PAGE_SIZE;
+        self.loading_more = false;
+        self.fetch(ctx, 0, lobby_data::LISTING_PAGE_SIZE, false);
+    }
+
+    /// Reload the table list from the backend: the top of the listing and
+    /// every remembered table.
     fn fetch_lobby(&mut self, ctx: &Context<Self>) {
+        let limit = self.window.min(lobby_data::LISTING_MAX_LIMIT);
+        self.fetch(ctx, 0, limit, true);
+    }
+
+    /// One listing read (rows `offset..offset + limit`) plus the lookups of
+    /// remembered tables that are due.
+    fn fetch(&mut self, ctx: &Context<Self>, offset: usize, limit: usize, full: bool) {
         self.refreshing = true;
+        let request = LobbyRequest {
+            query: self.query(),
+            offset,
+            limit,
+            full: full || !self.loaded,
+            previous: self.tables.clone(),
+            my_id: self.user.as_ref().map(|user| user.id.to_string()).unwrap_or_default(),
+        };
         let link = ctx.link().clone();
         wasm_bindgen_futures::spawn_local(async move {
-            match lobby_data::load_lobby().await {
+            match lobby_data::load_lobby(request).await {
                 Ok(snapshot) => link.send_message(LobbyMsg::LobbyLoaded(snapshot)),
                 Err(error) => link.send_message(LobbyMsg::LobbyLoadFailed(error_text(error))),
             }

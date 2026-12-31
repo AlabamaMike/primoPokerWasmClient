@@ -19,6 +19,7 @@
 @import url('./progression.css');
 @import url('./statistics.css');
 @import url('./cosmetics.css');
+@import url('./activity.css');
 /* Import visual enhancements last to ensure they override base styles */
 @import url('./visual-enhancements.css');
 /* CSS Reset and Base Styles */
