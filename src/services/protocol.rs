@@ -59,8 +59,22 @@ pub struct TableConfig {
     pub time_bank: i64,
     #[serde(default)]
     pub is_private: bool,
+    /// Whether sitting down needs the table's password (Phase 8E.1).
+    /// `isPrivate` only says the table is not listed publicly: club and
+    /// community rooms are private and go by membership. Absent from an
+    /// older server, where `isPrivate` was the only hint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requires_password: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+}
+
+impl TableConfig {
+    /// Whether the seat form asks for the table's password: what the
+    /// server says (`requiresPassword`), or `isPrivate` on an older one.
+    pub fn needs_password(&self) -> bool {
+        self.requires_password.unwrap_or(self.is_private)
+    }
 }
 
 fn default_betting_structure() -> String {
@@ -253,6 +267,11 @@ pub struct TableSnapshot {
     #[serde(default)]
     pub community_id: Option<String>,
 }
+
+/// Plain `Event` on `window` (no detail): a hand just finished at a table
+/// this page is seated at or watching. Fired once per hand. The hand can
+/// take a moment to appear in history, activity and the replay.
+pub const HAND_COMPLETE_EVENT: &str = "primo-hand-complete";
 
 /// The hand and the commitment to its deal that a table frame carries,
 /// wherever it puts them: the payload itself (`game_started`,
@@ -624,7 +643,7 @@ pub enum CloseCause {
     /// 4000 "INVALID_TABLE_NUMBER": the socket URL named a table (`&table=N`)
     /// the event does not have.
     UnknownBoard,
-    /// 4003 "Club access revoked".
+    /// 4003 "Club access revoked" or "Community access revoked".
     ClubRevoked,
     /// 4003 "Account restricted".
     AccountRestricted,
@@ -643,7 +662,9 @@ impl CloseCause {
         match (code, reason.as_str()) {
             (4008, _) => CloseCause::ConnectionLimit,
             (4000, "invalid_table_number") => CloseCause::UnknownBoard,
-            (_, "club access revoked") => CloseCause::ClubRevoked,
+            // (A community game says "Community access revoked" since
+            // Phase 8E.1; it said the club's words before.)
+            (_, "club access revoked") | (_, "community access revoked") => CloseCause::ClubRevoked,
             (_, "account restricted") => CloseCause::AccountRestricted,
             (4003, "session expired") => CloseCause::SessionExpired,
             (1000, "table closed") => CloseCause::TableClosed,
@@ -1120,6 +1141,20 @@ pub fn frame(kind: &str, payload: Value) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_password_prompt_follows_requires_password() {
+        // As sent on staging (be53aade199b).
+        let community: TableConfig = serde_json::from_value(serde_json::json!({"id":"t","name":"pt home game","gameType":"texas_holdem","bettingStructure":"no_limit","gameFormat":"cash","maxPlayers":6,"minBuyIn":100,"maxBuyIn":500,"smallBlind":1,"bigBlind":2,"ante":0,"timeBank":30,"isPrivate":true,"requiresPassword":false})).unwrap();
+        assert!(community.is_private && !community.needs_password());
+        let locked: TableConfig = serde_json::from_value(serde_json::json!({"id":"t","name":"pt locked","gameType":"texas_holdem","maxPlayers":6,"minBuyIn":100,"maxBuyIn":500,"smallBlind":1,"bigBlind":2,"isPrivate":true,"requiresPassword":true})).unwrap();
+        assert!(locked.needs_password());
+        // An older server: `isPrivate` is the only hint.
+        let older: TableConfig = serde_json::from_value(serde_json::json!({"id":"t","name":"pt old","gameType":"texas_holdem","maxPlayers":6,"minBuyIn":100,"maxBuyIn":500,"smallBlind":1,"bigBlind":2,"isPrivate":true})).unwrap();
+        assert!(older.needs_password());
+        assert_eq!(CloseCause::of(4003, "Community access revoked"), CloseCause::ClubRevoked);
+        assert_eq!(HAND_COMPLETE_EVENT, "primo-hand-complete");
+    }
 
     fn event(text: &str) -> TableEvent {
         TableEvent::parse_frame(text).1.expect("an event")

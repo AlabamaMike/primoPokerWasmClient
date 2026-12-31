@@ -17,7 +17,7 @@ use super::controls::{focus_node, input_value, LobbySelect};
 use super::lobby_data::format_chips;
 use crate::components::tournaments::util::local_time;
 use crate::services::matchmaking_service::{
-    self as matchmaking, clock, describe, Blocked, MatchError, MatchErrorKind, MatchState, Receipt, Status, Terms, Ticket, TicketState,
+    self as matchmaking, clock, describe, Blocked, MatchError, MatchErrorKind, MatchState, Receipt, SeatRead, SeatState, Status, Terms, Ticket, TicketState,
 };
 use crate::services::{api, status_service};
 
@@ -27,6 +27,30 @@ const TICKET_REFRESH_SECONDS: f64 = 15.0;
 const RECENT_MS: f64 = 10.0 * 60_000.0;
 /// The shortest time between two status reads caused by refresh events.
 const REFRESH_GAP_MS: f64 = 1_500.0;
+/// While the server answers `unknown` for the seat: how often it is read
+/// again by itself, and how far apart. After that the player decides.
+const SEAT_RETRIES: u8 = 3;
+const SEAT_RETRY_MS: f64 = 5_000.0;
+
+/// The live seat at the table of the last match: the newest answer kept for
+/// that table (the table page reads it too), else the one in this status.
+fn live_seat(status: &Status) -> Option<SeatRead> {
+    let last = status.last_match.as_ref()?;
+    matchmaking::seat_at(&last.table_id).or_else(|| {
+        let seat = status.current_seat.clone().filter(|seat| seat.table_id == last.table_id)?;
+        Some(SeatRead { seat, server_time: status.server_time, received_at: status.received_at })
+    })
+}
+
+fn seat_word(state: SeatState) -> &'static str {
+    match state {
+        SeatState::AwaitingArrival => "awaiting_arrival",
+        SeatState::Seated => "seated",
+        SeatState::Disconnected => "disconnected",
+        SeatState::Absent => "absent",
+        SeatState::Unknown => "unknown",
+    }
+}
 
 /// A full table whose waitlist the player asked to join.
 #[derive(Clone, PartialEq, Debug)]
@@ -239,6 +263,14 @@ pub struct MatchPanel {
     _pending: Option<Timeout>,
     /// The ticket whose end was already followed by a read.
     lapsed: Option<String>,
+    /// The seat deadline that already caused one re-read when it passed.
+    seat_lapsed: Option<f64>,
+    /// Re-reads made because the server could not check the seat.
+    seat_tries: u8,
+    /// When the last of those was sent.
+    seat_tried_at: f64,
+    /// The receipt whose seat was seen released (wallet and tables refreshed once).
+    seat_released: Option<String>,
     /// A request that ended without the player ending it here: the ticket
     /// and whether its time ran out (otherwise it was cancelled or declined
     /// elsewhere). Shown until the next action.
@@ -389,6 +421,24 @@ impl MatchPanel {
                         if self.dialog.is_none() {
                             self.form = Form::from_terms(&status.preferences);
                         }
+                        let live = live_seat(&status);
+                        match live.as_ref().map(|read| read.seat.state) {
+                            Some(SeatState::Unknown) => {}
+                            Some(SeatState::Absent) => {
+                                self.seat_tries = 0;
+                                // The seat was released: show the wallet and the tables as they are
+                                // before anything offers a new buy-in. Once per receipt.
+                                let receipt = status.last_match.as_ref().map(|last| last.id.clone());
+                                if receipt.is_some() && self.seat_released != receipt {
+                                    self.seat_released = receipt;
+                                    api::notify(api::WALLET_EVENT);
+                                    ctx.props().on_changed.emit(());
+                                }
+                            }
+                            // A run-out deadline keeps its own count of re-reads.
+                            Some(_) if live.as_ref().is_some_and(|read| read.seconds_left(now()) == Some(0)) => {}
+                            _ => self.seat_tries = 0,
+                        }
                         self.status = Some(status);
                         if checking {
                             ctx.props().on_changed.emit(());
@@ -407,8 +457,9 @@ impl MatchPanel {
             }
             Msg::Tick => {
                 let Some(status) = self.status.clone() else { return false };
-                let Some(ticket) = status.ticket.clone() else { return false };
                 let time = now();
+                let seat_shown = self.seat_tick(ctx, &status, time);
+                let Some(ticket) = status.ticket.clone() else { return seat_shown };
                 if status.live_ticket(time).is_none() {
                     // It ran out: read once what the server did with it.
                     if self.lapsed.as_deref() != Some(ticket.ticket_id.as_str()) {
@@ -849,6 +900,10 @@ impl Component for MatchPanel {
             again: false,
             _pending: None,
             lapsed: None,
+            seat_lapsed: None,
+            seat_tries: 0,
+            seat_tried_at: 0.0,
+            seat_released: None,
             ended: None,
             asked_name: None,
             last_mark: None,
@@ -1047,6 +1102,43 @@ impl MatchPanel {
         }
     }
 
+    /// Once a second: keep the seat's deadline current. When it passes, read
+    /// once what the table did; while the server cannot check the seat, read
+    /// again a few times, spaced out. Returns whether a countdown is showing.
+    fn seat_tick(&mut self, ctx: &Context<Self>, status: &Status, time: f64) -> bool {
+        let Some(read) = live_seat(status) else { return false };
+        let hidden = web_sys::window().and_then(|window| window.document()).is_some_and(|document| document.hidden());
+        match read.seat.state {
+            SeatState::Unknown => {
+                if !hidden && !self.loading && self.seat_tries < SEAT_RETRIES && time - self.seat_tried_at >= SEAT_RETRY_MS {
+                    self.seat_tries += 1;
+                    self.seat_tried_at = time;
+                    self.read(ctx);
+                }
+                false
+            }
+            state if state.funded() => {
+                let Some(left) = read.seconds_left(time) else { return false };
+                if left == 0 {
+                    // The table releases the seat a moment after the deadline:
+                    // read a few times, spaced out, until it says what it did.
+                    if self.seat_lapsed != read.seat.expires_at {
+                        self.seat_lapsed = read.seat.expires_at;
+                        self.seat_tries = 0;
+                        self.seat_tried_at = 0.0;
+                    }
+                    if !hidden && !self.loading && self.seat_tries < SEAT_RETRIES && time - self.seat_tried_at >= SEAT_RETRY_MS {
+                        self.seat_tries += 1;
+                        self.seat_tried_at = time;
+                        self.read(ctx);
+                    }
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
     /// A recent attempt that ended: a seat, a move to another table, or a refusal.
     fn view_last(&self, ctx: &Context<Self>, status: Option<&Status>, unresolved: bool, time: f64) -> Html {
         let Some(status) = status else { return html! {} };
@@ -1058,24 +1150,62 @@ impl MatchPanel {
         let table_id = last.table_id.clone();
         let table = self.table_label(ctx, &last.table_id);
         match (&last.state, last.source_table_id.is_some()) {
-            // The player has since left that seat: nothing to return to.
-            (MatchState::Seated, _) if ctx.props().seated_at.emit(last.table_id.clone()) == Some(false) => html! {},
-            (MatchState::Seated, moved) => html! {
-                <div class="match-last seated" role="status">
-                    <span>
-                        { if moved {
-                            format!("You were moved to {} so that you have opponents. Your chips moved with you.", table)
-                        } else {
-                            format!("You were seated at {}{}. That seat is already paid for.", table,
-                                last.buy_in.map(|amount| format!(" with {} chips", shown(amount))).unwrap_or_default())
-                        } }
-                    </span>
+            (MatchState::Seated, moved) => {
+                // The receipt says how the request ended; only the live seat
+                // says whether there is still a seat to return to.
+                let Some(read) = live_seat(status) else { return html! {} };
+                let open = html! {
                     <button type="button" class="lobby-btn secondary small match-open-btn"
                         onclick={link.callback(move |_: MouseEvent| Msg::OpenTable(table_id.clone()))}>
                         {"Open table"}
                     </button>
-                </div>
-            },
+                };
+                let left = read.seconds_left(time);
+                match read.seat.state {
+                    SeatState::Absent => html! {
+                        <div class="match-last released" role="status" data-seat="absent">
+                            { format!("You no longer have a seat at {}. Its chips are back in your wallet; nothing is reserved there now.", table) }
+                        </div>
+                    },
+                    SeatState::Unknown => html! {
+                        <div class="match-last unchecked" role="status" data-seat="unknown">
+                            <span>
+                                { format!("The server could not check your seat at {} just now. ", table) }
+                                { if self.seat_tries < SEAT_RETRIES { "Checking again…" } else { "Open the table to see it; do not buy in again before you have." } }
+                            </span>
+                            {open}
+                        </div>
+                    },
+                    state => html! {
+                        <div class="match-last seated" role="status" data-seat={seat_word(state)}>
+                            <span>
+                                { if moved {
+                                    format!("You were moved to {} so that you have opponents. Your chips moved with you.", table)
+                                } else {
+                                    format!("You were seated at {}{}. That seat is already paid for.", table,
+                                        last.buy_in.map(|amount| format!(" with {} chips", shown(amount))).unwrap_or_default())
+                                } }
+                                { match (state, left) {
+                                    (_, Some(0)) => html! { <span class="match-seat-deadline">{" Its time has run out; checking what the table did…"}</span> },
+                                    (SeatState::AwaitingArrival, Some(left)) => html! { <span class="match-seat-deadline">
+                                        {" Open the table within "}<strong class="match-clock">{clock(left)}</strong>
+                                        {" to take the seat; otherwise it is given up and the chips return to your wallet."}</span> },
+                                    (SeatState::Disconnected, Some(left)) => html! { <span class="match-seat-deadline">
+                                        {" You are not connected to it. Open the table within "}<strong class="match-clock">{clock(left)}</strong>
+                                        {" to keep the seat."}</span> },
+                                    (_, Some(left)) => html! { <span class="match-seat-deadline">
+                                        {" You are not connected to it yet: open the table within "}<strong class="match-clock">{clock(left)}</strong>
+                                        {", or the seat is given up and its chips return to your wallet."}</span> },
+                                    (SeatState::AwaitingArrival, None) => html! { {" Open the table to take the seat."} },
+                                    (SeatState::Disconnected, None) => html! { {" You are not connected to it: open the table to keep the seat."} },
+                                    _ => html! {},
+                                } }
+                            </span>
+                            {open}
+                        </div>
+                    },
+                }
+            }
             (MatchState::Failed, _) => html! {
                 <div class="match-last failed" role="status">
                     { match last.message.as_deref() {

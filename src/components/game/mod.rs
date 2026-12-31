@@ -356,6 +356,16 @@ pub struct GamePage {
     club: Option<ClubRef>,
     /// The table said our club membership is gone (`club_access_revoked`).
     club_revoked: bool,
+    /// Reads of the live seat that said "unknown" or failed (see `launch::seat_step`).
+    seat_tries: u8,
+    /// The table we were moved to is being asked about (see `launch::seat_read`).
+    destination_asked: Option<String>,
+    destination_read: bool,
+    seat_timer: Option<Timeout>,
+    /// The live seat stayed unknown: the form is held back.
+    seat_hold: bool,
+    /// The live seat as last read while seated without a connection.
+    seat_now: Option<matchmaking_service::SeatRead>,
     /// The community game (Phase 8D) this table is; see `community`.
     community: Option<String>,
     /// Our role in its group, as last read.
@@ -365,6 +375,9 @@ pub struct GamePage {
     /// The public picture for a member without a seat.
     briefing: Option<crate::services::protocol::Briefing>,
     briefing_at: f64,
+    /// A club challenge's sides: (club id, name).
+    side_names: Vec<(String, String)>,
+    side_names_asked: bool,
     _role_events: EventListener,
     /// A later frame of a hand carried another deal commitment than the
     /// receipt saved for it (the hand's id).
@@ -532,6 +545,8 @@ pub enum GameMsg {
     RoleChanged,
     /// The member watching asks for the briefing again.
     AskBriefing,
+    /// The names of a club challenge's sides were read.
+    SideNames(Vec<(String, String)>),
     /// The note about a changed deal commitment was read.
     DismissDeal,
     /// The club of this game was read: (club id, name and whether we host).
@@ -602,6 +617,10 @@ pub enum GameMsg {
     MatchChanged(bool),
     /// The server's matchmaking record was read (true) or could not be.
     MatchRead(bool),
+    /// The live seat (`currentSeat`) was read; `Err(true)`: the server has none for this table.
+    SeatRead(Result<Box<matchmaking_service::SeatRead>, bool>),
+    ReadSeat,
+    CheckSeatAgain,
     /// Time to read the record again for a released seat.
     MoveCheck,
     /// The player set the consent to be moved to a busier table.
@@ -840,11 +859,19 @@ impl Component for GamePage {
             restriction: None,
             club: None,
             club_revoked: false,
+            seat_tries: 0,
+            destination_asked: None,
+            destination_read: false,
+            seat_timer: None,
+            seat_hold: false,
+            seat_now: None,
             community: None,
             role: None,
             refused_as_viewer: false,
             briefing: None,
             briefing_at: 0.0,
+            side_names: Vec::new(),
+            side_names_asked: false,
             _role_events: {
                 let link = ctx.link().clone();
                 let window = web_sys::window().expect("the page runs in a browser window");
@@ -1002,6 +1029,10 @@ impl Component for GamePage {
             }
             GameMsg::RoleChanged => self.role_changed(ctx),
             GameMsg::AskBriefing => self.briefing_asked(),
+            GameMsg::SideNames(names) => {
+                self.side_names = names;
+                true
+            }
             GameMsg::DismissDeal => {
                 self.deal_changed = None;
                 true
@@ -1078,8 +1109,12 @@ impl Component for GamePage {
                     // move) must never be bought a second time: read the
                     // server's record before the form can be used.
                     if !self.members_only() && auth_service::is_signed_in() && matchmaking_service::supported() && self.seat_reloads != launch::SEAT_CHECK_DONE {
+                        // `currentSeat` is the live answer; `lastMatch`
+                        // alone never decides (it can stay "seated" after
+                        // the seat was released).
                         self.seat_check = true;
-                        self.read_match(ctx);
+                        self.seat_hold = false;
+                        self.read_seat(ctx);
                     }
                     // A community game shows its members the public
                     // picture while they hold no seat.
@@ -1308,6 +1343,19 @@ impl Component for GamePage {
                 false
             }
             GameMsg::MatchRead(ok) => self.match_read(ctx, ok),
+            GameMsg::SeatRead(read) => self.seat_read(ctx, read),
+            GameMsg::ReadSeat => {
+                self.seat_timer = None;
+                self.read_seat(ctx);
+                false
+            }
+            GameMsg::CheckSeatAgain => {
+                self.seat_hold = false;
+                self.seat_tries = 0;
+                self.seat_check = true;
+                self.read_seat(ctx);
+                true
+            }
             GameMsg::Consent(enabled) => {
                 if self.consent_busy || !self.can_consent() {
                     return false;
@@ -1546,7 +1594,9 @@ impl Component for GamePage {
             }
             GameMsg::Tick => {
                 let progress = self.stage == Stage::Live && self.progress_tick(ctx);
-                self.tick(ctx) || progress
+                // (A seat's deadline counts down while we are cut off.)
+                let counting = self.seat_now.is_some() && !self.connected;
+                self.tick(ctx) || progress || counting
             }
             GameMsg::Key(key) => self.handle_key(ctx, &key),
             GameMsg::SitOut => {
@@ -1653,11 +1703,19 @@ impl Component for GamePage {
             self.consent_error = None;
             self.config = None;
             self.club = None;
+            self.seat_tries = 0;
+            self.destination_asked = None;
+            self.destination_read = false;
+            self.seat_timer = None;
+            self.seat_hold = false;
+            self.seat_now = None;
             self.community = None;
             self.role = None;
             self.refused_as_viewer = false;
             self.briefing = None;
             self.briefing_at = 0.0;
+            self.side_names.clear();
+            self.side_names_asked = false;
             self.deal_changed = None;
             self.buy_in.clear();
             self.rebuy_input.clear();
@@ -2141,6 +2199,10 @@ impl GamePage {
     }
 
     fn schedule_reconnect(&mut self, ctx: &Context<Self>) {
+        if self.reconnects == 0 && self.stage == Stage::Live && self.me().is_some() && self.is_public_cash() && matchmaking_service::supported() {
+            // Seated and cut off: ask once how long the seat is kept.
+            self.read_seat(ctx);
+        }
         if self.reconnects >= MAX_RECONNECTS {
             self.error = Some("Lost connection to the table. Reload the page to try again.".to_string());
             return;
@@ -2330,6 +2392,8 @@ impl GamePage {
                 let reconnected = self.reconnects > 0 || self.hand_open;
                 self.opened = true;
                 self.arrived = true;
+                // Connected: the seat has no idle deadline any more.
+                self.seat_now = None;
                 // Read the seat's consent again on this connection.
                 self.consent_wanted = true;
                 self.limit_refusals = 0;

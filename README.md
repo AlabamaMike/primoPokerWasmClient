@@ -549,8 +549,10 @@ assets/                    # logos and textures
     sent only when present. They are dropped on registration, removal,
     any sign-in and reload; never written to storage, logs or analytics. A
     signed-in visitor's codes are dropped at once (a note says so).
-    `ATTRIBUTION_INVALID` offers "correct or remove". Invitation-only
-    registration still needs `inviteCode`.
+    `ATTRIBUTION_INVALID` marks the field named by `error.field`
+    (`referralCode` / `campaignCode`), or the pair when no field is given,
+    and offers "correct or remove". Invitation-only registration still
+    needs `inviteCode`.
 - **Community games (8D)**, `/community` (main navigation):
   friend groups with player / viewer invitations, home games and recurring
   poker nights, club competitions and challenges, watch-only viewers at the
@@ -565,7 +567,9 @@ assets/                    # logos and textures
     ticket entry while earning and refunds stay.
   - Earning: each unlocked challenge cosmetic has a "Collect N points"
     button (`POST /api/economy/earn {rewardId}`); nothing is collected
-    automatically.
+    automatically. `REWARD_LOCKED` names the challenge that unlocks the
+    reward; `REWARD_INVALID` takes the id off the list and reads the
+    catalog again.
   - Redeeming: the price is confirmed first; the request carries
     `expectedPoints` and one idempotency key per confirmed action. A
     request without an answer is kept with its key: the player can send
@@ -581,7 +585,14 @@ assets/                    # logos and textures
   - Tournament tickets: `economy_service::entry_tickets(force)` gives the
     unexpired `entry-100` items and `enabled`; the tournament page sends
     `{ticketId}` only on the player's explicit choice and never falls back
-    to chips.
+    to chips. `economy_service::explain` has the sentences for
+    `STORE_PAUSED`, `TICKET_UNAVAILABLE` and `TICKET_INELIGIBLE`.
+- **8E.1 follow-ups**: the activity board listens for the table's
+  `primo-hand-complete` window event and, while it is on screen, reads
+  again after 1.5 s and once more 4 s later if the hand is not shown yet;
+  the Rankings page says that games are counted per player (a late joiner
+  has fewer); "Hands won" falls back to `handsWon / handsPlayed` if a
+  report omits `handsWonPercent`.
 
 ## 🎨 Visual Design & Branding
 

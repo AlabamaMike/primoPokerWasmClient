@@ -151,6 +151,15 @@ fn item_state(item: &Item, now: f64) -> (&'static str, String) {
     }
 }
 
+/// The sentence for 409 `REWARD_LOCKED`: what unlocks the reward, when
+/// the challenge catalog says.
+fn locked_text(name: &str, objective: Option<&str>) -> String {
+    match objective {
+        Some(objective) => format!("{} is not unlocked on your account yet, so it earned no points. It unlocks with: {}. Your challenge rewards are being read again.", name, objective),
+        None => format!("{} is not unlocked on your account yet, so it earned no points. See Challenges for what unlocks it. Your challenge rewards are being read again.", name),
+    }
+}
+
 #[function_component(StorePage)]
 pub fn store_page() -> Html {
     let account = use_economy();
@@ -168,6 +177,8 @@ pub fn store_page() -> Html {
     let refused = use_state(|| None::<Refusal>);
     let earning = use_state(|| None::<String>);
     let earn_note = use_state(|| None::<(String, bool)>);
+    // Reward ids the server answered `REWARD_INVALID` for in this visit.
+    let dropped = use_state(Vec::<String>::new);
 
     // Challenge rewards: read on arrival and whenever they change.
     {
@@ -295,17 +306,35 @@ pub fn store_page() -> Html {
         })
     };
     let earn = {
-        let (earning, earn_note) = (earning.clone(), earn_note.clone());
+        let (earning, earn_note, dropped) = (earning.clone(), earn_note.clone(), dropped.clone());
         Callback::from(move |(reward_id, name): (String, String)| {
             if earning.is_some() {
                 return;
             }
             earning.set(Some(reward_id.clone()));
             earn_note.set(None);
-            let (earning, earn_note) = (earning.clone(), earn_note.clone());
+            let (earning, earn_note, dropped) = (earning.clone(), earn_note.clone(), dropped.clone());
             spawn_local(async move {
                 match economy::earn(&reward_id).await {
                     Ok(entry) => earn_note.set(Some((format!("{} collected for {}.", signed_points(entry.amount), name), false))),
+                    // A known reward that is not unlocked: say what unlocks it.
+                    Err(economy::Refusal::RewardLocked) => {
+                        let objective = match challenges::catalog().await {
+                            Ok(catalog) => catalog.source_of(&reward_id),
+                            Err(_) => challenges::known_catalog().and_then(|catalog| catalog.source_of(&reward_id)),
+                        };
+                        earn_note.set(Some((locked_text(&name, objective.as_deref()), true)));
+                    }
+                    // Unknown to the server: off the list (the catalog is
+                    // already being read again by the service).
+                    Err(refusal @ economy::Refusal::RewardInvalid) => {
+                        let mut gone = (*dropped).clone();
+                        if !gone.contains(&reward_id) {
+                            gone.push(reward_id.clone());
+                        }
+                        dropped.set(gone);
+                        earn_note.set(Some((refusal.text(), true)));
+                    }
                     Err(refusal) => earn_note.set(Some((refusal.text(), true))),
                 }
                 earning.set(None);
@@ -344,7 +373,7 @@ pub fn store_page() -> Html {
 
     // --- Earn -------------------------------------------------------------
     let collectable: Vec<(String, u64)> = match &*unlocked {
-        Some(unlocked) => account.rewards.iter().filter(|reward| unlocked.contains(&reward.reward_id) && account.earnable(&reward.reward_id).is_some()).map(|reward| (reward.reward_id.clone(), reward.points)).collect(),
+        Some(unlocked) => account.rewards.iter().filter(|reward| unlocked.contains(&reward.reward_id) && !dropped.contains(&reward.reward_id) && account.earnable(&reward.reward_id).is_some()).map(|reward| (reward.reward_id.clone(), reward.points)).collect(),
         None => Vec::new(),
     };
     let still_locked = match &*unlocked {
@@ -682,5 +711,12 @@ mod tests {
         assert!(!settled(&open, &redeem, 900_000.0));
         assert!(!settled(&open, &Action::Redeem { sku: "ocean-glass".into(), name: "x".into(), points: 75 }, 500_500.0));
         assert!(!settled(&open, &Action::Refund { order_id: "o1".into(), name: "Velvet".into(), points: 50 }, 500_500.0));
+    }
+
+    #[test]
+    fn a_locked_reward_names_what_unlocks_it() {
+        let text = locked_text("Regular", Some("Daily challenge \"Daily deal\""));
+        assert!(text.contains("Regular") && text.contains("Daily deal") && !text.contains('$'));
+        assert!(locked_text("Regular", None).contains("Challenges"));
     }
 }

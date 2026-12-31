@@ -22,7 +22,7 @@
 // * 400 `INVALID_ECONOMY_INPUT`; 409 `STORE_PAUSED`, `OFFER_CHANGED`,
 //   `ECONOMY_KEY_USED`, `ALREADY_OWNED`, `INVENTORY_FULL`,
 //   `INSUFFICIENT_POINTS`, `REWARD_LOCKED`, `REWARD_INVALID`,
-//   `REFUND_UNAVAILABLE`, `TICKET_INELIGIBLE`; 429 with `Retry-After`
+//   `REFUND_UNAVAILABLE`, `TICKET_INELIGIBLE`, `TICKET_UNAVAILABLE`; 429 with `Retry-After`
 //   (60 reads and 10 changes a minute).
 //
 // One account is kept for the signed-in player and dropped the moment the
@@ -58,11 +58,10 @@ pub const STORE_PAUSED_TEXT: &str =
 pub const TICKET_INELIGIBLE_TEXT: &str =
     "This ticket cannot be used for this tournament. A ticket covers one public tournament with a 100-chip buy-in and must not be expired or already in use. Nothing was charged: no chips and no ticket.";
 
-/// The sentence for a ticket registration refused with the message
-/// "Ticket unavailable" (the wallet could not hold the ticket: the store
-/// is paused, or the ticket is expired, in use or gone).
+/// The sentence for 409 `TICKET_UNAVAILABLE` (one answer for a ticket that
+/// is missing, expired, already held or someone else's).
 pub const TICKET_UNAVAILABLE_TEXT: &str =
-    "This ticket could not be used: ticket entry may be paused, or the ticket is expired, already in use or no longer yours. You are not registered and nothing was charged: no chips and no ticket.";
+    "This ticket could not be used: it is expired, already in use or no longer among your items. You are not registered and nothing was charged: no chips and no ticket. Check your tickets and choose again; the app never pays with chips in a ticket's place.";
 
 fn whole(value: Option<&Value>) -> Option<i64> {
     let value = value?;
@@ -482,10 +481,12 @@ pub enum Refusal {
     InsufficientPoints,
     /// 409 `REWARD_LOCKED`: the challenge cosmetic is not unlocked.
     RewardLocked,
-    /// 409 `REWARD_INVALID`: unknown reward, or its points were already earned.
+    /// 409 `REWARD_INVALID`: the server's catalog has no such reward.
     RewardInvalid,
     RefundUnavailable,
     TicketIneligible,
+    /// 409 `TICKET_UNAVAILABLE`.
+    TicketUnavailable,
     /// 400: the request was not acceptable as sent.
     Invalid,
     /// 429, with the seconds to wait when the server said.
@@ -508,10 +509,11 @@ impl Refusal {
             Refusal::AlreadyOwned => "You already hold this item. Nothing was redeemed and no points were spent.".to_string(),
             Refusal::InventoryFull => "You hold the most items an account can have (24). Use a ticket or let an item go before redeeming again. No points were spent.".to_string(),
             Refusal::InsufficientPoints => "You do not have enough points for this. Nothing was redeemed.".to_string(),
-            Refusal::RewardLocked => "The server does not show this challenge reward as unlocked on your account, so it earned no points. Your challenge rewards are being read again.".to_string(),
-            Refusal::RewardInvalid => "This reward cannot earn points: it is unknown to the server or its points were already collected. Your balance is being read again.".to_string(),
+            Refusal::RewardLocked => "This challenge reward is not unlocked on your account yet, so it earned no points. Your challenge rewards are being read again.".to_string(),
+            Refusal::RewardInvalid => "The server no longer lists this reward, so it cannot earn points and has been taken off this list. The rewards that earn points are being read again.".to_string(),
             Refusal::RefundUnavailable => "This item cannot be refunded: it is in use, already used, expired or past its refund deadline. No points moved.".to_string(),
             Refusal::TicketIneligible => TICKET_INELIGIBLE_TEXT.to_string(),
+            Refusal::TicketUnavailable => TICKET_UNAVAILABLE_TEXT.to_string(),
             Refusal::Invalid => "The server did not accept this request as this app sent it. Nothing was changed. Reload the page and try again.".to_string(),
             Refusal::Busy(Some(seconds)) => format!("Too many store requests in a short time. Try again in {} seconds.", seconds.max(&1)),
             Refusal::Busy(None) => "Too many store requests in a short time. Try again in a minute.".to_string(),
@@ -543,6 +545,7 @@ pub fn explain(code: &str) -> Option<String> {
         "REWARD_INVALID" => Refusal::RewardInvalid,
         "REFUND_UNAVAILABLE" => Refusal::RefundUnavailable,
         "TICKET_INELIGIBLE" => Refusal::TicketIneligible,
+        "TICKET_UNAVAILABLE" => Refusal::TicketUnavailable,
         "INVALID_ECONOMY_INPUT" => Refusal::Invalid,
         _ => return None,
     };
@@ -562,6 +565,7 @@ pub fn refusal_from(code: Option<&str>, status: Option<u16>, retry_after: Option
         (Some("REWARD_INVALID"), _) => Refusal::RewardInvalid,
         (Some("REFUND_UNAVAILABLE"), _) => Refusal::RefundUnavailable,
         (Some("TICKET_INELIGIBLE"), _) => Refusal::TicketIneligible,
+        (Some("TICKET_UNAVAILABLE"), _) => Refusal::TicketUnavailable,
         (Some("INVALID_ECONOMY_INPUT"), _) => Refusal::Invalid,
         (Some("RATE_LIMIT_EXCEEDED"), _) | (_, Some(429)) => Refusal::Busy(retry_after),
         (_, Some(401)) => Refusal::SignedOut,
@@ -919,7 +923,7 @@ mod tests {
     fn every_documented_code_has_its_own_sentence() {
         let codes = [
             "STORE_PAUSED", "OFFER_CHANGED", "ECONOMY_KEY_USED", "ALREADY_OWNED", "INVENTORY_FULL", "INSUFFICIENT_POINTS", "REWARD_LOCKED",
-            "REWARD_INVALID", "REFUND_UNAVAILABLE", "TICKET_INELIGIBLE", "INVALID_ECONOMY_INPUT",
+            "REWARD_INVALID", "REFUND_UNAVAILABLE", "TICKET_INELIGIBLE", "TICKET_UNAVAILABLE", "INVALID_ECONOMY_INPUT",
         ];
         let mut seen = std::collections::HashSet::new();
         for code in codes {

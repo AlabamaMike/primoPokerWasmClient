@@ -288,6 +288,64 @@ pub(crate) fn take_arrival(table_id: &str) -> Option<Arrival> {
     })
 }
 
+/// What to do before the buy-in form once the live seat has been read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SeatStep {
+    /// A funded seat is ours here but the table lookup did not show it.
+    Reload,
+    /// Unknown, or the read failed: read again.
+    Retry,
+    /// Still unknown after `SEAT_TRIES`: no buy-in is offered; the player
+    /// can ask again.
+    Hold,
+    /// No seat here: offer the form (never send it).
+    Offer { refresh_wallet: bool },
+}
+
+/// Reads of the live seat before the form is held back.
+pub(crate) const SEAT_TRIES: u8 = 3;
+pub(crate) const SEAT_UNKNOWN_TEXT: &str = "The server could not say whether you already have a seat at this table, so no buy-in is offered yet. Nothing was taken from your wallet.";
+
+/// `read`: the live seat's state; `Err(true)` when the server has no
+/// live-seat answer for this table at all (an older server, a table that
+/// matchmaking does not cover), `Err(false)` when the read failed.
+pub(crate) fn seat_step(read: Result<matchmaking_service::SeatState, bool>, reloads: u8, tries: u8) -> SeatStep {
+    use matchmaking_service::SeatState;
+    match read {
+        Ok(SeatState::Absent) => SeatStep::Offer { refresh_wallet: true },
+        Ok(state) if state.funded() => {
+            if reloads < 2 {
+                SeatStep::Reload
+            } else {
+                // The table has the last word (a join for a seat we hold
+                // is answered "Already seated", never charged twice).
+                SeatStep::Offer { refresh_wallet: false }
+            }
+        }
+        Err(true) => SeatStep::Offer { refresh_wallet: false },
+        Ok(_) | Err(false) => {
+            if tries + 1 < SEAT_TRIES {
+                SeatStep::Retry
+            } else {
+                SeatStep::Hold
+            }
+        }
+    }
+}
+
+/// How long a seat without a connection is kept, as the server said.
+pub(crate) fn deadline_text(state: matchmaking_service::SeatState, seconds_left: Option<u64>) -> Option<String> {
+    use matchmaking_service::SeatState;
+    let seconds = seconds_left?;
+    let clock = matchmaking_service::clock(seconds);
+    match state {
+        SeatState::Disconnected => Some(format!("Your seat is kept for {} more while this page reconnects. After that the table gives it up and your chips go back to your wallet.", clock)),
+        SeatState::AwaitingArrival => Some(format!("Your seat here is held for {} more until this page connects.", clock)),
+        SeatState::Seated => Some(format!("Without a connection your seat is kept for {} more. After that the table gives it up and your chips go back to your wallet.", clock)),
+        SeatState::Absent | SeatState::Unknown => None,
+    }
+}
+
 pub(crate) const MOVE_FAILED_TEXT: &str = "A move to a busier table did not complete after your seat here was released. Your chips went back to your wallet: check the balance before buying in again.";
 pub(crate) const MOVE_UNSETTLED_TEXT: &str = "Your seat here was released for a move to a busier table, and the server has not said yet where you are seated. Do not buy in again: your chips are either at the new table or back in your wallet.";
 
@@ -321,7 +379,7 @@ pub(crate) fn consent_hint(known: Option<bool>, read: ConsentRead) -> &'static s
 
 impl GamePage {
     /// A public cash table: the only kind matchmaking seats and moves.
-    fn is_public_cash(&self) -> bool {
+    pub(super) fn is_public_cash(&self) -> bool {
         self.club.is_none() && !self.is_tournament() && self.config.as_ref().is_some_and(|config| !config.is_private)
     }
 
@@ -355,11 +413,16 @@ impl GamePage {
     /// to see it (a reload): the server's record names it and the seat
     /// there is still ours.
     pub(super) fn moved_away(&self) -> Option<String> {
+        let destination = self.move_destination()?;
+        // The record of the move alone is not a seat: the live seat at
+        // the destination must say it is still ours.
+        matchmaking_service::seat_at(&destination).is_some_and(|read| read.seat.state.funded()).then_some(destination)
+    }
+
+    /// Where the server's record says we were moved to from this table.
+    fn move_destination(&self) -> Option<String> {
         let last = matchmaking_service::last_match()?;
-        (last.state == MatchState::Seated
-            && last.source_table_id.as_deref() == Some(self.room.as_str())
-            && matchmaking_service::funded_seat(&last.table_id).is_some())
-        .then_some(last.table_id)
+        (last.state == MatchState::Seated && last.source_table_id.as_deref() == Some(self.room.as_str())).then_some(last.table_id)
     }
 
     /// The table refused this connection or ended the session. Acted on at
@@ -473,6 +536,101 @@ impl GamePage {
         });
     }
 
+    /// Ask for our live seat at this table (`currentSeat`). A read only.
+    pub(super) fn read_seat(&self, ctx: &Context<Self>) {
+        self.read_seat_at(ctx, self.room.clone());
+    }
+
+    fn read_seat_at(&self, ctx: &Context<Self>, table_id: String) {
+        let link = ctx.link().clone();
+        wasm_bindgen_futures::spawn_local(async move {
+            let read = matchmaking_service::read_seat(&table_id)
+                .await
+                .map_err(|error| matches!(error.kind, matchmaking_service::MatchErrorKind::Unsupported));
+            link.send_message(GameMsg::SeatRead(read.map(Box::new)));
+        });
+    }
+
+    /// The live seat was read (or could not be).
+    pub(super) fn seat_read(&mut self, ctx: &Context<Self>, read: Result<Box<matchmaking_service::SeatRead>, bool>) -> bool {
+        let state = read.as_ref().map(|read| read.seat.state).map_err(|unsupported| *unsupported);
+        if self.seat_check {
+            // Before the buy-in form: do we hold a funded seat here already?
+            if self.stage != Stage::BuyIn {
+                self.seat_check = false;
+                return true;
+            }
+            let step = if self.destination_asked.take().is_some() {
+                // The answer about the table we were moved to (whatever
+                // it is, `moved_away` reads it): the check here is done.
+                SeatStep::Offer { refresh_wallet: true }
+            } else {
+                seat_step(state, self.seat_reloads, self.seat_tries)
+            };
+            if let (SeatStep::Offer { .. }, Some(destination)) = (step, self.move_destination()) {
+                if matchmaking_service::seat_at(&destination).is_none() && !std::mem::replace(&mut self.destination_read, true) {
+                    // No seat here, and the record says we were moved from
+                    // here: ask whether the seat over there is still ours
+                    // before any buy-in is offered at this table.
+                    self.destination_asked = Some(destination.clone());
+                    self.read_seat_at(ctx, destination);
+                    return true;
+                }
+            }
+            match step {
+                SeatStep::Reload => {
+                    // The server says the seat is ours and the table did
+                    // not show it: look the table up again first.
+                    self.seat_reloads += 1;
+                    self.reconnect_in(ctx, 900);
+                }
+                SeatStep::Retry => {
+                    self.seat_tries += 1;
+                    let link = ctx.link().clone();
+                    self.seat_timer = Some(Timeout::new(1_500, move || link.send_message(GameMsg::ReadSeat)));
+                }
+                SeatStep::Hold => {
+                    self.seat_check = false;
+                    self.seat_hold = true;
+                }
+                SeatStep::Offer { refresh_wallet } => {
+                    if refresh_wallet {
+                        // No funded seat here: whatever was at a table is
+                        // back in the wallet. Show it as it is now.
+                        auth_service::forget_wallet();
+                    }
+                    matchmaking_service::forget_funded_seat(&self.room);
+                    self.seat_reloads = SEAT_CHECK_DONE;
+                    self.seat_tries = 0;
+                    self.seat_check = false;
+                    self.seat_hold = false;
+                }
+            }
+            return true;
+        }
+        if self.stage == Stage::Live && !self.connected && self.sat_out.is_none() {
+            // Seated and not connected: how long the seat is kept.
+            match read {
+                Ok(read) if read.seat.state == matchmaking_service::SeatState::Absent => {
+                    // The table gave the seat up; show the table as it is.
+                    self.seat_now = None;
+                    auth_service::forget_wallet();
+                    self.load_table(ctx);
+                }
+                Ok(read) => self.seat_now = Some(*read),
+                Err(_) => {}
+            }
+            return true;
+        }
+        false
+    }
+
+    /// While seated without a connection: the seat's deadline, in words.
+    pub(super) fn seat_deadline_text(&self) -> Option<String> {
+        let read = self.seat_now.as_ref().filter(|_| !self.connected && self.stage == Stage::Live)?;
+        deadline_text(read.seat.state, read.seconds_left(js_sys::Date::now()))
+    }
+
     pub(super) fn read_match(&self, ctx: &Context<Self>) {
         let link = ctx.link().clone();
         wasm_bindgen_futures::spawn_local(async move {
@@ -490,23 +648,9 @@ impl GamePage {
     /// The matchmaking record was read.
     pub(super) fn match_read(&mut self, ctx: &Context<Self>, read: bool) -> bool {
         if self.seat_check {
-            // Before the buy-in form: is a seat here funded already?
-            if self.stage != Stage::BuyIn {
-                self.seat_check = false;
-                return true;
-            }
-            if matchmaking_service::funded_seat(&self.room).is_some() && self.seat_reloads < 2 {
-                // The record says we are seated here and the table did
-                // not: look the table up again before offering any buy-in.
-                self.seat_reloads += 1;
-                self.reconnect_in(ctx, 900);
-                return true;
-            }
-            // The table has the last word: no seat here.
-            matchmaking_service::forget_funded_seat(&self.room);
-            self.seat_reloads = SEAT_CHECK_DONE;
-            self.seat_check = false;
-            return true;
+            // The live seat (`seat_read`) decides before the buy-in form;
+            // the record of the last match alone never does.
+            return false;
         }
         let last = matchmaking_service::last_match();
         let (state, step) = on_record(&self.move_state, &self.room, read, last.as_ref());
@@ -566,6 +710,36 @@ pub(super) const SEAT_CHECK_DONE: u8 = u8::MAX;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_live_seat_decides_what_comes_before_the_buy_in_form() {
+        use matchmaking_service::SeatState;
+        assert_eq!(seat_step(Ok(SeatState::Absent), 0, 0), SeatStep::Offer { refresh_wallet: true });
+        for state in [SeatState::AwaitingArrival, SeatState::Seated, SeatState::Disconnected] {
+            assert_eq!(seat_step(Ok(state), 0, 0), SeatStep::Reload);
+            assert_eq!(seat_step(Ok(state), 1, 0), SeatStep::Reload);
+            assert_eq!(seat_step(Ok(state), 2, 0), SeatStep::Offer { refresh_wallet: false });
+        }
+        // Unknown or a failed read: read again, then hold the form back.
+        for read in [Ok(SeatState::Unknown), Err(false)] {
+            assert_eq!(seat_step(read, 0, 0), SeatStep::Retry);
+            assert_eq!(seat_step(read, 0, 1), SeatStep::Retry);
+            assert_eq!(seat_step(read, 0, 2), SeatStep::Hold);
+        }
+        // A server without the live seat: as before, the table decides.
+        assert_eq!(seat_step(Err(true), 0, 0), SeatStep::Offer { refresh_wallet: false });
+        assert!(SEAT_UNKNOWN_TEXT.contains("no buy-in is offered") && !SEAT_UNKNOWN_TEXT.contains('$'));
+    }
+
+    #[test]
+    fn a_seat_without_a_connection_says_how_long_it_is_kept() {
+        use matchmaking_service::SeatState;
+        assert!(deadline_text(SeatState::Disconnected, Some(27)).unwrap().contains("while this page reconnects"));
+        assert!(deadline_text(SeatState::Seated, Some(118)).unwrap().contains("Without a connection"));
+        assert!(deadline_text(SeatState::AwaitingArrival, Some(30)).unwrap().contains("until this page connects"));
+        assert_eq!(deadline_text(SeatState::Seated, None), None);
+        assert_eq!(deadline_text(SeatState::Absent, Some(5)), None);
+    }
 
     fn record(state: MatchState, source: Option<&str>, table: &str, id: &str) -> LastMatch {
         LastMatch {

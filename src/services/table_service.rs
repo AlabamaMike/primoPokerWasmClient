@@ -93,6 +93,7 @@ pub async fn create_room(config: &RoomConfig) -> Result<GameRoom, PokerError> {
         ante: 0,
         time_bank: 30,
         is_private: config.is_private,
+        requires_password: None,
         password: config.password.clone().filter(|p| !p.is_empty()),
     };
     let created: Value = api::post("/api/tables", &body, Auth::Bearer).await?;
