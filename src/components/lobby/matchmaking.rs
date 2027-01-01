@@ -550,6 +550,11 @@ impl MatchPanel {
                     self.dialog_error = Some((Some("buyIn".to_string()), text));
                     return true;
                 }
+                if matchmaking::join_in_the_way(None).is_some() {
+                    self.close();
+                    self.note = Some((true, matchmaking::JOIN_UNRESOLVED_TEXT.to_string()));
+                    return true;
+                }
                 let attempt = match matchmaking::begin_quick_seat(&terms) {
                     Ok(attempt) => attempt,
                     Err(_) => {
@@ -752,6 +757,10 @@ impl MatchPanel {
                 }
                 if let Some(text) = Self::bankroll_problem(ctx, ticket.preferences.buy_in) {
                     self.dialog_error = Some((None, text));
+                    return true;
+                }
+                if matchmaking::join_in_the_way(ticket.table_id.as_deref()).is_some() {
+                    self.dialog_error = Some((None, matchmaking::JOIN_UNRESOLVED_TEXT.to_string()));
                     return true;
                 }
                 self.busy = Some(Busy::Accept);

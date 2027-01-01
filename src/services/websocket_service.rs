@@ -103,6 +103,9 @@ impl TableSocket {
                         if let Some(deal) = deal {
                             on_event.emit(deal);
                         }
+                        if let Some(proof) = crate::services::protocol::sync_proof(&text) {
+                            on_event.emit(TableEvent::SyncProof(proof));
+                        }
                         if let Some(event) = event {
                             if let TableEvent::HandResult(result) = &event {
                                 note_hand_complete(result.game_id.as_deref());

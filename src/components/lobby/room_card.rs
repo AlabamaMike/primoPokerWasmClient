@@ -14,6 +14,10 @@ pub struct RoomCardProps {
     /// A leave request for this table is in flight.
     #[prop_or_default]
     pub leaving: bool,
+    /// A join or leave here has no definite result yet: what to say. No
+    /// buy-in and no leave can be started from the card meanwhile.
+    #[prop_or_default]
+    pub unresolved: Option<String>,
     pub on_join: Callback<String>,
     pub on_leave: Callback<String>,
     pub on_remove: Callback<String>,
@@ -220,8 +224,17 @@ pub fn room_card(props: &RoomCardProps) -> Html {
                 </p>
             }
 
+            if let Some(text) = &props.unresolved {
+                <p class="room-unresolved" role="status">{text.clone()}</p>
+            }
             <div class="room-actions">
-                if seated {
+                if props.unresolved.is_some() {
+                    // Opening the table sends no buy-in: the table page
+                    // shows the same unresolved state and settles it.
+                    <button type="button" class="lobby-btn secondary join-btn unresolved-open-btn" onclick={emit_id(&props.on_join)}>
+                        {"Open the table"}
+                    </button>
+                } else if seated {
                     <button type="button" class="lobby-btn primary join-btn" onclick={emit_id(&props.on_join)}>
                         {"Return to table"}
                     </button>

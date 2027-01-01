@@ -1767,3 +1767,53 @@
     color: var(--lobby-muted, #9aa4b2);
     font-size: 0.9rem;
 }
+
+/* Joins and leaves without a definite result */
+.lobby-page .lobby-unresolved {
+    border-color: rgba(250, 204, 21, 0.55);
+}
+
+.lobby-page .lobby-unresolved h3 {
+    margin: 0 0 0.5rem;
+    font-size: 1.05rem;
+}
+
+.lobby-page .lobby-unresolved-list {
+    list-style: none;
+    margin: 0;
+    padding: 0;
+}
+
+.lobby-page .lobby-unresolved-row + .lobby-unresolved-row {
+    margin-top: 0.75rem;
+    padding-top: 0.75rem;
+    border-top: 1px solid var(--lb-border);
+}
+
+.lobby-page .lobby-unresolved-row p {
+    margin: 0 0 0.5rem;
+    overflow-wrap: anywhere;
+}
+
+.lobby-page .lobby-unresolved-actions,
+.lobby-page .join-hold-actions {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 0.5rem;
+    margin: 0.5rem 0 0;
+}
+
+.lobby-page .join-hold p {
+    margin: 0 0 0.4rem;
+    overflow-wrap: anywhere;
+}
+
+.lobby-page .room-unresolved {
+    margin: 0.5rem 0 0;
+    padding: 0.5rem 0.65rem;
+    border: 1px solid rgba(250, 204, 21, 0.55);
+    border-radius: 8px;
+    font-size: 0.85rem;
+    overflow-wrap: anywhere;
+}

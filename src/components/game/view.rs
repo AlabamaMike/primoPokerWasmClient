@@ -342,7 +342,7 @@ impl GamePage {
         // result: no buy-in can start, and the reason is said.
         let hold = launch::funding_hold();
         let moved_to = self.moved_away();
-        let closed = joining || self.seat_check || self.seat_hold || hold.is_some() || moved_to.is_some();
+        let closed = joining || self.seat_check || self.seat_hold || hold.is_some() || moved_to.is_some() || self.buy_in_closed();
         let seat_held = self.error.as_deref() == Some(launch::SEAT_HELD_TEXT);
         let watch_only = self.watch_only();
         html! {
@@ -388,6 +388,7 @@ impl GamePage {
                     } else if let Some(hold) = &hold {
                         <p class="pp-gate" role="status" data-gate="hold">{hold}</p>
                     }
+                    { self.view_join_doubt(ctx) }
                     if seat_held {
                         <div class="pp-notice-actions" data-gate="seat-held">
                             <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle">{"Go to the lobby's waitlist"}</Link<AppRoute>>
@@ -808,7 +809,7 @@ impl GamePage {
         let Some(config) = &self.config else { return html! {} };
         let valid = self.rebuy_amount().is_some();
         let hold = launch::funding_hold().or_else(|| self.move_hold());
-        let busy = self.rest_joining || self.stand.is_some() || hold.is_some();
+        let busy = self.rest_joining || self.stand.is_some() || hold.is_some() || self.buy_in_closed();
         let on_submit = link.callback(|e: SubmitEvent| {
             e.prevent_default();
             GameMsg::Rebuy
@@ -836,6 +837,7 @@ impl GamePage {
                 if let Some(hold) = &hold {
                     <p class="pp-gate" role="status" data-gate="hold">{hold}</p>
                 }
+                { self.view_join_doubt(ctx) }
                 if self.action_error.as_deref() == Some(launch::SEAT_HELD_TEXT) {
                     <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle small">{"Go to the lobby's waitlist"}</Link<AppRoute>>
                 }

@@ -12,6 +12,7 @@ use super::{
     RoomFilters, StaleTables,
 };
 use super::matchmaking::{MatchPanel, TicketMark, WaitlistTarget};
+use crate::services::seat_reconcile::{self, LeaveEnd, Pending, Verdict};
 use crate::services::{auth_service, matchmaking_service, table_service};
 use crate::types::{AppRoute, GameRoom, PokerError, RoomFilter, User};
 
@@ -97,6 +98,10 @@ pub struct LobbyPage {
     join_error: Option<String>,
     join_checking: bool,
     leaving: Option<String>,
+    /// Joins and leaves of this account that have no definite result.
+    unresolved: Vec<Pending>,
+    /// Tables whose unresolved record is being read right now.
+    seat_checks: Vec<String>,
     /// Friends, requests and (old backend) browser-only favourites.
     social: SocialView,
     ticks: u32,
@@ -182,7 +187,12 @@ pub enum LobbyMsg {
     JoinRoom(String),
     QuickJoin,
     LeaveTable(String),
-    LeftTable(String, Result<(), String>),
+    LeftTable(String, LeaveEnd),
+    /// The record of joins and leaves without a definite result changed.
+    SeatRecord,
+    /// The player asks for one more read of a seat. Sends no buy-in.
+    SeatCheck(String),
+    SeatChecked(String, Verdict),
     RemoveTable(String),
     RemoveMissingTables,
     CopyInvite(String),
@@ -287,7 +297,11 @@ impl Component for LobbyPage {
                         link.send_message(LobbyMsg::WatchesChanged)
                     })
                 };
-                vec![presence, refetch(lobby_data::NOTIFY_RECONNECT_EVENT), refetch(SOCIAL_EVENT), friendship, watches]
+                let seats = {
+                    let link = link.clone();
+                    gloo_events::EventListener::new(&window, seat_reconcile::CHANGED_EVENT, move |_| link.send_message(LobbyMsg::SeatRecord))
+                };
+                vec![presence, refetch(lobby_data::NOTIFY_RECONNECT_EVENT), refetch(SOCIAL_EVENT), friendship, watches, seats]
             })
             .unwrap_or_default();
         let listeners: Vec<gloo_events::EventListener> = listeners
@@ -335,6 +349,21 @@ impl Component for LobbyPage {
             join_error: None,
             join_checking: false,
             leaving: None,
+            unresolved: {
+                // What a reload or another tab left unresolved is settled by
+                // reading (a few spaced reads); nothing is sent again.
+                let unresolved = seat_reconcile::all_unresolved();
+                for pending in &unresolved {
+                    let table_id = pending.table_id.clone();
+                    let link = ctx.link().clone();
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let verdict = seat_reconcile::settle(&table_id).await;
+                        link.send_message(LobbyMsg::SeatChecked(table_id, verdict));
+                    });
+                }
+                unresolved
+            },
+            seat_checks: seat_reconcile::all_unresolved().into_iter().map(|pending| pending.table_id).collect(),
             social: SocialView {
                 favourites: lobby_data::favourites(),
                 ..SocialView::default()
@@ -607,7 +636,10 @@ impl Component for LobbyPage {
                 let table = self.tables.iter().find(|table| table.room.id == room_id);
                 // A private table on the current backend needs its password,
                 // which only the lobby can send.
+                // With a join in doubt the table page shows and settles it;
+                // the password dialog would only offer a buy-in.
                 let needs_password = self.public_listing
+                    && seat_reconcile::unresolved(&room_id).is_none()
                     && table.is_some_and(|table| {
                         table.room.is_private && table.seat_of(&my_id).is_none() && !table.is_full()
                     });
@@ -664,20 +696,27 @@ impl Component for LobbyPage {
                 self.leaving = Some(table_id.clone());
                 let link = ctx.link().clone();
                 wasm_bindgen_futures::spawn_local(async move {
-                    let result = table_service::leave_table(&table_id).await.map_err(error_text);
-                    link.send_message(LobbyMsg::LeftTable(table_id, result));
+                    // Sends the leave once; a lost answer is confirmed by reading.
+                    let end = seat_reconcile::leave(&table_id).await;
+                    link.send_message(LobbyMsg::LeftTable(table_id, end));
                 });
                 true
             }
             LobbyMsg::LeftTable(table_id, result) => {
                 self.leaving = None;
                 let name = self.table_name(&table_id);
+                self.unresolved = seat_reconcile::all_unresolved();
                 match result {
-                    Ok(()) => {
-                        self.notify(NoticeKind::Success, &format!("You left your seat at {}.", name));
+                    LeaveEnd::Left { returned } => {
+                        // Said only once the server's answer or its records confirm it.
+                        self.notify(NoticeKind::Success, &match returned {
+                            Some(chips) => format!("You left your seat at {}. {} chips are back in your wallet.", name, lobby_data::format_chips(chips)),
+                            None => format!("You left your seat at {}. Your chips are back in your wallet.", name),
+                        });
                         self.refresh_user(ctx, false);
                     }
-                    Err(error) => {
+                    LeaveEnd::Refused(error) => {
+                        let error = error_text(error);
                         self.notify(NoticeKind::Error, &format!("Could not leave {}: {}", name, error));
                         // Chips may be stuck at the table; staff can release them.
                         if !lobby_data::note_rate_limit(&error) {
@@ -686,8 +725,51 @@ impl Component for LobbyPage {
                             }
                         }
                     }
+                    LeaveEnd::StillSeated { stack } => {
+                        self.notify(NoticeKind::Error, &format!(
+                            "The request to leave {} did not reach the server: you still have your seat there with {} chips. Nothing was sent again. Press Leave seat to try once more.",
+                            name, lobby_data::format_chips(stack)));
+                    }
+                    LeaveEnd::Unresolved { facts, why } => {
+                        self.notify(NoticeKind::Error, &format!(
+                            "Leaving {} is not confirmed yet, so do not count on the chips being back. {} {} Nothing was sent again.",
+                            name, why, facts.text()));
+                        if let Some(notice) = self.notice.as_mut() {
+                            notice.support = true;
+                        }
+                    }
                 }
                 self.fetch_lobby(ctx);
+                true
+            }
+            LobbyMsg::SeatRecord => {
+                self.unresolved = seat_reconcile::all_unresolved();
+                true
+            }
+            LobbyMsg::SeatCheck(table_id) => {
+                if self.seat_checks.contains(&table_id) {
+                    return false;
+                }
+                self.seat_checks.push(table_id.clone());
+                let link = ctx.link().clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    // One press: a first read and the few spaced re-reads. Reads only.
+                    let verdict = seat_reconcile::settle(&table_id).await;
+                    link.send_message(LobbyMsg::SeatChecked(table_id, verdict));
+                });
+                true
+            }
+            LobbyMsg::SeatChecked(table_id, verdict) => {
+                self.seat_checks.retain(|id| id != &table_id);
+                self.unresolved = seat_reconcile::all_unresolved();
+                let (settled, text) = lobby_data::verdict_words(&verdict, &self.table_name(&table_id));
+                self.notify(if settled { NoticeKind::Success } else { NoticeKind::Error }, &text);
+                if settled {
+                    self.refresh_user(ctx, false);
+                    self.fetch_lobby(ctx);
+                } else if let Some(notice) = self.notice.as_mut() {
+                    notice.support = true;
+                }
                 true
             }
             LobbyMsg::RemoveTable(table_id) => {
@@ -1147,6 +1229,7 @@ impl Component for LobbyPage {
                     my_id={my_id.clone()}
                     bankroll={spendable(user)}
                     leaving={self.leaving.as_deref() == Some(table.room.id.as_str())}
+                    unresolved={self.unresolved.iter().find(|pending| pending.table_id == table.room.id).map(lobby_data::unresolved_words)}
                     on_join={link.callback(LobbyMsg::JoinRoom)}
                     on_leave={link.callback(LobbyMsg::LeaveTable)}
                     on_remove={link.callback(LobbyMsg::RemoveTable)}
@@ -1292,6 +1375,8 @@ impl Component for LobbyPage {
                                 }
                             </form>
                         </section>
+
+                        { self.view_unresolved(ctx) }
 
                         <MatchPanel
                             bankroll={spendable(user)}
@@ -1572,6 +1657,44 @@ impl Component for LobbyPage {
 }
 
 impl LobbyPage {
+    /// Joins and leaves without a definite result: what is known, one more
+    /// read on request, the table and support. Never a buy-in.
+    fn view_unresolved(&self, ctx: &Context<Self>) -> Html {
+        if self.unresolved.is_empty() {
+            return html! {};
+        }
+        let link = ctx.link();
+        html! {
+            <section class="lobby-panel lobby-unresolved" aria-labelledby="lobby-unresolved-title" role="status">
+                <h3 id="lobby-unresolved-title">{"Waiting for confirmation"}</h3>
+                <ul class="lobby-unresolved-list">
+                    { for self.unresolved.iter().map(|pending| {
+                        let checking = self.seat_checks.contains(&pending.table_id);
+                        let table_id = pending.table_id.clone();
+                        html! {
+                            <li class="lobby-unresolved-row" key={pending.table_id.clone()} data-kind={ if pending.kind == seat_reconcile::Kind::Join { "join" } else { "leave" } }>
+                                <p>
+                                    <strong>{self.table_name(&pending.table_id)}</strong>{": "}
+                                    {lobby_data::unresolved_words(pending)}
+                                </p>
+                                <p class="lobby-unresolved-actions">
+                                    <button type="button" class="lobby-btn secondary small seat-check-btn" disabled={checking}
+                                        title="Reads your seat and wallet again. It does not buy in."
+                                        onclick={link.callback(move |_: MouseEvent| LobbyMsg::SeatCheck(table_id.clone()))}>
+                                        { if checking { "Checking…" } else { "Check again" } }
+                                    </button>
+                                    <Link<AppRoute> to={AppRoute::Game { room_id: pending.table_id.clone() }} classes="lobby-btn ghost small seat-open-table">{"Open the table"}</Link<AppRoute>>
+                                    <Link<AppRoute> to={AppRoute::Support} classes="lobby-btn ghost small">{"Contact support"}</Link<AppRoute>>
+                                    <span class="lobby-hint">{format!("Request {}", pending.attempt_id)}</span>
+                                </p>
+                            </li>
+                        }
+                    }) }
+                </ul>
+            </section>
+        }
+    }
+
     fn notify(&mut self, kind: NoticeKind, text: &str) {
         self.notice = Some(Notice {
             kind,

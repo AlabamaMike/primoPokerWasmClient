@@ -18,6 +18,7 @@ pub mod hand_rank;
 mod community;
 mod launch;
 mod progress;
+mod reconcile;
 pub(crate) mod receipts;
 pub mod replay;
 mod tournament;
@@ -38,7 +39,7 @@ use crate::services::protocol::{
 use crate::services::websocket_service::{self, TableSocket};
 use crate::services::tournament_service::{Tournament, TournamentStatus};
 use crate::services::{
-    api, auth_service, matchmaking_service, notification_service, progression_service, status_service, table_service,
+    api, auth_service, matchmaking_service, seat_reconcile, notification_service, progression_service, status_service, table_service,
     tournament_service,
 };
 use crate::types::{AppRoute, PokerError, User};
@@ -366,6 +367,16 @@ pub struct GamePage {
     seat_hold: bool,
     /// The live seat as last read while seated without a connection.
     seat_now: Option<matchmaking_service::SeatRead>,
+    /// The server's record for us here is being read (see `reconcile`).
+    join_checking: bool,
+    /// A buy-in or leave without a definite result: what the reads said.
+    join_doubt: Option<(seat_reconcile::Facts, &'static str)>,
+    /// What kind of request is being settled.
+    settling: Option<seat_reconcile::Kind>,
+    /// This connection has shown a full private state made for this
+    /// player at this table. Nothing is acted on before it has.
+    verified: bool,
+    _unresolved_events: EventListener,
     /// The community game (Phase 8D) this table is; see `community`.
     community: Option<String>,
     /// Our role in its group, as last read.
@@ -621,6 +632,15 @@ pub enum GameMsg {
     SeatRead(Result<Box<matchmaking_service::SeatRead>, bool>),
     ReadSeat,
     CheckSeatAgain,
+    /// A buy-in ended (seated, refused, held back or not known).
+    JoinEnded(Box<seat_reconcile::JoinEnd>, bool),
+    /// The reads of seat, table and wallet gave their verdict.
+    SeatSettled(Box<seat_reconcile::Verdict>),
+    /// "Check again" on a result that is not known.
+    CheckJoin,
+    /// The unresolved record changed (here or in another tab).
+    UnresolvedChanged,
+    LeaveEnded(Box<seat_reconcile::LeaveEnd>),
     /// Time to read the record again for a released seat.
     MoveCheck,
     /// The player set the consent to be moved to a busier table.
@@ -865,6 +885,15 @@ impl Component for GamePage {
             seat_timer: None,
             seat_hold: false,
             seat_now: None,
+            join_checking: false,
+            join_doubt: None,
+            settling: None,
+            verified: false,
+            _unresolved_events: {
+                let link = ctx.link().clone();
+                let window = web_sys::window().expect("the page runs in a browser window");
+                EventListener::new(&window, seat_reconcile::CHANGED_EVENT, move |_| link.send_message(GameMsg::UnresolvedChanged))
+            },
             community: None,
             role: None,
             refused_as_viewer: false,
@@ -1120,6 +1149,9 @@ impl Component for GamePage {
                     // picture while they hold no seat.
                     self.watch_community(ctx);
                 }
+                // A buy-in or leave of an earlier page or another tab may
+                // have no definite result yet: read before anything else.
+                self.settle_if_unresolved(ctx);
                 true
             }
             GameMsg::Loaded(Ok(None)) => {
@@ -1165,31 +1197,38 @@ impl Component for GamePage {
                     ));
                     return true;
                 }
-                if self.seat_check {
+                if self.seat_check || self.buy_in_closed() || self.stage != Stage::BuyIn {
                     return false;
                 }
-                if let Some(hold) = launch::funding_hold() {
-                    // Nothing is sent: maintenance, the freeze, or a seat
-                    // request whose result is not known yet.
-                    self.error = Some(hold);
-                    return true;
+                match seat_reconcile::may_buy_in(&self.room) {
+                    Ok(()) => {}
+                    Err(seat_reconcile::Hold::Unresolved(_)) | Err(seat_reconcile::Hold::SeatFunded) => {
+                        // Nothing is sent: whether the seat is ours
+                        // already is read from the server first.
+                        self.error = None;
+                        self.settle_seat(ctx);
+                        return true;
+                    }
+                    Err(hold) => {
+                        // Nothing is sent: maintenance, the freeze, or a
+                        // seat request whose result is not known yet.
+                        self.error = Some(hold.text());
+                        return true;
+                    }
                 }
                 self.error = None;
                 self.stage = Stage::Joining;
-                let table_id = ctx.props().room_id.clone();
-                let link = ctx.link().clone();
-                let password = self.password.clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let result = table_service::join_table(&table_id, amount, Some(&password)).await;
-                    link.send_message(GameMsg::Joined(result.map_err(|error| join_error(error, launch::Asked::Seat))));
-                });
+                self.start_join(ctx, amount, launch::Asked::Seat);
                 true
             }
-            GameMsg::Joined(Err(error)) if error.contains("Already seated") => {
-                // The seat is ours already; carry on as after a join.
-                ctx.link().send_message(GameMsg::Joined(Ok(())));
-                false
+            GameMsg::JoinEnded(end, rebuy) => self.join_ended(ctx, *end, if rebuy { launch::Asked::Rebuy } else { launch::Asked::Seat }),
+            GameMsg::SeatSettled(verdict) => self.seat_settled(ctx, *verdict),
+            GameMsg::CheckJoin => {
+                self.check_seat_once(ctx);
+                true
             }
+            GameMsg::UnresolvedChanged => self.unresolved_changed(ctx),
+            GameMsg::LeaveEnded(end) => self.leave_ended(ctx, *end),
             GameMsg::Joined(Err(error)) if self.rest_joining => {
                 // Still watching; the form stays for another try.
                 self.rest_joining = false;
@@ -1569,11 +1608,24 @@ impl Component for GamePage {
                 // what makes our seat disappear on their screens.
                 let table_id = ctx.props().room_id.clone();
                 let link = ctx.link().clone();
-                wasm_bindgen_futures::spawn_local(async move {
-                    // Not being seated any more is fine; leave either way.
-                    let _ = table_service::leave_table(&table_id).await;
+                if self.stage != Stage::Live || self.sat_out.is_some() {
+                    // No seat of ours here: there is nothing to leave.
                     link.send_message(GameMsg::Left);
-                });
+                } else if self.is_tournament() {
+                    // (A tournament seat cannot be cashed out; the server
+                    // says so, and the page goes either way.)
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let _ = table_service::post_leave(&table_id).await;
+                        link.send_message(GameMsg::Left);
+                    });
+                } else {
+                    // Sent once. A lost or "not at table" answer is
+                    // confirmed by reading the seat and the wallet.
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let end = seat_reconcile::leave(&table_id).await;
+                        link.send_message(GameMsg::LeaveEnded(Box::new(end)));
+                    });
+                }
                 true
             }
             GameMsg::Left => {
@@ -1612,8 +1664,12 @@ impl Component for GamePage {
             }
             GameMsg::Rebuy => {
                 let Some(amount) = self.rebuy_amount() else { return false };
-                if self.stand.is_some() || self.rest_joining {
+                if self.stand.is_some() || self.rest_joining || self.buy_in_closed() {
                     return false;
+                }
+                if seat_reconcile::unresolved(&self.room).is_some() {
+                    self.settle_seat(ctx);
+                    return true;
                 }
                 if let Some(hold) = launch::funding_hold().or_else(|| self.move_hold()) {
                     self.action_error = Some(hold);
@@ -1790,6 +1846,7 @@ impl GamePage {
     fn can_act(&self) -> bool {
         self.is_my_turn()
             && self.connected
+            && self.verified
             && !self.action_pending
             && !self.leaving
             && self.me().map_or(false, PlayerDto::is_active)
@@ -1920,13 +1977,7 @@ impl GamePage {
     fn rest_join(&mut self, ctx: &Context<Self>, amount: i64) {
         self.rest_joining = true;
         self.action_error = None;
-        let table_id = ctx.props().room_id.clone();
-        let link = ctx.link().clone();
-        let password = self.password.clone();
-        wasm_bindgen_futures::spawn_local(async move {
-            let result = table_service::join_table(&table_id, amount, Some(&password)).await;
-            link.send_message(GameMsg::Joined(result.map_err(|error| join_error(error, launch::Asked::Rebuy))));
-        });
+        self.start_join(ctx, amount, launch::Asked::Rebuy);
     }
 
     /// The buy-in to offer someone who stood up with `chips`.
@@ -1966,10 +2017,16 @@ impl GamePage {
         let link = ctx.link().clone();
         let password = self.password.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let _ = table_service::leave_table(&table_id).await;
+            // The buy-in follows only a leave the server confirmed.
+            let left = seat_reconcile::leave(&table_id).await;
             drop(socket);
-            let result = table_service::join_table(&table_id, amount, Some(&password)).await;
-            link.send_message(GameMsg::Joined(result.map_err(|error| join_error(error, launch::Asked::Rebuy))));
+            let end = match left {
+                seat_reconcile::LeaveEnd::Left { .. } => seat_reconcile::join(&table_id, amount, Some(&password)).await,
+                seat_reconcile::LeaveEnd::Refused(error) => seat_reconcile::JoinEnd::Refused(error),
+                seat_reconcile::LeaveEnd::StillSeated { stack } => seat_reconcile::JoinEnd::Seated { stack: Some(stack), by_answer: true },
+                seat_reconcile::LeaveEnd::Unresolved { facts, why } => seat_reconcile::JoinEnd::Unresolved { facts, why },
+            };
+            link.send_message(GameMsg::JoinEnded(Box::new(end), true));
         });
     }
 
@@ -2177,6 +2234,7 @@ impl GamePage {
             return;
         }
         self.refusal = None;
+        self.verified = false;
         self.synced_at = None;
         self.state_version = None;
         self.synced_version = None;
@@ -2292,10 +2350,20 @@ impl GamePage {
             socket.send("stand_up", json!({ "playerId": self.my_id() }));
             self.stand = Some(Stand::Leaving(reason));
             self.action_error = None;
+            if self.modern && !self.is_tournament() {
+                // Standing up cashes the stack out: until the table
+                // answers, no buy-in can start here.
+                seat_reconcile::begin(&self.room, seat_reconcile::Kind::Leave, 0);
+            }
         }
     }
 
     fn send_join(&mut self, chips: i64, seat: Option<i64>) {
+        if self.modern {
+            // A wallet-funded server: a seat is only ever bought by the
+            // player's own press, through `seat_reconcile::join`.
+            return;
+        }
         if let (Some(socket), Some(user)) = (&self.socket, &self.user) {
             socket.send(
                 "join_table",
@@ -2308,6 +2376,7 @@ impl GamePage {
             );
             self.stand = Some(Stand::Joining { chips, seat });
             self.action_error = None;
+            seat_reconcile::begin(&self.room, seat_reconcile::Kind::Join, chips);
         }
     }
 
@@ -2328,7 +2397,9 @@ impl GamePage {
         let socket = self.socket.take();
         let table_id = table_id.to_string();
         wasm_bindgen_futures::spawn_local(async move {
-            let _ = table_service::leave_table(&table_id).await;
+            // Sent once; if the page is gone before the answer, the next
+            // page reads the server's record before any buy-in here.
+            let _ = seat_reconcile::leave(&table_id).await;
             drop(socket);
         });
     }
@@ -2418,6 +2489,23 @@ impl GamePage {
             TableEvent::Version(version) => {
                 self.state_version = Some(version);
                 return false;
+            }
+            TableEvent::SyncProof(proof) => {
+                // A full private state on this connection: is it ours?
+                // (A tournament's tables answer under the event's own ids.)
+                let table = if self.is_tournament() { proof.table_id.clone().unwrap_or_default() } else { self.room.clone() };
+                if proof.matches(&table, &self.my_id()) {
+                    self.verified = true;
+                    return false;
+                }
+                // Another player's or table's state: act on nothing.
+                self.verified = false;
+                self.socket = None;
+                self.connected = false;
+                self.retry = None;
+                self.halted = true;
+                self.error = Some("The table answered with a state that is not yours (another player or table). Nothing can be played from this page: reload it, and sign in again if it happens once more.".to_string());
+                return true;
             }
             TableEvent::SyncUnchanged => {
                 self.synced_at = Some(now());
@@ -2558,6 +2646,8 @@ impl GamePage {
             TableEvent::StoodUp { chip_count, seat_index, cashed_out } => {
                 let seat = seat_index.or_else(|| self.my_seat());
                 let away = SatOut { chips: chip_count, seat, why: Away::SatOut { cashed_out } };
+                // The table's own answer: the stand-up is definite.
+                seat_reconcile::answered(&self.room);
                 match self.stand.take() {
                     Some(Stand::Leaving(StandReason::Redeal)) => self.send_join(chip_count, seat_index),
                     Some(Stand::Leaving(StandReason::Rebuy(amount))) => {
@@ -2587,7 +2677,9 @@ impl GamePage {
                 if self.sat_out.take().is_some() {
                     self.system("You sat back down");
                 }
-                self.stand = None;
+                if self.stand.take().is_some() {
+                    seat_reconcile::answered(&self.room);
+                }
             }
             TableEvent::RosterChanged => {
                 self.resync_wanted = true;
@@ -2711,6 +2803,10 @@ impl GamePage {
             TableEvent::Error(error) => {
                 self.action_pending = false;
                 self.action_sent_at = None;
+                if self.stand.is_some() {
+                    // A refusal is a definite answer too.
+                    seat_reconcile::answered(&self.room);
+                }
                 match self.stand.take() {
                     // A hand started before our stand-up arrived: all is well.
                     Some(Stand::Leaving(StandReason::Redeal)) => return true,
@@ -2741,7 +2837,9 @@ impl GamePage {
                 let opened = std::mem::take(&mut self.opened);
                 self.connected = false;
                 self.socket = None;
+                self.verified = false;
                 self.drop_pending_action();
+                self.request_cut_off();
                 self.stand = None;
                 self.resume_probe_at = None;
                 if self.leaving {

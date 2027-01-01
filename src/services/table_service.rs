@@ -120,35 +120,17 @@ pub async fn create_room(config: &RoomConfig) -> Result<GameRoom, PokerError> {
     })
 }
 
-/// Take a seat. Being seated already counts as success.
-pub async fn join_table(table_id: &str, buy_in: i64, password: Option<&str>) -> Result<(), PokerError> {
-    let body = match password.filter(|p| !p.is_empty()) {
-        Some(password) => json!({ "buyIn": buy_in, "password": password }),
-        None => json!({ "buyIn": buy_in }),
-    };
-    let result: Result<Value, PokerError> = api::post(
-        &format!("/api/tables/{}/join", table_id),
-        &body,
-        Auth::Bearer,
-    )
-    .await;
-    match result {
-        Ok(_) => {}
-        Err(PokerError::GameError(message)) if message.contains("already at table") => {}
-        Err(error) => return Err(error),
-    }
-    remember_table(table_id);
-    Ok(())
-}
-
-pub async fn leave_table(table_id: &str) -> Result<(), PokerError> {
-    let _: Value = api::post(
+/// The raw leave request, sent once. Its answer alone does not prove the
+/// chips are back: use `seat_reconcile::leave`, which confirms a lost or
+/// "not at table" answer by reading the seat and the wallet. (The buy-in
+/// lives there too: `seat_reconcile::join`.)
+pub async fn post_leave(table_id: &str) -> Result<Value, PokerError> {
+    api::post(
         &format!("/api/tables/{}/leave", table_id),
         &json!({}),
         Auth::Bearer,
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// True when the backend answers. The table list is used rather than
