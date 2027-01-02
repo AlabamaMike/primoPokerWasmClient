@@ -829,22 +829,34 @@ pub fn betting_name(betting: &str) -> &'static str {
 }
 
 /// Sit down at a table from the lobby, sending the table password. Used for
-/// private tables, whose password the game page does not ask for. Being
-/// seated already counts as success.
-pub async fn join_with_password(table_id: &str, buy_in: i64, password: &str) -> Result<(), String> {
-    let result: Result<Value, PokerError> = api::post(
-        &format!("/api/tables/{}/join", table_id),
-        &json!({ "buyIn": buy_in, "password": password }),
-        Auth::Bearer,
-    )
-    .await;
-    match result {
-        Ok(_) => {}
-        Err(PokerError::GameError(message)) if message.contains("already at table") => {}
-        Err(error) => return Err(error_text(error)),
+/// private tables, whose password the game page does not ask for.
+///
+/// One call is one press of the button and sends at most ONE join, through
+/// `seat_reconcile::join` (the only place that posts a cash join). An
+/// answer that is not definite is settled there by reading the seat, the
+/// table and the wallet; nothing is sent again and no result is guessed
+/// from a message's wording.
+pub async fn join_with_password(table_id: &str, buy_in: i64, password: &str) -> crate::services::seat_reconcile::JoinEnd {
+    crate::services::seat_reconcile::join(table_id, buy_in, Some(password)).await
+}
+
+/// What the lobby says about a join or leave that has no definite result.
+pub fn unresolved_words(pending: &crate::services::seat_reconcile::Pending) -> String {
+    use crate::services::seat_reconcile::Kind;
+    match pending.kind {
+        Kind::Join => format!("Your buy-in of {} chips here has no confirmed result yet. No new buy-in can be started until the server's record is clear.", format_chips(pending.amount)),
+        Kind::Leave => "Leaving this table has not been confirmed yet. Do not count on the chips being back until it is.".to_string(),
     }
-    table_service::remember_table(table_id);
-    Ok(())
+}
+
+/// A reconciliation result in the player's words: `(settled, text)`.
+pub fn verdict_words(verdict: &crate::services::seat_reconcile::Verdict, table: &str) -> (bool, String) {
+    use crate::services::seat_reconcile::Verdict;
+    match verdict {
+        Verdict::Seated { stack, .. } => (true, format!("You have a seat at {} with {} chips. Open the table; no new buy-in is needed.", table, format_chips(*stack))),
+        Verdict::NotSeated => (true, format!("You have no seat at {} and no chips are held for one. Nothing is owed either way.", table)),
+        Verdict::Unresolved { facts, why } => (false, format!("Still not confirmed for {}. {} {} No buy-in was sent again.", table, why, facts.text())),
+    }
 }
 
 /// The message inside a backend error, without the error-kind prefix.

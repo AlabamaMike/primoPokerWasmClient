@@ -631,6 +631,47 @@ const IGNORED_TYPES: &[&str] = &[
     "state_sync_response",
 ];
 
+/// What a full private state reply says about whose it is. After a
+/// reconnect nothing may be acted on before this matches the player, the
+/// table and the seat the page believes it has.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SyncProof {
+    /// `tableState.tableId`.
+    pub table_id: Option<String>,
+    /// `playerData.id`: the seated player this private state was made for.
+    pub player_id: Option<String>,
+    /// `isPlayer`: the server counts us as seated.
+    pub is_player: Option<bool>,
+}
+
+impl SyncProof {
+    /// True unless the reply names another table or another player.
+    /// (A member the server left out proves nothing either way.)
+    pub fn matches(&self, table_id: &str, player_id: &str) -> bool {
+        self.table_id.as_deref().map_or(true, |id| id == table_id)
+            && self.player_id.as_deref().map_or(true, |id| id == player_id)
+    }
+}
+
+/// The proof carried by a full `state_sync_response` frame (`None` for
+/// every other frame, and for the "unchanged" reply, which carries none).
+pub fn sync_proof(text: &str) -> Option<SyncProof> {
+    if !text.contains("state_sync_response") {
+        return None;
+    }
+    let frame: Value = serde_json::from_str(text).ok()?;
+    if frame.get("type").and_then(Value::as_str) != Some("state_sync_response") {
+        return None;
+    }
+    let payload = frame.get("payload")?;
+    let table = payload.get("tableState")?;
+    Some(SyncProof {
+        table_id: table.get("tableId").and_then(Value::as_str).map(str::to_string),
+        player_id: payload.pointer("/playerData/id").and_then(Value::as_str).map(str::to_string),
+        is_player: payload.get("isPlayer").and_then(Value::as_bool),
+    })
+}
+
 /// Why the table closed (or refused) the socket, from the close code and
 /// reason alone. The table says more in the frame before some of these
 /// (`account_restricted`, `club_access_revoked`, `error` with a code), and
@@ -814,6 +855,9 @@ pub enum TableEvent {
     /// Reply to a compact `request_state_sync` naming the revision we hold:
     /// nothing changed since the last full reply on this socket.
     SyncUnchanged,
+    /// Whose state a full `state_sync_response` is: handed on just before
+    /// its `Synced` (see `sync_proof`).
+    SyncProof(SyncProof),
     /// Our action named an older revision or hand than the table's
     /// (`error` with code `RESYNC_REQUIRED`); it was not applied.
     ResyncRequired,
@@ -1377,4 +1421,21 @@ mod tests {
     fn pong_is_a_heartbeat_answer() {
         assert_eq!(TableEvent::parse_frame("pong"), (None, Some(TableEvent::HeartbeatAck)));
     }
+    #[test]
+    fn a_full_private_state_says_whose_it_is() {
+        let frame = r#"{"type":"state_sync_response","payload":{"tableState":{"tableId":"t1","players":[]},"isPlayer":true,"playerData":{"id":"p1"},"currentVersion":7,"syncResult":{"type":"full"}}}"#;
+        let proof = sync_proof(frame).expect("a full reply carries the proof");
+        assert_eq!(proof, SyncProof { table_id: Some("t1".into()), player_id: Some("p1".into()), is_player: Some(true) });
+        assert!(proof.matches("t1", "p1"));
+        assert!(!proof.matches("t2", "p1"));
+        assert!(!proof.matches("t1", "p2"));
+        // A watcher's reply has no `playerData`: nothing contradicts.
+        let watcher = sync_proof(r#"{"type":"state_sync_response","payload":{"tableState":{"tableId":"t1"},"isPlayer":false}}"#).unwrap();
+        assert_eq!(watcher.is_player, Some(false));
+        assert!(watcher.matches("t1", "p1"));
+        // The "unchanged" reply and other frames carry none.
+        assert_eq!(sync_proof(r#"{"type":"state_sync_response","payload":{"currentVersion":7,"syncResult":{"type":"unchanged"}}}"#), None);
+        assert_eq!(sync_proof(r#"{"type":"chat_message","payload":{"message":"state_sync_response"}}"#), None);
+    }
+
 }

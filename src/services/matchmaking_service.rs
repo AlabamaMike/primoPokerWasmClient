@@ -1170,6 +1170,27 @@ pub async fn cancel(ticket_id: &str) -> Result<Status, MatchError> {
 /// Start a Quick Seat action for the amount the player has just confirmed.
 /// Refused while an earlier funding attempt is unresolved: resolve that one
 /// (`refresh()`, or `quick_seat` with the SAME attempt) instead.
+/// Said when a cash join made outside matchmaking has no definite result.
+pub const JOIN_UNRESOLVED_TEXT: &str = "A buy-in at a table has no confirmed result yet. Until the server's record of it is clear, Quick Seat and accepting a seat are off, so that you are never charged twice. Nothing was sent.";
+
+/// A buy-in made through the ordinary table join (not matchmaking) that
+/// has no definite result and stands in the way of a matchmaking buy-in:
+/// for Accept the held seat's table (`Some`), for Quick Seat any table
+/// (`None`: the server picks the table, so it could be that one).
+/// Returns that table's id. The page must not send Quick Seat or Accept
+/// while this is `Some`; `quick_seat` and `accept` refuse as well.
+pub fn join_in_the_way(table_id: Option<&str>) -> Option<String> {
+    use crate::services::seat_reconcile::{self, Kind};
+    match table_id {
+        Some(table_id) => seat_reconcile::unresolved(table_id).map(|pending| pending.table_id),
+        None => seat_reconcile::all_unresolved().into_iter().find(|pending| pending.kind == Kind::Join).map(|pending| pending.table_id),
+    }
+}
+
+fn join_refusal() -> MatchError {
+    MatchError { kind: MatchErrorKind::Conflict, message: JOIN_UNRESOLVED_TEXT.to_string() }
+}
+
 pub fn begin_quick_seat(terms: &Terms) -> Result<Attempt, Blocked> {
     check_owner();
     let kept = ATTEMPT.with(|attempt| attempt.borrow().clone());
@@ -1217,6 +1238,14 @@ async fn fund(path: &str, body: &Value, auto_consolidate: Option<bool>) -> Resul
 /// table through the normal flow, without a buy-in.
 pub async fn quick_seat(attempt: &Attempt) -> Result<Receipt, MatchError> {
     check_owner();
+    // A FIRST send never goes out beside an unresolved ordinary join (the
+    // server could seat us at that very table). A re-send of an attempt
+    // that is itself unresolved is the same request with the same key.
+    if !attempt.uncertain && join_in_the_way(None).is_some() {
+        keep_attempt(None);
+        announce();
+        return Err(join_refusal());
+    }
     // Whatever happens to this send, a reload must find the attempt unresolved.
     keep_attempt(Some(Attempt { uncertain: true, ..attempt.clone() }));
     let consent = attempt.body.get("preferences").and_then(|p| p.get("autoConsolidate")).and_then(Value::as_bool);
@@ -1248,6 +1277,9 @@ pub async fn quick_seat(attempt: &Attempt) -> Result<Receipt, MatchError> {
 /// retry of the same ticket can never fund twice.
 pub async fn accept(ticket: &Ticket) -> Result<Receipt, MatchError> {
     check_owner();
+    if join_in_the_way(ticket.table_id.as_deref()).is_some() {
+        return Err(join_refusal());
+    }
     let body = json!({ "ticketId": ticket.ticket_id });
     let result = fund(&format!("{}/accept", BASE), &body, Some(ticket.preferences.auto_consolidate)).await;
     if let Err(error) = &result {

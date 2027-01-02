@@ -14,6 +14,7 @@ pub mod history_service;
 pub mod notification_service;
 pub mod progression_service;
 pub mod replay_service;
+pub mod seat_reconcile;
 pub mod statistics_service;
 pub mod status_service;
 pub mod protocol;
