@@ -26,6 +26,44 @@ pub(crate) const LEAVE_UNCONFIRMED_TEXT: &str = "Leaving is not confirmed yet. T
 pub(crate) const CHECKING_TEXT: &str = "Checking with the server whether your last request went through: your seat, the table and your wallet are being read. No buy-in can be started meanwhile, and nothing is sent again.";
 pub(crate) const CUT_OFF_TEXT: &str = "The connection closed before the table answered your last request. It is not sent again; the server's record is being read.";
 
+/// A reply asked for in room generation `asked` while the page shows
+/// generation `now` belongs to a room the page has left.
+pub(super) fn stale(asked: u32, now: u32) -> bool {
+    asked != now
+}
+
+/// May a `player_action` leave this page? Only over an open connection
+/// whose private state has proved whose seat it speaks for.
+pub(super) fn may_send_action(has_socket: bool, connected: bool, verified: bool) -> bool {
+    has_socket && connected && verified
+}
+
+/// What the player is told when the leave of a rebuy-by-leaving did not
+/// end in "left", and the doubt to show if it is not confirmed. Always the
+/// result of the LEAVE: never a buy-in, never "sat down again".
+pub(super) fn rebuy_leave_words(end: LeaveEnd) -> (String, Option<(seat_reconcile::Facts, &'static str)>) {
+    match end {
+        // (Not sent here: `workaround_rebuy_by_leaving` joins after "left".)
+        LeaveEnd::Left { .. } => (LEFT_CONFIRMED_TEXT.to_string(), None),
+        LeaveEnd::Refused(error) => (format!("You are still seated and no buy-in was made: the leave was refused ({}).", super::error_text(error)), None),
+        LeaveEnd::StillSeated { .. } => (format!("{} No buy-in was made.", STILL_SEATED_TEXT), None),
+        LeaveEnd::Unresolved { facts, why } => (format!("{} No buy-in was made.", LEAVE_UNCONFIRMED_TEXT), Some((facts, why))),
+    }
+}
+
+/// A full state reply left the seat unproven although the table shows us
+/// seated: worth asking again.
+pub(super) fn proof_missing(verified: bool, shown_seated: bool) -> bool {
+    !verified && shown_seated
+}
+
+/// How many unproven full replies are answered with another request.
+pub(super) const MAX_UNPROVEN: u8 = 3;
+pub(crate) const UNPROVEN_TEXT: &str = "This connection has not confirmed that the seat is yours, so the action buttons stay off. Reload the page if they do not come back.";
+
+pub(crate) const UNTIED_ERROR_TEXT: &str = "The table answered with an error that does not say which request it is for, so it is not taken as the answer to your stand-up. The stand-up is not sent again; the server's record is being read.";
+pub(crate) const NO_SECOND_CASH_OUT_TEXT: &str = "An earlier request for this table has no confirmed result yet, so no new one was sent. The server's record was read instead.";
+
 impl GamePage {
     /// A request of this page is on its way: its own answer decides.
     fn own_request_in_flight(&self) -> bool {
@@ -47,9 +85,10 @@ impl GamePage {
         self.settling = seat_reconcile::unresolved(&self.room).map(|pending| pending.kind);
         let table_id = self.room.clone();
         let link = ctx.link().clone();
+        let epoch = self.epoch;
         wasm_bindgen_futures::spawn_local(async move {
             let verdict = seat_reconcile::settle(&table_id).await;
-            link.send_message(GameMsg::SeatSettled(Box::new(verdict)));
+            link.send_message(GameMsg::SeatSettled(Box::new(verdict), epoch));
         });
     }
 
@@ -61,9 +100,10 @@ impl GamePage {
         self.settling = seat_reconcile::unresolved(&self.room).map(|pending| pending.kind).or(self.settling);
         let table_id = self.room.clone();
         let link = ctx.link().clone();
+        let epoch = self.epoch;
         wasm_bindgen_futures::spawn_local(async move {
-            let verdict = seat_reconcile::reconcile(&table_id).await;
-            link.send_message(GameMsg::SeatSettled(Box::new(verdict)));
+            let verdict = seat_reconcile::check(&table_id).await;
+            link.send_message(GameMsg::SeatSettled(Box::new(verdict), epoch));
         });
     }
 
@@ -72,9 +112,10 @@ impl GamePage {
         let table_id = self.room.clone();
         let link = ctx.link().clone();
         let password = self.password.clone();
+        let epoch = self.epoch;
         wasm_bindgen_futures::spawn_local(async move {
             let end = seat_reconcile::join(&table_id, amount, Some(&password)).await;
-            link.send_message(GameMsg::JoinEnded(Box::new(end), asked == launch::Asked::Rebuy));
+            link.send_message(GameMsg::JoinEnded(Box::new(end), asked == launch::Asked::Rebuy, epoch));
         });
     }
 
@@ -191,14 +232,49 @@ impl GamePage {
         }
     }
 
-    /// The table socket closed with a stand-up or a socket buy-in still
-    /// unanswered: it is never sent again; the record is read after the
-    /// table has been looked up.
+    /// The request in `stand` will get no answer of its own (the socket
+    /// is gone, or an answer came that cannot be tied to it): it is never
+    /// sent again; its claim stays, marked unanswered, and the server's
+    /// record is read (`unresolved_changed`, `settle_if_unresolved`).
     pub(super) fn request_cut_off(&mut self) {
-        if self.stand.is_some() && seat_reconcile::unresolved(&self.room).is_some() {
-            seat_reconcile::unanswered(&self.room);
-            self.system(CUT_OFF_TEXT);
+        self.request_unanswered(CUT_OFF_TEXT);
+    }
+
+    pub(super) fn request_unanswered(&mut self, text: &str) {
+        if let Some(attempt) = self.stand_attempt.take() {
+            seat_reconcile::unanswered(&self.room, &attempt);
+            self.system(text);
         }
+    }
+
+    /// Every path that gives up the connection, or the wait for the
+    /// table's answer, ends the pending stand-up through here.
+    pub(super) fn clear_stand(&mut self) {
+        self.request_cut_off();
+        self.stand = None;
+    }
+
+    /// The leave of a rebuy-by-leaving did not end in "left": the page is
+    /// back at the table as it is, and the result is the leave's own.
+    pub(super) fn rebuy_leave_ended(&mut self, ctx: &Context<Self>, end: LeaveEnd) -> bool {
+        self.rest_rebuy = false;
+        if self.stage == Stage::Joining {
+            self.stage = Stage::Live;
+        }
+        let (text, doubt) = rebuy_leave_words(end);
+        if doubt.is_some() {
+            self.settling = Some(Kind::Leave);
+            self.join_doubt = doubt;
+        }
+        self.action_error = Some(text.clone());
+        self.action_error_at = super::now();
+        self.announce = text.clone();
+        self.system(text);
+        // The connection was given up for the leave: open a fresh one.
+        self.socket = None;
+        self.connected = false;
+        self.load_table(ctx);
+        true
     }
 
     pub(super) fn leave_ended(&mut self, ctx: &Context<Self>, end: LeaveEnd) -> bool {
@@ -207,7 +283,7 @@ impl GamePage {
                 ctx.link().send_message(GameMsg::Left);
                 return false;
             }
-            LeaveEnd::Refused(error) => format!("You are still seated: the server refused the leave ({}).", super::error_text(error)),
+            LeaveEnd::Refused(error) => format!("You are still seated: the leave was refused ({}).", super::error_text(error)),
             LeaveEnd::StillSeated { .. } => STILL_SEATED_TEXT.to_string(),
             LeaveEnd::Unresolved { facts, why } => {
                 self.settling = Some(Kind::Leave);
@@ -271,6 +347,7 @@ mod tests {
             LEAVE_UNCONFIRMED_TEXT.to_string(),
             CHECKING_TEXT.to_string(),
             CUT_OFF_TEXT.to_string(),
+            UNTIED_ERROR_TEXT.to_string(),
             seat_reconcile::NOT_TAKEN_TEXT.to_string(),
         ] {
             assert!(!text.contains('$'), "{}", text);
@@ -279,5 +356,48 @@ mod tests {
         assert!(went_through_text(285, Some(300)).contains("(you asked for 300)"));
         assert!(STILL_SEATED_TEXT.contains("Nothing was sent again"));
         assert!(CUT_OFF_TEXT.contains("not sent again"));
+        assert!(!NO_SECOND_CASH_OUT_TEXT.contains('$'));
+    }
+
+    #[test]
+    fn no_action_leaves_an_unverified_connection() {
+        assert!(may_send_action(true, true, true));
+        // Reconnected, but the private state has not proved whose seat this is yet.
+        assert!(!may_send_action(true, true, false));
+        assert!(!may_send_action(true, false, true));
+        assert!(!may_send_action(false, true, true));
+    }
+
+    #[test]
+    fn a_leave_that_did_not_leave_is_never_told_as_a_buy_in() {
+        use crate::services::seat_reconcile::{Facts, Moved, Tri};
+        let facts = Facts { seat: Tri::Unknown, listed: None, wallet: None, moved: Moved::Unknown, retry_after: None };
+        let still = rebuy_leave_words(LeaveEnd::StillSeated { stack: 0 });
+        assert!(still.0.starts_with("You are still seated") && still.0.ends_with("No buy-in was made.") && still.1.is_none());
+        let refused = rebuy_leave_words(LeaveEnd::Refused(crate::types::PokerError::GameError("Cannot leave now".into())));
+        assert!(refused.0.contains("no buy-in was made") && refused.1.is_none());
+        let open = rebuy_leave_words(LeaveEnd::Unresolved { facts: facts.clone(), why: seat_reconcile::WHY_TABLE_UNKNOWN });
+        // An unconfirmed LEAVE stays an unconfirmed leave (with its doubt), not an unresolved buy-in.
+        assert!(open.0.starts_with("Leaving is not confirmed yet") && open.1 == Some((facts, seat_reconcile::WHY_TABLE_UNKNOWN)));
+        for text in [still.0, refused.0, open.0] {
+            assert!(!text.contains("rebought") && !text.contains("sat down") && !text.contains('$'), "{}", text);
+        }
+    }
+
+    #[test]
+    fn an_unproven_seat_is_asked_about_again_only_while_shown_seated() {
+        assert!(proof_missing(false, true));
+        assert!(!proof_missing(true, true));
+        // A watcher has no seat to prove.
+        assert!(!proof_missing(false, false));
+        assert!(!UNPROVEN_TEXT.contains('$'));
+    }
+
+    #[test]
+    fn a_reply_for_a_room_the_page_has_left_is_dropped() {
+        assert!(!stale(3, 3));
+        assert!(stale(2, 3));
+        // The same table opened again later is a new generation too.
+        assert!(stale(3, 5));
     }
 }

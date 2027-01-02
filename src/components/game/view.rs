@@ -761,6 +761,8 @@ impl GamePage {
             if self.is_tournament() {
                 { self.view_tournament_bar(ctx) }
             }
+            // Once for the whole table view: seated, watching or rebuying.
+            { self.view_join_doubt(ctx) }
             <div class="pp-body">
                 <section class="pp-table-wrap" aria-label="Poker table">
                     <div class={classes!("pp-stage", format!("seats-{}", seat_count))}>
@@ -837,7 +839,6 @@ impl GamePage {
                 if let Some(hold) = &hold {
                     <p class="pp-gate" role="status" data-gate="hold">{hold}</p>
                 }
-                { self.view_join_doubt(ctx) }
                 if self.action_error.as_deref() == Some(launch::SEAT_HELD_TEXT) {
                     <Link<AppRoute> to={AppRoute::Lobby} classes="pp-btn subtle small">{"Go to the lobby's waitlist"}</Link<AppRoute>>
                 }

@@ -645,11 +645,40 @@ pub struct SyncProof {
 }
 
 impl SyncProof {
-    /// True unless the reply names another table or another player.
-    /// (A member the server left out proves nothing either way.)
-    pub fn matches(&self, table_id: &str, player_id: &str) -> bool {
-        self.table_id.as_deref().map_or(true, |id| id == table_id)
-            && self.player_id.as_deref().map_or(true, |id| id == player_id)
+    /// The reply names another table or another player: none of its
+    /// frame may be applied.
+    pub fn foreign(&self, table_id: &str, player_id: &str) -> bool {
+        self.table_id.as_deref().is_some_and(|id| id != table_id)
+            || self.player_id.as_deref().is_some_and(|id| id != player_id)
+    }
+
+    /// The reply names the signed-in player AND the expected table AND
+    /// says the player is seated. A member the server left out proves
+    /// nothing: a spectator's or an incomplete reply enables no action.
+    pub fn proves(&self, table_id: &str, player_id: &str) -> bool {
+        self.table_id.as_deref() == Some(table_id)
+            && self.player_id.as_deref() == Some(player_id)
+            && self.is_player == Some(true)
+    }
+}
+
+/// What the socket does with one frame, decided before any part of it is
+/// passed on.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SyncCheck {
+    /// Not a full state reply: nothing to check.
+    NotASync,
+    /// A full state reply for another player or table: drop the frame.
+    Foreign,
+    /// A full state reply that is not someone else's, with what it proves.
+    Proof(SyncProof),
+}
+
+pub fn check_sync(text: &str, table_id: &str, player_id: &str) -> SyncCheck {
+    match sync_proof(text) {
+        None => SyncCheck::NotASync,
+        Some(proof) if proof.foreign(table_id, player_id) => SyncCheck::Foreign,
+        Some(proof) => SyncCheck::Proof(proof),
     }
 }
 
@@ -858,6 +887,9 @@ pub enum TableEvent {
     /// Whose state a full `state_sync_response` is: handed on just before
     /// its `Synced` (see `sync_proof`).
     SyncProof(SyncProof),
+    /// A full state reply that names another player or table. Nothing of
+    /// that frame was passed on (no version, no deal receipt, no state).
+    SyncRejected,
     /// Our action named an older revision or hand than the table's
     /// (`error` with code `RESYNC_REQUIRED`); it was not applied.
     ResyncRequired,
@@ -1426,13 +1458,30 @@ mod tests {
         let frame = r#"{"type":"state_sync_response","payload":{"tableState":{"tableId":"t1","players":[]},"isPlayer":true,"playerData":{"id":"p1"},"currentVersion":7,"syncResult":{"type":"full"}}}"#;
         let proof = sync_proof(frame).expect("a full reply carries the proof");
         assert_eq!(proof, SyncProof { table_id: Some("t1".into()), player_id: Some("p1".into()), is_player: Some(true) });
-        assert!(proof.matches("t1", "p1"));
-        assert!(!proof.matches("t2", "p1"));
-        assert!(!proof.matches("t1", "p2"));
-        // A watcher's reply has no `playerData`: nothing contradicts.
+        assert!(proof.proves("t1", "p1"));
+        // Another table or another player: not ours, and the frame is dropped whole.
+        for (table, player) in [("t2", "p1"), ("t1", "p2")] {
+            assert!(!proof.proves(table, player) && proof.foreign(table, player));
+            assert_eq!(check_sync(frame, table, player), SyncCheck::Foreign);
+        }
+        assert_eq!(check_sync(frame, "t1", "p1"), SyncCheck::Proof(proof.clone()));
+        // A watcher's reply has no `playerData`: it is not someone else's
+        // (the table is shown), but it proves no seat: no action.
         let watcher = sync_proof(r#"{"type":"state_sync_response","payload":{"tableState":{"tableId":"t1"},"isPlayer":false}}"#).unwrap();
         assert_eq!(watcher.is_player, Some(false));
-        assert!(watcher.matches("t1", "p1"));
+        assert!(!watcher.foreign("t1", "p1") && !watcher.proves("t1", "p1"));
+        // Incomplete replies prove nothing either: a missing id is not a match.
+        for incomplete in [
+            r#"{"type":"state_sync_response","payload":{"tableState":{"players":[]},"isPlayer":true,"playerData":{"id":"p1"}}}"#,
+            r#"{"type":"state_sync_response","payload":{"tableState":{"tableId":"t1"},"isPlayer":true}}"#,
+            r#"{"type":"state_sync_response","payload":{"tableState":{"tableId":"t1"},"playerData":{"id":"p1"}}}"#,
+            r#"{"type":"state_sync_response","payload":{"tableState":{"tableId":"t1"},"isPlayer":false,"playerData":{"id":"p1"}}}"#,
+        ] {
+            let proof = sync_proof(incomplete).unwrap();
+            assert!(!proof.proves("t1", "p1"), "{}", incomplete);
+            assert!(!proof.foreign("t1", "p1"), "{}", incomplete);
+        }
+        assert_eq!(check_sync(r#"{"type":"table_state_update","payload":{}}"#, "t1", "p1"), SyncCheck::NotASync);
         // The "unchanged" reply and other frames carry none.
         assert_eq!(sync_proof(r#"{"type":"state_sync_response","payload":{"currentVersion":7,"syncResult":{"type":"unchanged"}}}"#), None);
         assert_eq!(sync_proof(r#"{"type":"chat_message","payload":{"message":"state_sync_response"}}"#), None);

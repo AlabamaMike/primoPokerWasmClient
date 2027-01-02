@@ -433,8 +433,9 @@ impl GamePage {
         self.retry = None;
         self.socket = None;
         self.connected = false;
+        self.verified = false;
         self.drop_pending_action();
-        self.stand = None;
+        self.clear_stand();
         match next_step(refusal) {
             NextStep::CheckSignIn => self.check_sign_in(ctx, refusal_text(refusal)),
             NextStep::SignIn => {

@@ -1171,7 +1171,7 @@ pub async fn cancel(ticket_id: &str) -> Result<Status, MatchError> {
 /// Refused while an earlier funding attempt is unresolved: resolve that one
 /// (`refresh()`, or `quick_seat` with the SAME attempt) instead.
 /// Said when a cash join made outside matchmaking has no definite result.
-pub const JOIN_UNRESOLVED_TEXT: &str = "A buy-in at a table has no confirmed result yet. Until the server's record of it is clear, Quick Seat and accepting a seat are off, so that you are never charged twice. Nothing was sent.";
+pub const JOIN_UNRESOLVED_TEXT: &str = "A buy-in or a leave at a table has no confirmed result yet. Until the server's record of it is clear, Quick Seat and accepting a seat are off, so that no chips are counted twice. Nothing was sent. You can still check the status.";
 
 /// A buy-in made through the ordinary table join (not matchmaking) that
 /// has no definite result and stands in the way of a matchmaking buy-in:
@@ -1180,10 +1180,43 @@ pub const JOIN_UNRESOLVED_TEXT: &str = "A buy-in at a table has no confirmed res
 /// Returns that table's id. The page must not send Quick Seat or Accept
 /// while this is `Some`; `quick_seat` and `accept` refuse as well.
 pub fn join_in_the_way(table_id: Option<&str>) -> Option<String> {
-    use crate::services::seat_reconcile::{self, Kind};
+    use crate::services::seat_reconcile;
+    let unresolved: Vec<String> = seat_reconcile::all_unresolved().into_iter().map(|pending| pending.table_id).collect();
+    ordinary_hold(&unresolved, table_id)
+}
+
+/// The decision of `join_in_the_way`, from the tables that have an
+/// unresolved ordinary join OR leave (pure). An unresolved leave counts
+/// like a join: until it is settled the seat may still be ours, and a
+/// matchmaking buy-in landing there would count chips twice.
+pub fn ordinary_hold(unresolved_tables: &[String], table_id: Option<&str>) -> Option<String> {
     match table_id {
-        Some(table_id) => seat_reconcile::unresolved(table_id).map(|pending| pending.table_id),
-        None => seat_reconcile::all_unresolved().into_iter().find(|pending| pending.kind == Kind::Join).map(|pending| pending.table_id),
+        Some(table_id) => unresolved_tables.iter().find(|table| table.as_str() == table_id).cloned(),
+        // Quick Seat: the server picks the table, so any of them counts.
+        None => unresolved_tables.first().cloned(),
+    }
+}
+
+/// What `quick_seat` does with one call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickSeatGate {
+    Send,
+    /// Not sent; the attempt was never sent before, so it is dropped.
+    RefuseUnsent,
+    /// Not sent; the attempt may have reached the server earlier: its key
+    /// and body are KEPT so the same request can be sent again once the
+    /// hold is gone. Until then only the read-only status check is left.
+    RefuseKeep,
+}
+
+/// A retry is the same request with the same key, but if its first send
+/// never arrived it would fund a NEW seat: it is held back like a first
+/// send while an ordinary join or leave is unresolved.
+pub fn quick_seat_gate(attempt_uncertain: bool, ordinary_hold: bool) -> QuickSeatGate {
+    match (ordinary_hold, attempt_uncertain) {
+        (false, _) => QuickSeatGate::Send,
+        (true, false) => QuickSeatGate::RefuseUnsent,
+        (true, true) => QuickSeatGate::RefuseKeep,
     }
 }
 
@@ -1238,13 +1271,17 @@ async fn fund(path: &str, body: &Value, auto_consolidate: Option<bool>) -> Resul
 /// table through the normal flow, without a buy-in.
 pub async fn quick_seat(attempt: &Attempt) -> Result<Receipt, MatchError> {
     check_owner();
-    // A FIRST send never goes out beside an unresolved ordinary join (the
-    // server could seat us at that very table). A re-send of an attempt
-    // that is itself unresolved is the same request with the same key.
-    if !attempt.uncertain && join_in_the_way(None).is_some() {
-        keep_attempt(None);
-        announce();
-        return Err(join_refusal());
+    // Neither a first send nor a re-send goes out beside an unresolved
+    // ordinary join or leave (the server could seat us at that very table).
+    match quick_seat_gate(attempt.uncertain, join_in_the_way(None).is_some()) {
+        QuickSeatGate::Send => {}
+        QuickSeatGate::RefuseUnsent => {
+            keep_attempt(None);
+            announce();
+            return Err(join_refusal());
+        }
+        // The kept attempt (key, body, unresolved mark) stays exactly as it is.
+        QuickSeatGate::RefuseKeep => return Err(join_refusal()),
     }
     // Whatever happens to this send, a reload must find the attempt unresolved.
     keep_attempt(Some(Attempt { uncertain: true, ..attempt.clone() }));
@@ -1447,6 +1484,29 @@ mod tests {
         // A ticket without an id or expiry cannot be shown or acted on.
         value["ticket"]["ticketId"] = Value::Null;
         assert!(parse_status(&value, 0.0).unwrap().ticket.is_none());
+    }
+
+    #[test]
+    fn an_unresolved_ordinary_join_or_leave_holds_matchmaking_buy_ins() {
+        let none: Vec<String> = Vec::new();
+        // The list holds joins AND leaves alike: a table is enough.
+        let some = vec!["t-leave".to_string(), "t-join".to_string()];
+        assert_eq!(ordinary_hold(&none, None), None);
+        assert_eq!(ordinary_hold(&none, Some("t-join")), None);
+        // Quick Seat (no table known): any unresolved table holds it.
+        assert_eq!(ordinary_hold(&some, None).as_deref(), Some("t-leave"));
+        assert_eq!(ordinary_hold(&some[..1], None).as_deref(), Some("t-leave"));
+        // Accept: only that table.
+        assert_eq!(ordinary_hold(&some, Some("t-join")).as_deref(), Some("t-join"));
+        assert_eq!(ordinary_hold(&some, Some("elsewhere")), None);
+        // No hold: both a first send and a retry go out.
+        assert_eq!(quick_seat_gate(false, false), QuickSeatGate::Send);
+        assert_eq!(quick_seat_gate(true, false), QuickSeatGate::Send);
+        // Hold: a first send is dropped unsent; a retry is refused too but
+        // its key is kept.
+        assert_eq!(quick_seat_gate(false, true), QuickSeatGate::RefuseUnsent);
+        assert_eq!(quick_seat_gate(true, true), QuickSeatGate::RefuseKeep);
+        assert!(JOIN_UNRESOLVED_TEXT.contains("buy-in or a leave") && !JOIN_UNRESOLVED_TEXT.contains('$'));
     }
 
     #[test]

@@ -586,6 +586,12 @@ impl MatchPanel {
                     self.note = Some((true, reason.to_string()));
                     return true;
                 }
+                // Also a re-send waits for an ordinary join or leave that
+                // is in doubt; the kept request stays as it is.
+                if matchmaking::join_in_the_way(None).is_some() {
+                    self.note = Some((true, matchmaking::JOIN_UNRESOLVED_TEXT.to_string()));
+                    return true;
+                }
                 self.busy = Some(Busy::Resend);
                 self.note = None;
                 let link = ctx.link().clone();

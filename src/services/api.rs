@@ -531,15 +531,36 @@ async fn request_envelope<B: Serialize>(
     body: Option<&B>,
     auth: Auth,
 ) -> Result<Value, PokerError> {
-    if auth == Auth::Bearer && access_token().is_none() {
+    request_envelope_as(method, path, body, auth, None).await
+}
+
+/// `POST` with exactly the access token given, sent ONCE: the token is
+/// not renewed and the request is not sent a second time after a 401
+/// (which is then a plain refusal; the session is left alone). For a
+/// request that must stay bound to the session that started it, whatever
+/// another tab does to the remembered sign-in meanwhile.
+pub async fn post_bound<B: Serialize, T: DeserializeOwned>(path: &str, body: &B, token: &str) -> Result<T, PokerError> {
+    let value = request_envelope_as("POST", path, Some(body), Auth::Bearer, Some(token)).await?;
+    let data = value.get("data").cloned().unwrap_or(value);
+    serde_json::from_value(data).map_err(PokerError::SerializationError)
+}
+
+async fn request_envelope_as<B: Serialize>(
+    method: &str,
+    path: &str,
+    body: Option<&B>,
+    auth: Auth,
+    bound: Option<&str>,
+) -> Result<Value, PokerError> {
+    if auth == Auth::Bearer && bound.is_none() && access_token().is_none() {
         expire_session();
         return Err(PokerError::AuthenticationError("Please sign in again".to_string()));
     }
 
     let token_used = access_token();
-    let mut response = send(method, path, body, auth).await?;
+    let mut response = send(method, path, body, auth, bound).await?;
 
-    if response.status() == 401 && auth == Auth::Bearer {
+    if response.status() == 401 && auth == Auth::Bearer && bound.is_none() {
         // Another request may have renewed the tokens while this one was in
         // flight; only ask for new ones if the rejected token is still current.
         let renewal = if access_token() == token_used {
@@ -548,7 +569,7 @@ async fn request_envelope<B: Serialize>(
             Ok(())
         };
         match renewal {
-            Ok(()) => response = send(method, path, body, auth).await?,
+            Ok(()) => response = send(method, path, body, auth, None).await?,
             // The server could not be asked; the session may still be fine.
             Err(PokerError::NetworkError(message)) => {
                 return Err(PokerError::NetworkError(message))
@@ -632,6 +653,7 @@ async fn send<B: Serialize>(
     path: &str,
     body: Option<&B>,
     auth: Auth,
+    bound: Option<&str>,
 ) -> Result<Response, PokerError> {
     let url = format!("{}{}", config::api_base(), path);
     let mut builder: RequestBuilder = match method {
@@ -641,7 +663,9 @@ async fn send<B: Serialize>(
         _ => Request::get(&url),
     };
     if auth == Auth::Bearer {
-        let token = access_token()
+        let token = bound
+            .map(str::to_string)
+            .or_else(access_token)
             .ok_or_else(|| PokerError::AuthenticationError("Please sign in again".to_string()))?;
         builder = builder.header("Authorization", &format!("Bearer {}", token));
     }

@@ -88,6 +88,7 @@ impl TableSocket {
         });
 
         // Reader: turns frames into events until the socket closes.
+        let (expected_table, expected_player) = (table_id.to_string(), player_id.to_string());
         let (reader, registration) = AbortHandle::new_pair();
         let read_loop = async move {
             while let Some(message) = stream.next().await {
@@ -96,15 +97,24 @@ impl TableSocket {
                 }
                 match message {
                     Ok(Message::Text(text)) => {
+                        // A full private state is checked BEFORE any part
+                        // of its frame is passed on: one that names another
+                        // player or table is dropped whole; otherwise what
+                        // it proves goes first.
+                        match crate::services::protocol::check_sync(&text, &expected_table, &expected_player) {
+                            crate::services::protocol::SyncCheck::Foreign => {
+                                on_event.emit(TableEvent::SyncRejected);
+                                continue;
+                            }
+                            crate::services::protocol::SyncCheck::Proof(proof) => on_event.emit(TableEvent::SyncProof(proof)),
+                            crate::services::protocol::SyncCheck::NotASync => {}
+                        }
                         let (version, deal, event) = TableEvent::parse_frame_with_deal(&text);
                         if let Some(version) = version {
                             on_event.emit(TableEvent::Version(version));
                         }
                         if let Some(deal) = deal {
                             on_event.emit(deal);
-                        }
-                        if let Some(proof) = crate::services::protocol::sync_proof(&text) {
-                            on_event.emit(TableEvent::SyncProof(proof));
                         }
                         if let Some(event) = event {
                             if let TableEvent::HandResult(result) = &event {

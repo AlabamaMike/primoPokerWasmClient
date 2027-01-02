@@ -52,6 +52,59 @@ pub struct PrivateJoinModal {
     first_input: NodeRef,
     close_button: NodeRef,
     submit_button: NodeRef,
+    cancel_button: NodeRef,
+    check_button: NodeRef,
+    /// The dialog's heading: focusable by script only, for the states in
+    /// which no control of the dialog is enabled.
+    heading: NodeRef,
+    /// The focus state the last render put focus for.
+    focus_state: Option<FocusState>,
+}
+
+/// Which controls of the dialog can take focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusState {
+    /// The form is usable.
+    Form,
+    /// A join is being sent: nothing is enabled.
+    Sending,
+    /// A hold with an enabled "Check again".
+    HoldCheck,
+    /// A hold without one (being checked, a funded seat, a freeze...).
+    Hold,
+}
+
+/// Where focus goes, and where the two sentinels wrap to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusTarget {
+    Heading,
+    FirstInput,
+    Check,
+    Close,
+    Cancel,
+    Submit,
+}
+
+/// `(on entering the state, first control, last control)`: only controls
+/// that are enabled in that state, so that focus never lands on a disabled
+/// one and never leaves the dialog at a sentinel.
+pub fn focus_plan(state: FocusState) -> (FocusTarget, FocusTarget, FocusTarget) {
+    match state {
+        FocusState::Form => (FocusTarget::FirstInput, FocusTarget::Close, FocusTarget::Submit),
+        FocusState::Sending => (FocusTarget::Heading, FocusTarget::Heading, FocusTarget::Heading),
+        FocusState::HoldCheck => (FocusTarget::Check, FocusTarget::Close, FocusTarget::Cancel),
+        FocusState::Hold => (FocusTarget::Heading, FocusTarget::Close, FocusTarget::Cancel),
+    }
+}
+
+/// The focus state from what the dialog shows.
+pub fn focus_state(sending: bool, hold: bool, can_check: bool) -> FocusState {
+    match (sending, hold, can_check) {
+        (true, _, _) => FocusState::Sending,
+        (false, true, true) => FocusState::HoldCheck,
+        (false, true, false) => FocusState::Hold,
+        (false, false, _) => FocusState::Form,
+    }
 }
 
 fn hold_word(hold: &Hold) -> &'static str {
@@ -64,6 +117,23 @@ fn hold_word(hold: &Hold) -> &'static str {
 }
 
 impl PrivateJoinModal {
+    fn current_focus_state(&self, ctx: &Context<Self>) -> FocusState {
+        let hold = seat_reconcile::may_buy_in(&ctx.props().room.id).err().filter(|_| !self.busy);
+        let can_check = matches!(hold, Some(Hold::Unresolved(_))) && !self.checking;
+        focus_state(self.busy, hold.is_some(), can_check)
+    }
+
+    fn node(&self, target: FocusTarget) -> &NodeRef {
+        match target {
+            FocusTarget::Heading => &self.heading,
+            FocusTarget::FirstInput => &self.first_input,
+            FocusTarget::Check => &self.check_button,
+            FocusTarget::Close => &self.close_button,
+            FocusTarget::Cancel => &self.cancel_button,
+            FocusTarget::Submit => &self.submit_button,
+        }
+    }
+
     fn buy_in_error(&self, room: &GameRoom, bankroll: i64) -> Option<String> {
         match self.buy_in.trim().replace(',', "").parse::<i64>() {
             Err(_) => Some("Enter a whole number of chips".to_string()),
@@ -113,12 +183,20 @@ impl Component for PrivateJoinModal {
             first_input: NodeRef::default(),
             close_button: NodeRef::default(),
             submit_button: NodeRef::default(),
+            cancel_button: NodeRef::default(),
+            check_button: NodeRef::default(),
+            heading: NodeRef::default(),
+            focus_state: None,
         }
     }
 
-    fn rendered(&mut self, _ctx: &Context<Self>, first_render: bool) {
-        if first_render {
-            focus_node(&self.first_input);
+    fn rendered(&mut self, ctx: &Context<Self>, _first_render: bool) {
+        // Focus moves only when the set of enabled controls changed (also
+        // on the first render): to a control that is enabled now.
+        let state = self.current_focus_state(ctx);
+        if self.focus_state != Some(state) {
+            self.focus_state = Some(state);
+            focus_node(self.node(focus_plan(state).0));
         }
     }
 
@@ -228,6 +306,8 @@ impl Component for PrivateJoinModal {
             }
             PrivateJoinMsg::RecordChanged => true,
             PrivateJoinMsg::Close => {
+                // Closing is refused only while a join is being sent; a
+                // check only reads and goes on settling the record.
                 if !self.busy {
                     ctx.props().on_close.emit(());
                 }
@@ -241,6 +321,8 @@ impl Component for PrivateJoinModal {
         let props = ctx.props();
         let room = &props.room;
         let busy = self.busy || self.checking;
+        let sending = self.busy;
+        let (_, first_control, last_control) = focus_plan(self.current_focus_state(ctx));
         let hold = seat_reconcile::may_buy_in(&room.id).err().filter(|_| !self.busy);
         let created_here = !props.password.is_empty();
         let close = link.callback(|_: MouseEvent| PrivateJoinMsg::Close);
@@ -277,17 +359,17 @@ impl Component for PrivateJoinModal {
                     onsubmit={on_submit}
                     onclick={|event: MouseEvent| event.stop_propagation()}
                 >
-                    <span class="focus-sentinel" tabindex="0" aria-hidden="true" onfocus={wrap_to(&self.submit_button)}></span>
+                    <span class="focus-sentinel" tabindex="0" aria-hidden="true" onfocus={wrap_to(self.node(last_control))}></span>
                     <header class="lobby-dialog-head">
                         <div>
-                            <h3 id="private-join-title">{format!("Join {}", room.name)}</h3>
+                            <h3 id="private-join-title" ref={self.heading.clone()} tabindex="-1">{format!("Join {}", room.name)}</h3>
                             <p class="lobby-dialog-sub">
                                 {format!("Private table · blinds {} · buy-in {} – {}",
                                     format_stakes(room.small_blind, room.big_blind),
                                     format_chips(room.min_buy_in), format_chips(room.max_buy_in))}
                             </p>
                         </div>
-                        <button ref={self.close_button.clone()} type="button" class="lobby-dialog-close" aria-label="Close" disabled={busy} onclick={close.clone()}>{"×"}</button>
+                        <button ref={self.close_button.clone()} type="button" class="lobby-dialog-close" aria-label="Close" disabled={sending} onclick={close.clone()}>{"×"}</button>
                     </header>
                     <div class="lobby-dialog-body">
                         if created_here {
@@ -308,7 +390,7 @@ impl Component for PrivateJoinModal {
                                         <p class="join-hold-known" aria-live="polite">{known.clone()}</p>
                                     }
                                     <p class="join-hold-actions">
-                                        <button type="button" class="lobby-btn secondary small join-check-btn" disabled={self.checking}
+                                        <button ref={self.check_button.clone()} type="button" class="lobby-btn secondary small join-check-btn" disabled={self.checking}
                                             title="Reads your seat and wallet again. It does not buy in."
                                             onclick={link.callback(|_: MouseEvent| PrivateJoinMsg::CheckAgain)}>
                                             { if self.checking { "Checking…" } else { "Check again" } }
@@ -363,16 +445,46 @@ impl Component for PrivateJoinModal {
                         </div>
                     </div>
                     <footer class="lobby-dialog-foot">
-                        <button type="button" class="lobby-btn ghost" disabled={busy} onclick={close}>
+                        <button ref={self.cancel_button.clone()} type="button" class="lobby-btn ghost private-join-cancel" disabled={sending} onclick={close}>
                             { if created_here { "Not now" } else { "Cancel" } }
                         </button>
                         <button ref={self.submit_button.clone()} type="submit" class="lobby-btn primary private-join-btn" disabled={busy || hold.is_some()}>
                             { if self.busy { "Joining…" } else if self.checking { "Checking…" } else { "Take a seat" } }
                         </button>
                     </footer>
-                    <span class="focus-sentinel" tabindex="0" aria-hidden="true" onfocus={wrap_to(&self.close_button)}></span>
+                    <span class="focus-sentinel" tabindex="0" aria-hidden="true" onfocus={wrap_to(self.node(first_control))}></span>
                 </form>
             </div>
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn focus_only_ever_goes_to_a_control_that_is_enabled_in_that_state() {
+        // Enabled per state: the form's inputs and submit only in Form; the
+        // close and cancel buttons unless a join is being sent; "Check
+        // again" only in HoldCheck; the heading always (script focus).
+        let enabled = |state: FocusState, target: FocusTarget| match target {
+            FocusTarget::Heading => true,
+            FocusTarget::FirstInput | FocusTarget::Submit => state == FocusState::Form,
+            FocusTarget::Close | FocusTarget::Cancel => state != FocusState::Sending,
+            FocusTarget::Check => state == FocusState::HoldCheck,
+        };
+        for state in [FocusState::Form, FocusState::Sending, FocusState::HoldCheck, FocusState::Hold] {
+            let (enter, first, last) = focus_plan(state);
+            for target in [enter, first, last] {
+                assert!(enabled(state, target), "{:?} -> {:?}", state, target);
+            }
+        }
+        // Opening with a hold never targets the disabled password field.
+        assert_eq!(focus_plan(focus_state(false, true, true)).0, FocusTarget::Check);
+        assert_eq!(focus_plan(focus_state(false, true, false)).0, FocusTarget::Heading);
+        assert_eq!(focus_plan(focus_state(false, false, false)).0, FocusTarget::FirstInput);
+        // While a join is being sent a hold is not shown: sending wins.
+        assert_eq!(focus_state(true, true, true), FocusState::Sending);
     }
 }

@@ -516,6 +516,15 @@ pub struct GamePage {
 
     // Seat and session (see `tick`).
     stand: Option<Stand>,
+    /// The `seat_reconcile` attempt claimed for the request in `stand`.
+    stand_attempt: Option<String>,
+    /// Full state replies on this connection that did not prove our seat,
+    /// and the timer that asks for the next one.
+    unproven: u8,
+    proof_timer: Option<Timeout>,
+    proof_asked_at: f64,
+    /// Counts the rooms this page has shown (see `GameMsg::JoinEnded`).
+    epoch: u32,
     sat_out: Option<SatOut>,
     rebuy_input: String,
     idle_key: String,
@@ -633,14 +642,19 @@ pub enum GameMsg {
     ReadSeat,
     CheckSeatAgain,
     /// A buy-in ended (seated, refused, held back or not known).
-    JoinEnded(Box<seat_reconcile::JoinEnd>, bool),
+    /// (The last member of these replies is the room generation they
+    /// were asked in: a reply for a room the page has left is dropped.)
+    JoinEnded(Box<seat_reconcile::JoinEnd>, bool, u32),
     /// The reads of seat, table and wallet gave their verdict.
-    SeatSettled(Box<seat_reconcile::Verdict>),
+    SeatSettled(Box<seat_reconcile::Verdict>, u32),
     /// "Check again" on a result that is not known.
     CheckJoin,
     /// The unresolved record changed (here or in another tab).
     UnresolvedChanged,
-    LeaveEnded(Box<seat_reconcile::LeaveEnd>),
+    LeaveEnded(Box<seat_reconcile::LeaveEnd>, u32),
+    /// The leave of a rebuy-by-leaving did not end in "left": no buy-in
+    /// followed.
+    RebuyLeaveEnded(Box<seat_reconcile::LeaveEnd>, u32),
     /// Time to read the record again for a released seat.
     MoveCheck,
     /// The player set the consent to be moved to a busier table.
@@ -938,6 +952,11 @@ impl Component for GamePage {
             payout_note_due: false,
             payout_note_logged: false,
             stand: None,
+            stand_attempt: None,
+            unproven: 0,
+            proof_timer: None,
+            proof_asked_at: 0.0,
+            epoch: 0,
             sat_out: None,
             rebuy_input: String::new(),
             idle_key: String::new(),
@@ -1221,14 +1240,21 @@ impl Component for GamePage {
                 self.start_join(ctx, amount, launch::Asked::Seat);
                 true
             }
-            GameMsg::JoinEnded(end, rebuy) => self.join_ended(ctx, *end, if rebuy { launch::Asked::Rebuy } else { launch::Asked::Seat }),
-            GameMsg::SeatSettled(verdict) => self.seat_settled(ctx, *verdict),
+            // A reply asked for in another room says nothing about this one.
+            GameMsg::JoinEnded(_, _, epoch) | GameMsg::SeatSettled(_, epoch) | GameMsg::LeaveEnded(_, epoch) | GameMsg::RebuyLeaveEnded(_, epoch)
+                if reconcile::stale(epoch, self.epoch) =>
+            {
+                false
+            }
+            GameMsg::JoinEnded(end, rebuy, _) => self.join_ended(ctx, *end, if rebuy { launch::Asked::Rebuy } else { launch::Asked::Seat }),
+            GameMsg::SeatSettled(verdict, _) => self.seat_settled(ctx, *verdict),
+            GameMsg::RebuyLeaveEnded(end, _) => self.rebuy_leave_ended(ctx, *end),
             GameMsg::CheckJoin => {
                 self.check_seat_once(ctx);
                 true
             }
             GameMsg::UnresolvedChanged => self.unresolved_changed(ctx),
-            GameMsg::LeaveEnded(end) => self.leave_ended(ctx, *end),
+            GameMsg::LeaveEnded(end, _) => self.leave_ended(ctx, *end),
             GameMsg::Joined(Err(error)) if self.rest_joining => {
                 // Still watching; the form stays for another try.
                 self.rest_joining = false;
@@ -1279,8 +1305,11 @@ impl Component for GamePage {
                     // Whatever the socket still claims, nothing gets through.
                     self.socket = None;
                     self.connected = false;
+                    self.verified = false;
                     self.retry = None;
                     self.drop_pending_action();
+                    // (No close event comes for a socket dropped here.)
+                    self.clear_stand();
                     self.system("You are offline. The table will reconnect when the network is back.");
                 }
                 true
@@ -1586,9 +1615,14 @@ impl Component for GamePage {
                     // player who is gone), so fold first and leave once the
                     // table has taken it (see `apply_state`), or shortly
                     // after if it says nothing.
-                    self.send_action("fold", None);
-                    let link = ctx.link().clone();
-                    self.leave_timer = Some(Timeout::new(2_000, move || link.send_message(GameMsg::DoLeave)));
+                    if self.send_action("fold", None) {
+                        let link = ctx.link().clone();
+                        self.leave_timer = Some(Timeout::new(2_000, move || link.send_message(GameMsg::DoLeave)));
+                    } else {
+                        // No fold went out (this connection has not proved
+                        // whose seat it is): the leave itself ends the turn.
+                        ctx.link().send_message(GameMsg::DoLeave);
+                    }
                 } else {
                     ctx.link().send_message(GameMsg::DoLeave);
                 }
@@ -1621,9 +1655,10 @@ impl Component for GamePage {
                 } else {
                     // Sent once. A lost or "not at table" answer is
                     // confirmed by reading the seat and the wallet.
+                    let epoch = self.epoch;
                     wasm_bindgen_futures::spawn_local(async move {
                         let end = seat_reconcile::leave(&table_id).await;
-                        link.send_message(GameMsg::LeaveEnded(Box::new(end)));
+                        link.send_message(GameMsg::LeaveEnded(Box::new(end), epoch));
                     });
                 }
                 true
@@ -1655,7 +1690,7 @@ impl Component for GamePage {
                 if !self.can_stand() || self.stand.is_some() {
                     return false;
                 }
-                self.request_stand(StandReason::SitOut);
+                self.request_stand(ctx, StandReason::SitOut);
                 true
             }
             GameMsg::SetRebuy(value) => {
@@ -1679,7 +1714,7 @@ impl Component for GamePage {
                 if self.sat_out.is_some() {
                     self.rest_join(ctx, amount);
                 } else if self.can_stand() {
-                    self.request_stand(StandReason::Rebuy(amount));
+                    self.request_stand(ctx, StandReason::Rebuy(amount));
                 } else if self.can_rebuy_by_leaving() {
                     self.workaround_rebuy_by_leaving(ctx, amount);
                 } else {
@@ -1708,6 +1743,7 @@ impl Component for GamePage {
                 true
             }
             GameMsg::Resync => {
+                self.proof_timer = None;
                 self.repair_timer = None;
                 self.repairing = false;
                 self.request_sync();
@@ -1719,6 +1755,21 @@ impl Component for GamePage {
     fn changed(&mut self, ctx: &Context<Self>, old_props: &Self::Properties) -> bool {
         if ctx.props().room_id != old_props.room_id {
             self.abandon_seat(&old_props.room_id);
+            // Whatever was asked for the old room is answered for the old
+            // room: its replies are dropped, its unanswered stand-up is
+            // marked so (read when that table is opened again), and no
+            // check, doubt or leave of it is shown here.
+            self.clear_stand();
+            self.epoch = self.epoch.wrapping_add(1);
+            self.join_checking = false;
+            self.join_doubt = None;
+            self.settling = None;
+            self.verified = false;
+            self.rest_rebuy = false;
+            self.leaving = false;
+            self.leave_sent = false;
+            self.confirm_leave = false;
+            self.leave_timer = None;
             self.tourney = tournament::Tourney::default();
             self.socket = None;
             self.connected = false;
@@ -2016,17 +2067,20 @@ impl GamePage {
         let table_id = ctx.props().room_id.clone();
         let link = ctx.link().clone();
         let password = self.password.clone();
+        let epoch = self.epoch;
         wasm_bindgen_futures::spawn_local(async move {
             // The buy-in follows only a leave the server confirmed.
             let left = seat_reconcile::leave(&table_id).await;
             drop(socket);
-            let end = match left {
-                seat_reconcile::LeaveEnd::Left { .. } => seat_reconcile::join(&table_id, amount, Some(&password)).await,
-                seat_reconcile::LeaveEnd::Refused(error) => seat_reconcile::JoinEnd::Refused(error),
-                seat_reconcile::LeaveEnd::StillSeated { stack } => seat_reconcile::JoinEnd::Seated { stack: Some(stack), by_answer: true },
-                seat_reconcile::LeaveEnd::Unresolved { facts, why } => seat_reconcile::JoinEnd::Unresolved { facts, why },
-            };
-            link.send_message(GameMsg::JoinEnded(Box::new(end), true));
+            match left {
+                seat_reconcile::LeaveEnd::Left { .. } => {
+                    let end = seat_reconcile::join(&table_id, amount, Some(&password)).await;
+                    link.send_message(GameMsg::JoinEnded(Box::new(end), true, epoch));
+                }
+                // Not left: no buy-in follows, and the result is said as
+                // what it is, the result of the leave.
+                other => link.send_message(GameMsg::RebuyLeaveEnded(Box::new(other), epoch)),
+            }
         });
     }
 
@@ -2181,7 +2235,7 @@ impl GamePage {
         self.repair_timer = None;
         self.leave_timer = None;
         self.drop_pending_action();
-        self.stand = None;
+        self.clear_stand();
         self.sat_out = None;
         self.players.clear();
         self.game = None;
@@ -2235,6 +2289,8 @@ impl GamePage {
         }
         self.refusal = None;
         self.verified = false;
+        self.unproven = 0;
+        self.proof_timer = None;
         self.synced_at = None;
         self.state_version = None;
         self.synced_version = None;
@@ -2323,9 +2379,12 @@ impl GamePage {
         }
     }
 
-    fn send_action(&mut self, action: &str, amount: Option<i64>) {
-        if self.socket.is_none() {
-            return;
+    /// Send one `player_action`. False, with nothing sent, unless this
+    /// connection is open and its private state has proved whose seat it
+    /// speaks for (`verified`): every caller goes through this gate.
+    fn send_action(&mut self, action: &str, amount: Option<i64>) -> bool {
+        if !reconcile::may_send_action(self.socket.is_some(), self.connected, self.verified) {
+            return false;
         }
         // The hand and revision the player was looking at: the table
         // refuses the action (RESYNC_REQUIRED) if either has moved on.
@@ -2343,19 +2402,39 @@ impl GamePage {
         self.action_sent_at = Some(now());
         self.action_error = None;
         self.action_note = None;
+        true
     }
 
-    fn request_stand(&mut self, reason: StandReason) {
-        if let Some(socket) = &self.socket {
-            socket.send("stand_up", json!({ "playerId": self.my_id() }));
-            self.stand = Some(Stand::Leaving(reason));
-            self.action_error = None;
-            if self.modern && !self.is_tournament() {
-                // Standing up cashes the stack out: until the table
-                // answers, no buy-in can start here.
-                seat_reconcile::begin(&self.room, seat_reconcile::Kind::Leave, 0);
+    fn request_stand(&mut self, ctx: &Context<Self>, reason: StandReason) {
+        if self.socket.is_none() {
+            return;
+        }
+        if self.modern && !self.is_tournament() {
+            // Standing up cashes the stack out. The table is claimed
+            // BEFORE anything is sent: with an earlier request still
+            // unresolved, or a record that cannot be kept, nothing goes.
+            match seat_reconcile::begin(&self.room, seat_reconcile::Kind::Leave, 0) {
+                Ok(pending) => self.stand_attempt = Some(pending.attempt_id),
+                Err(seat_reconcile::NoClaim::Taken(_)) => {
+                    // Read only: a cash-out sent on top of an open
+                    // request could not be told apart from it.
+                    self.action_error = Some(reconcile::NO_SECOND_CASH_OUT_TEXT.to_string());
+                    self.action_error_at = now();
+                    self.settle_seat(ctx);
+                    return;
+                }
+                Err(_) => {
+                    self.action_error = Some(seat_reconcile::NOT_RECORDED_TEXT.to_string());
+                    self.action_error_at = now();
+                    return;
+                }
             }
         }
+        if let Some(socket) = &self.socket {
+            socket.send("stand_up", json!({ "playerId": self.my_id() }));
+        }
+        self.stand = Some(Stand::Leaving(reason));
+        self.action_error = None;
     }
 
     fn send_join(&mut self, chips: i64, seat: Option<i64>) {
@@ -2363,6 +2442,14 @@ impl GamePage {
             // A wallet-funded server: a seat is only ever bought by the
             // player's own press, through `seat_reconcile::join`.
             return;
+        }
+        if self.socket.is_none() || self.user.is_none() {
+            return;
+        }
+        // (An older server's own socket buy-in: claimed first, like any.)
+        match seat_reconcile::begin(&self.room, seat_reconcile::Kind::Join, chips) {
+            Ok(pending) => self.stand_attempt = Some(pending.attempt_id),
+            Err(_) => return,
         }
         if let (Some(socket), Some(user)) = (&self.socket, &self.user) {
             socket.send(
@@ -2376,7 +2463,6 @@ impl GamePage {
             );
             self.stand = Some(Stand::Joining { chips, seat });
             self.action_error = None;
-            seat_reconcile::begin(&self.room, seat_reconcile::Kind::Join, chips);
         }
     }
 
@@ -2491,19 +2577,24 @@ impl GamePage {
                 return false;
             }
             TableEvent::SyncProof(proof) => {
-                // A full private state on this connection: is it ours?
-                // (A tournament's tables answer under the event's own ids.)
-                let table = if self.is_tournament() { proof.table_id.clone().unwrap_or_default() } else { self.room.clone() };
-                if proof.matches(&table, &self.my_id()) {
-                    self.verified = true;
-                    return false;
-                }
-                // Another player's or table's state: act on nothing.
+                // A full private state on this connection. Actions are
+                // enabled only when it names the signed-in player and
+                // this table, and says the player is seated. (The socket
+                // has already refused a frame that names anyone else.)
+                self.verified = proof.proves(&self.room, &self.my_id());
+                self.unproven = if self.verified { 0 } else { self.unproven.saturating_add(1) };
+                return false;
+            }
+            TableEvent::SyncRejected => {
+                // Another player's or table's state: none of that frame
+                // was applied, and nothing is acted on.
                 self.verified = false;
                 self.socket = None;
                 self.connected = false;
                 self.retry = None;
                 self.halted = true;
+                self.drop_pending_action();
+                self.clear_stand();
                 self.error = Some("The table answered with a state that is not yours (another player or table). Nothing can be played from this page: reload it, and sign in again if it happens once more.".to_string());
                 return true;
             }
@@ -2590,6 +2681,20 @@ impl GamePage {
                     }
                 }
                 self.apply_state(ctx, players, game);
+                if reconcile::proof_missing(self.verified, self.stage == Stage::Live && self.sat_out.is_none() && self.me().is_some()) {
+                    // The table shows us seated but this reply did not
+                    // prove it: ask for a full one again, a few times,
+                    // then say why the buttons stay off.
+                    if self.unproven <= reconcile::MAX_UNPROVEN {
+                        self.synced_version = None;
+                        let link = ctx.link().clone();
+                        self.proof_timer = Some(Timeout::new(2_000, move || link.send_message(GameMsg::Resync)));
+                    } else if self.unproven == reconcile::MAX_UNPROVEN + 1 {
+                        self.action_note = Some((reconcile::UNPROVEN_TEXT, now()));
+                        self.announce = reconcile::UNPROVEN_TEXT.to_string();
+                        self.system(reconcile::UNPROVEN_TEXT);
+                    }
+                }
             }
             TableEvent::GameStarted => {
                 self.finish_hand();
@@ -2646,8 +2751,15 @@ impl GamePage {
             TableEvent::StoodUp { chip_count, seat_index, cashed_out } => {
                 let seat = seat_index.or_else(|| self.my_seat());
                 let away = SatOut { chips: chip_count, seat, why: Away::SatOut { cashed_out } };
-                // The table's own answer: the stand-up is definite.
-                seat_reconcile::answered(&self.room);
+                // The table's own answer to our stand-up: definite.
+                if let Some(attempt) = self.stand_attempt.take() {
+                    seat_reconcile::answered(&self.room, &attempt);
+                }
+                if cashed_out {
+                    // The seat matchmaking may have funded is gone, whatever
+                    // follows: the next buy-in here is a new one.
+                    matchmaking_service::forget_funded_seat(&ctx.props().room_id);
+                }
                 match self.stand.take() {
                     Some(Stand::Leaving(StandReason::Redeal)) => self.send_join(chip_count, seat_index),
                     Some(Stand::Leaving(StandReason::Rebuy(amount))) => {
@@ -2658,10 +2770,6 @@ impl GamePage {
                         self.rest_join(ctx, amount);
                     }
                     _ => {
-                        if cashed_out {
-                            // The seat matchmaking may have funded is gone.
-                            matchmaking_service::forget_funded_seat(&ctx.props().room_id);
-                        }
                         self.sat_out = Some(away);
                         self.rebuy_input = self.buy_in_for(chip_count).to_string();
                         self.hole_cards.clear();
@@ -2677,8 +2785,9 @@ impl GamePage {
                 if self.sat_out.take().is_some() {
                     self.system("You sat back down");
                 }
-                if self.stand.take().is_some() {
-                    seat_reconcile::answered(&self.room);
+                self.stand = None;
+                if let Some(attempt) = self.stand_attempt.take() {
+                    seat_reconcile::answered(&self.room, &attempt);
                 }
             }
             TableEvent::RosterChanged => {
@@ -2803,10 +2912,12 @@ impl GamePage {
             TableEvent::Error(error) => {
                 self.action_pending = false;
                 self.action_sent_at = None;
-                if self.stand.is_some() {
-                    // A refusal is a definite answer too.
-                    seat_reconcile::answered(&self.room);
-                }
+                // An `error` frame does not say which request it answers
+                // (an action, a chat line, the stand-up). It is therefore
+                // not taken as the stand-up's refusal: the claim stays,
+                // marked unanswered, and the server's record is read.
+                let unanswered = self.stand.is_some() && self.stand_attempt.is_some();
+                self.request_unanswered(reconcile::UNTIED_ERROR_TEXT);
                 match self.stand.take() {
                     // A hand started before our stand-up arrived: all is well.
                     Some(Stand::Leaving(StandReason::Redeal)) => return true,
@@ -2832,6 +2943,9 @@ impl GamePage {
                 }
                 self.action_error = Some(error);
                 self.action_error_at = now();
+                if unanswered {
+                    self.settle_seat(ctx);
+                }
             }
             TableEvent::Closed(code, reason) => {
                 let opened = std::mem::take(&mut self.opened);
@@ -2839,8 +2953,7 @@ impl GamePage {
                 self.socket = None;
                 self.verified = false;
                 self.drop_pending_action();
-                self.request_cut_off();
-                self.stand = None;
+                self.clear_stand();
                 self.resume_probe_at = None;
                 if self.leaving {
                     return false;
@@ -3203,9 +3316,7 @@ impl GamePage {
         // it ended the hand and the server has already dealt the next one
         // with us first to act, fold that too before going.
         if self.leaving && self.leave_timer.is_some() && !self.leave_sent {
-            if self.is_my_turn() {
-                self.send_action("fold", None);
-            } else {
+            if !(self.is_my_turn() && self.send_action("fold", None)) {
                 ctx.link().send_message(GameMsg::DoLeave);
             }
         }
@@ -3690,8 +3801,9 @@ impl GamePage {
                 self.resume_probe_at = None;
                 self.socket = None;
                 self.connected = false;
+                self.verified = false;
                 self.drop_pending_action();
-                self.stand = None;
+                self.clear_stand();
                 self.system("Connection to the table lost while the page was in the background; reconnecting");
                 self.reconnects = 0;
                 self.schedule_reconnect(ctx);
@@ -3711,8 +3823,9 @@ impl GamePage {
             // the connection is dead although the browser has not said so.
             self.socket = None;
             self.connected = false;
+            self.verified = false;
             self.drop_pending_action();
-            self.stand = None;
+            self.clear_stand();
             self.system("Connection to the table lost; reconnecting");
             self.schedule_reconnect(ctx);
             return true;
@@ -3742,6 +3855,14 @@ impl GamePage {
             // goes with it (a seat given up after 30 seconds, for one).
             self.request_sync();
         }
+        if self.connected && !self.verified && !self.leaving && self.proof_timer.is_none() && self.is_my_turn() && now - self.proof_asked_at > 2_000.0 {
+            // Our turn on a connection that has not proved the seat (its
+            // last full state came before we were seated, say): ask for
+            // a full state now rather than let the turn run out.
+            self.proof_asked_at = now;
+            self.synced_version = None;
+            self.request_sync();
+        }
         if !self.connected || self.leaving || self.stand.is_some() || self.sat_out.is_some() || self.repairing {
             return redraw;
         }
@@ -3756,7 +3877,7 @@ impl GamePage {
             return redraw;
         }
         let acted = match &self.game {
-            None => self.workaround_deal_idle_table(&me, now),
+            None => self.workaround_deal_idle_table(ctx, &me, now),
             Some(game) if !game.is_betting_round() => {
                 self.reseat_attempts = 0;
                 self.workaround_restart_finished_hand(&me, now)
@@ -3789,9 +3910,11 @@ impl GamePage {
         {
             return false;
         }
+        if !self.send_action("check", None) {
+            return false;
+        }
         note_workaround("check_all_in");
         self.auto_checked = self.turn_key.clone();
-        self.send_action("check", None);
         true
     }
 
@@ -3811,7 +3934,7 @@ impl GamePage {
     /// first; each player below waits `DEAL_STAGGER_MS` longer, so they only
     /// act if the one above did not. Gives up after `MAX_RESEAT_ATTEMPTS`
     /// and tells the player (`idle_text`).
-    fn workaround_deal_idle_table(&mut self, me: &PlayerDto, now: f64) -> bool {
+    fn workaround_deal_idle_table(&mut self, ctx: &Context<Self>, me: &PlayerDto, now: f64) -> bool {
         if self.game.is_some()
             || !(me.is_active() && me.chips > 0)
             || self.eligible_players().count() < 2
@@ -3826,7 +3949,7 @@ impl GamePage {
         note_workaround("deal_idle_table");
         self.reseat_attempts += 1;
         self.idle_since = now;
-        self.request_stand(StandReason::Redeal);
+        self.request_stand(ctx, StandReason::Redeal);
         true
     }
 
@@ -3852,10 +3975,12 @@ impl GamePage {
         {
             return false;
         }
+        if !self.send_action("fold", None) {
+            return false;
+        }
         note_workaround("restart_finished_hand");
         self.restart_requested = true;
         self.restart_fold_sent = true;
-        self.send_action("fold", None);
         true
     }
 
@@ -3880,9 +4005,11 @@ impl GamePage {
         {
             return false;
         }
+        if !self.send_action("fold", None) {
+            return false;
+        }
         note_workaround("fold_cardless_turn");
         self.auto_folded = Some(self.hands_seen);
-        self.send_action("fold", None);
         self.system("You sat down during this hand and hold no cards, so you were folded out of it. You will be dealt in next hand.");
         true
     }
